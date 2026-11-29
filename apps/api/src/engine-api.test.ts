@@ -21,6 +21,7 @@ import { FetchHttpClient, HttpRouter } from "effect/http";
 
 import { AssetRepository, PersonaRepository, UsageRepository } from "./repositories/index.ts";
 import { AppRoutes } from "./server.ts";
+import { AudioProcessor } from "./services/audio-processor.ts";
 import { Auth, type AuthShape } from "./services/auth.ts";
 import { EngineTokenService } from "./services/engine-tokens.ts";
 import { ObjectStorage } from "./services/storage.ts";
@@ -339,6 +340,7 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
     );
     const baseServices = Layer.mergeAll(
       makeTestAuthLayer(),
+      AudioProcessor.layerNoop,
       ObjectStorage.layerMemory({ baseUrl: "http://127.0.0.1:3001" }),
       EngineTokenService.layerEphemeral(),
       AssetRepository.layerMemory,

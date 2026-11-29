@@ -30,7 +30,7 @@
 
 ### Reference Assets (`/assets`, Authenticated)
 
-- `POST /assets` — Direct multipart upload (`kind`: `"ref_image"` | `"ref_audio"`, optional `name`, `file`). Validates MIME types (`jpeg`/`png`/`webp` <= 15 MiB, `wav`/`mp3`/`flac`/`ogg`/`m4a`/`webm` <= 25 MiB) and stores in S3 `ObjectStorage`.
+- `POST /assets` — Direct multipart upload (`kind`: `"ref_image"` | `"ref_audio"`, optional `name`, `file`). Validates MIME types (`jpeg`/`png`/`webp` <= 15 MiB, `wav`/`mp3`/`flac`/`ogg`/`m4a`/`webm` <= 25 MiB), runs FFmpeg noise cancellation + `22.05 kHz` mono PCM16 WAV normalization on `ref_audio`, and stores in S3 `ObjectStorage`.
 - `GET /assets?kind=` — List user assets with short-lived signed download URLs.
 - `GET /assets/:id` — Fetch single asset metadata and signed download URL.
 - `DELETE /assets/:id` — Delete asset metadata and stored object.
@@ -52,7 +52,7 @@
 - `POST /sessions/:id/token` — Mint a fresh instance-scoped EdDSA JWT (`sub`, `aud: instanceId`, `iss`, `modalities`, `exp`) for connecting or refreshing `auth_refresh` on `/ws/session`.
 - `GET /sessions/:id/status` — Proxy live `GET /session/status` telemetry from the running GPU engine.
 - `PATCH /sessions/:id/config` — Hot-swap prompt, persona (`personaId`), asset IDs/URLs/base64, or video/audio parameters on the active engine via `POST /session/config` (and broadcast `session_config_updated` over SSE).
-- `POST /sessions/:id/assets` — Forward multipart `prompt`, `clear_ref_image`, `ref_image`, and/or `ref_audio` hot-swap to the running engine's `POST /session/assets`.
+- `POST /sessions/:id/assets` — Denoise any uploaded `ref_audio` via FFmpeg and forward multipart `prompt`, `clear_ref_image`, `ref_image`, and/or `ref_audio` hot-swap to the running engine's `POST /session/assets`.
 - `DELETE /sessions/:id` — Stop the session, call best-effort engine `/session/shutdown`, terminate the GPU provider instance, and finalize usage/cost metrics.
 - `GET /sessions/:id/events` — Server-Sent Events (`text/event-stream`) streaming initial state snapshot and live updates (`session_status`, `session_ready`, `session_config_updated`, `session_stopped`, `session_failed`).
 - `GET /sessions/:id/ws` — Transparent bidirectional WebSocket relay (auth via Better Auth session cookie or `?token=<jwt>`) preserving text (JSON control) and binary (`!BBHIQ` 16-byte media) WebSocket frames for providers without TLS (e.g. Vast.ai direct IP).
@@ -85,6 +85,7 @@ Copy [`apps/api/.env.example`](../apps/api/.env.example) to `apps/api/.env` (loa
 | `JWT_ISSUER` / `JWT_AUDIENCE` / `JWT_EXPIRATION_TIME`                    | base URL / base URL / `15m`     | Claims and TTL of minted JWTs                                    |
 | `ENGINE_JWT_PRIVATE_KEY` / `ENGINE_JWT_JWKS_URL`                         | unset                           | Optional static Ed25519 PKCS#8 key and JWKS URL for engine-py    |
 | `S3_BUCKET` / `S3_REGION` / `S3_ENDPOINT` / `S3_FORCE_PATH_STYLE`        | required / `us-east-1`          | S3-compatible object storage configuration                       |
+| `AUDIO_DENOISE_ENABLED` / `FFMPEG_PATH`                                  | `true` / `ffmpeg`               | Toggle server-side `ref_audio` FFmpeg denoising and binary path  |
 | `ORCHESTRATOR_PROVIDERS` / `ORCHESTRATOR_ALLOW_OVERRIDES`                | `runpod,vastai,local` / `false` | Ordered GPU provider failover list and override toggle           |
 | `RUNPOD_API_KEY` / `RUNPOD_API_URL` / `RUNPOD_CLOUD_TYPE`                | unset / v2 / `SECURE`           | RunPod REST v2 credentials and placement options                 |
 | `VASTAI_API_KEY` / `VASTAI_API_URL` / `VASTAI_MAX_PRICE_PER_HR`          | unset / v0 / unset              | Vast.ai REST v0 credentials and price/proxy options              |

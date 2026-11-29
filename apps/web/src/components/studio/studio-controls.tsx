@@ -39,14 +39,12 @@ interface StudioControlsProps {
   personas: Persona[];
   imageAssets: MediaAsset[];
   audioAssets: MediaAsset[];
-  selectedMicId: string;
   onChange: (patch: Partial<StudioConfigState>) => void;
   onSelectCharacter: (characterId: string) => void;
   onApplyPrompt: () => void;
   onPickStyleSuggestion: (value: string) => void;
   onClearRefImage: () => void;
   onUploadRefImage: (file: File) => Promise<void>;
-  onCaptureWebcamSnapshot: () => Promise<void>;
   onUploadRefAudio: (file: File) => Promise<void>;
   onClearRefAudio: () => void;
   onSelectRefImageAsset: (assetId: string) => void;
@@ -63,14 +61,12 @@ export function StudioControls({
   personas,
   imageAssets,
   audioAssets,
-  selectedMicId,
   onChange,
   onSelectCharacter,
   onApplyPrompt,
   onPickStyleSuggestion,
   onClearRefImage,
   onUploadRefImage,
-  onCaptureWebcamSnapshot,
   onUploadRefAudio,
   onClearRefAudio,
   onSelectRefImageAsset,
@@ -217,7 +213,6 @@ export function StudioControls({
                 onSelect={onSelectRefImageAsset}
                 onUpload={onUploadRefImage}
                 onClear={onClearRefImage}
-                onCaptureWebcam={onCaptureWebcamSnapshot}
                 isBusy={isUploadingAsset || isApplyingConfig}
                 showClear={isSessionActive}
               />
@@ -283,7 +278,6 @@ export function StudioControls({
             <VoicePicker
               assets={audioAssets}
               selectedAssetId={config.refAudioAssetId}
-              selectedMicId={selectedMicId}
               onSelect={onSelectRefAudioAsset}
               onUpload={onUploadRefAudio}
               onClear={!isSessionActive ? onClearRefAudio : undefined}

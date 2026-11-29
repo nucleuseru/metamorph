@@ -11,7 +11,6 @@ import {
 } from "@phosphor-icons/react";
 import { useEffect, useId, useRef, useState } from "react";
 
-import { AudioRecorderInline } from "@/components/media/audio-recorder-inline";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
@@ -44,7 +43,6 @@ const ALLOWED_AUDIO_TYPES = new Set([
 interface VoicePickerProps {
   assets: MediaAsset[];
   selectedAssetId: string;
-  selectedMicId?: string;
   onSelect: (assetId: string) => void;
   onUpload: (file: File) => Promise<void> | void;
   onClear?: () => void;
@@ -56,7 +54,6 @@ interface VoicePickerProps {
 export function VoicePicker({
   assets,
   selectedAssetId,
-  selectedMicId,
   onSelect,
   onUpload,
   onClear,
@@ -249,7 +246,7 @@ export function VoicePicker({
         </div>
       ) : (
         <div className="rounded-md border border-dashed border-border bg-surface p-4 text-center text-xs text-muted-foreground">
-          No saved voice clips yet. Upload an audio clip or record your voice below.
+          No saved voice clips yet. Upload an audio clip below.
         </div>
       )}
 
@@ -276,13 +273,6 @@ export function VoicePicker({
         <UploadSimpleIcon data-icon="inline-start" />
         Upload audio
       </Button>
-
-      <AudioRecorderInline
-        deviceId={selectedMicId || undefined}
-        isBusy={isBusy}
-        label="Record voice"
-        onRecorded={onUpload}
-      />
 
       {localError ? (
         <Alert variant="destructive">

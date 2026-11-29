@@ -39,7 +39,6 @@ import {
   LiveOutputRecorder,
   MicLevelMonitor,
   captureCanvasSnapshot,
-  captureWebcamSnapshot,
   enumerateMediaDevices,
   type MediaDeviceOption,
 } from "@/lib/media/devices";
@@ -742,19 +741,6 @@ export function StudioView() {
     }
   }
 
-  async function handleCaptureWebcamSnapshot() {
-    if (!localVideoRef.current) return;
-    setErrorBanner(null);
-    try {
-      const file = await captureWebcamSnapshot(localVideoRef.current);
-      await handleUploadRefImage(file);
-    } catch (err) {
-      setErrorBanner(
-        formatFriendlyError(err, "Could not take a photo from your camera. Please try again."),
-      );
-    }
-  }
-
   async function handleUploadRefAudio(file: File) {
     setErrorBanner(null);
     try {
@@ -938,14 +924,12 @@ export function StudioView() {
           personas={personas}
           imageAssets={imageAssets}
           audioAssets={audioAssets}
-          selectedMicId={selectedMicId}
           onChange={patchConfig}
           onSelectCharacter={(id) => void handleSelectCharacter(id)}
           onApplyPrompt={() => void handleApplyPrompt()}
           onPickStyleSuggestion={handlePickStyleSuggestion}
           onClearRefImage={() => void handleClearRefImage()}
           onUploadRefImage={handleUploadRefImage}
-          onCaptureWebcamSnapshot={handleCaptureWebcamSnapshot}
           onUploadRefAudio={handleUploadRefAudio}
           onClearRefAudio={handleClearRefAudio}
           onSelectRefImageAsset={(id) => void handleSelectRefImageAsset(id)}
