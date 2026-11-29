@@ -1385,37 +1385,28 @@ def test_joyai_hooks_single_orientation_skip_ref_compile_and_eager_ref_encode(
     assert out.latent_dist == ("dist", "lat:prep(ref_img)")
 
 
-def test_joyai_fuse_safetensors_loader_disables_mmap(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify FUSE safetensors patch bypasses mmap for safe_open & load_file across bindings."""
+def _write_test_safetensors(path: Path) -> tuple[np.ndarray, np.ndarray, Any, list[bytes]]:
+    """Create a 2-tensor safetensors fixture (header order reversed vs byte offsets) + loader."""
     import json
     import struct
 
-    from metamorph_engine.pipelines.video_joyai import _patch_fuse_safetensors_loaders
-
-    orig_calls: list[tuple[str, str]] = []
-    seen_bytes_loads: list[bytes] = []
-
-    arr = np.array([[1.5, -2.5], [3.0, 4.0]], dtype="<f4")
-    raw_tensor = arr.tobytes()
+    arr_a = np.array([[5.0, 6.0]], dtype="<f4")
+    arr_w = np.array([[1.5, -2.5], [3.0, 4.0]], dtype="<f4")
+    raw_a = arr_a.tobytes()
+    raw_w = arr_w.tobytes()
     header_obj = {
         "__metadata__": {"format": "pt"},
-        "w": {"dtype": "F32", "shape": [2, 2], "data_offsets": [0, len(raw_tensor)]},
+        "w": {
+            "dtype": "F32",
+            "shape": [2, 2],
+            "data_offsets": [len(raw_a), len(raw_a) + len(raw_w)],
+        },
+        "a": {"dtype": "F32", "shape": [1, 2], "data_offsets": [0, len(raw_a)]},
     }
     header_bytes = json.dumps(header_obj).encode("utf-8")
-    st_bytes = struct.pack("<Q", len(header_bytes)) + header_bytes + raw_tensor
-    st_file = tmp_path / "model.safetensors"
-    st_file.write_bytes(st_bytes)
+    path.write_bytes(struct.pack("<Q", len(header_bytes)) + header_bytes + raw_a + raw_w)
 
-    def _orig_safe_open(filename: str, framework: str = "pt", device: Any = "cpu") -> str:
-        orig_calls.append((str(filename), str(device)))
-        return f"mmap-open:{device}"
-
-    def _orig_load_file(filename: str, device: Any = "cpu") -> dict[str, Any]:
-        orig_calls.append((str(filename), str(device)))
-        return {"via": f"mmap:{device}"}
+    seen_bytes_loads: list[bytes] = []
 
     def _load_bytes(raw: bytes) -> dict[str, Any]:
         seen_bytes_loads.append(raw)
@@ -1430,11 +1421,26 @@ def test_joyai_fuse_safetensors_loader_disables_mmap(
             out[k] = np.frombuffer(payload[lo:hi], dtype="<f4").reshape(meta["shape"]).copy()
         return out
 
-    fake_st = _make_module("safetensors", safe_open=_orig_safe_open)
-    fake_st_torch = _make_module("safetensors.torch", load_file=_orig_load_file, load=_load_bytes)
-    fake_tf_mu = _make_module("transformers.modeling_utils", safe_open=_orig_safe_open)
-    fake_tf_core = _make_module("transformers.core_model_loading", safe_open=_orig_safe_open)
-    fake_df_mu = _make_module("diffusers.models.modeling_utils", safe_open=_orig_safe_open)
+    return arr_w, arr_a, _load_bytes, seen_bytes_loads
+
+
+def _install_fake_safetensors_modules(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    orig_safe_open: Any,
+    orig_load_file: Any,
+    load_bytes: Any,
+) -> tuple[Any, Any, Any, Any, Any]:
+    """Install fake safetensors / transformers / diffusers modules into `sys.modules`."""
+    fake_st = _make_module("safetensors", safe_open=orig_safe_open)
+    fake_st_torch = _make_module("safetensors.torch", load_file=orig_load_file, load=load_bytes)
+    fake_tf_mu = _make_module(
+        "transformers.modeling_utils",
+        safe_open=orig_safe_open,
+        safe_load_file=orig_load_file,
+    )
+    fake_tf_core = _make_module("transformers.core_model_loading", safe_open=orig_safe_open)
+    fake_df_mu = _make_module("diffusers.models.modeling_utils", safe_open=orig_safe_open)
     fake_tf = _make_module(
         "transformers", modeling_utils=fake_tf_mu, core_model_loading=fake_tf_core
     )
@@ -1451,11 +1457,52 @@ def test_joyai_fuse_safetensors_loader_disables_mmap(
         ("diffusers.models.modeling_utils", fake_df_mu),
     ):
         monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+    return fake_st, fake_st_torch, fake_tf_mu, fake_tf_core, fake_df_mu
+
+
+def test_joyai_fuse_safetensors_loader_disables_mmap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify FUSE safetensors patch bypasses mmap for safe_open & load_file across bindings."""
+    import concurrent.futures
+    import threading
+    import time
+
+    from metamorph_engine.pipelines.video_joyai import _patch_fuse_safetensors_loaders
+
+    orig_calls: list[tuple[str, str]] = []
+    st_file = tmp_path / "model.safetensors"
+    arr, arr_a, base_load_bytes, seen_bytes_loads = _write_test_safetensors(st_file)
+    load_delay = {"s": 0.0}
+
+    def _load_bytes(raw: bytes) -> dict[str, Any]:
+        if load_delay["s"] > 0.0:
+            time.sleep(load_delay["s"])
+        return base_load_bytes(raw)
+
+    def _orig_safe_open(filename: str, framework: str = "pt", device: Any = "cpu") -> str:
+        orig_calls.append((str(filename), str(device)))
+        return f"mmap-open:{device}"
+
+    def _orig_load_file(filename: str, device: Any = "cpu") -> dict[str, Any]:
+        orig_calls.append((str(filename), str(device)))
+        return {"via": f"mmap:{device}"}
+
+    fake_st, fake_st_torch, fake_tf_mu, fake_tf_core, fake_df_mu = (
+        _install_fake_safetensors_modules(
+            monkeypatch,
+            orig_safe_open=_orig_safe_open,
+            orig_load_file=_orig_load_file,
+            load_bytes=_load_bytes,
+        )
+    )
 
     with _patch_fuse_safetensors_loaders(disable_mmap=True, mmap_setting="true"):
         # Header-only inspection via transformers binding must NOT read full payload prematurely
         with fake_tf_mu.safe_open(str(st_file), framework="pt", device="cpu") as f:
-            assert f.keys() == ["w"]
+            assert f.keys() == ["w", "a"]
+            assert f.offset_keys() == ["a", "w"]
             assert f.metadata() == {"format": "pt"}
             slc = f.get_slice("w")
             assert slc.get_shape() == [2, 2]
@@ -1463,15 +1510,32 @@ def test_joyai_fuse_safetensors_loader_disables_mmap(
             assert seen_bytes_loads == []
             np.testing.assert_allclose(slc[0], arr[0])
             np.testing.assert_allclose(f.get_tensor("w"), arr)
+            np.testing.assert_allclose(f.get_tensor("a"), arr_a)
 
         # Diffusers module binding also uses sequential buffered reader
         with fake_df_mu.safe_open(str(st_file), framework="pt", device="cpu") as f2:
             np.testing.assert_allclose(f2.get_tensor("w"), arr)
 
+        # Concurrent ThreadPoolExecutor tensor reads on one _BufferedSafeOpen must read once
+        load_delay["s"] = 0.02
+        barrier = threading.Barrier(4)
+        with fake_tf_core.safe_open(str(st_file), framework="pt", device="cpu") as f3:
+
+            def _concurrent_get(key: str) -> Any:
+                barrier.wait(timeout=2.0)
+                return f3.get_tensor(key)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(_concurrent_get, ["w", "a", "w", "a"]))
+        load_delay["s"] = 0.0
+        np.testing.assert_allclose(results[0], arr)
+        np.testing.assert_allclose(results[1], arr_a)
+        assert len(seen_bytes_loads) == 3
+
         assert orig_calls == []
         loaded_cpu = fake_st_torch.load_file(str(st_file), device="cpu")
         np.testing.assert_allclose(loaded_cpu["w"], arr)
-        assert len(seen_bytes_loads) == 3
+        assert len(seen_bytes_loads) == 4
 
         # Non-CPU device falls through to orig_safe_open / orig_load_file
         assert (
@@ -1485,6 +1549,127 @@ def test_joyai_fuse_safetensors_loader_disables_mmap(
     assert fake_tf_core.safe_open is _orig_safe_open
     assert fake_df_mu.safe_open is _orig_safe_open
     assert fake_st_torch.load_file is _orig_load_file
+    assert fake_tf_mu.safe_load_file is _orig_load_file
+
+
+def test_joyai_fuse_safetensors_loader_uses_pread_backend_when_supported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify safetensors>=0.8 backend='pread' routing, non-FUSE passthrough, and fallback."""
+    from metamorph_engine.pipelines.video_joyai import _patch_fuse_safetensors_loaders
+
+    monkeypatch.delenv("RUNPOD_POD_ID", raising=False)
+    st_file = tmp_path / "model.safetensors"
+    arr, _arr_a, load_bytes, seen_bytes_loads = _write_test_safetensors(st_file)
+
+    safe_open_calls: list[tuple[str, str, str, str]] = []
+    load_file_calls: list[tuple[str, str, str]] = []
+
+    def _orig_safe_open(
+        filename: str,
+        framework: str = "pt",
+        device: Any = "cpu",
+        *,
+        backend: str = "mmap",
+    ) -> str:
+        safe_open_calls.append((str(filename), framework, str(device), backend))
+        return f"open:{device}:{backend}"
+
+    def _orig_load_file(
+        filename: str,
+        device: Any = "cpu",
+        *,
+        backend: str = "mmap",
+    ) -> dict[str, Any]:
+        load_file_calls.append((str(filename), str(device), backend))
+        return {"via": f"{device}:{backend}"}
+
+    fake_st, fake_st_torch, fake_tf_mu, fake_tf_core, fake_df_mu = (
+        _install_fake_safetensors_modules(
+            monkeypatch,
+            orig_safe_open=_orig_safe_open,
+            orig_load_file=_orig_load_file,
+            load_bytes=load_bytes,
+        )
+    )
+
+    with _patch_fuse_safetensors_loaders(disable_mmap=True, mmap_setting="true"):
+        assert (
+            fake_tf_mu.safe_open(str(st_file), framework="pt", device="cpu", backend="mmap")
+            == "open:cpu:pread"
+        )
+        assert (
+            fake_tf_mu.safe_open(str(st_file), framework="pt", device="cuda:0", backend="mmap")
+            == "open:cuda:0:pread"
+        )
+        assert fake_df_mu.safe_open(str(st_file), framework="pt", device="cpu") == "open:cpu:pread"
+        assert fake_st_torch.load_file(str(st_file), device="cpu", backend="mmap") == {
+            "via": "cpu:pread"
+        }
+        assert fake_tf_mu.safe_load_file(str(st_file), device="cpu") == {"via": "cpu:pread"}
+        assert seen_bytes_loads == []
+
+    assert safe_open_calls == [
+        (str(st_file), "pt", "cpu", "pread"),
+        (str(st_file), "pt", "cuda:0", "pread"),
+        (str(st_file), "pt", "cpu", "pread"),
+    ]
+    assert load_file_calls == [
+        (str(st_file), "cpu", "pread"),
+        (str(st_file), "cpu", "pread"),
+    ]
+    assert fake_st.safe_open is _orig_safe_open
+    assert fake_tf_mu.safe_open is _orig_safe_open
+    assert fake_tf_core.safe_open is _orig_safe_open
+    assert fake_df_mu.safe_open is _orig_safe_open
+    assert fake_st_torch.load_file is _orig_load_file
+    assert fake_tf_mu.safe_load_file is _orig_load_file
+
+    # Non-FUSE local path under mmap_setting="auto" must preserve backend="mmap"
+    safe_open_calls.clear()
+    load_file_calls.clear()
+    with _patch_fuse_safetensors_loaders(disable_mmap=True, mmap_setting="auto"):
+        assert (
+            fake_tf_mu.safe_open(str(st_file), framework="pt", device="cpu", backend="mmap")
+            == "open:cpu:mmap"
+        )
+        assert fake_st_torch.load_file(str(st_file), device="cpu", backend="mmap") == {
+            "via": "cpu:mmap"
+        }
+
+    assert safe_open_calls == [(str(st_file), "pt", "cpu", "mmap")]
+    assert load_file_calls == [(str(st_file), "cpu", "mmap")]
+
+    # Fallback: load_file accepts backend, but safe_open rejects backend with TypeError
+    legacy_safe_open_calls: list[tuple[str, str, str]] = []
+
+    def _legacy_safe_open(filename: str, framework: str = "pt", device: Any = "cpu") -> str:
+        legacy_safe_open_calls.append((str(filename), framework, str(device)))
+        return f"legacy:{device}"
+
+    fake_st, fake_st_torch, fake_tf_mu, fake_tf_core, fake_df_mu = (
+        _install_fake_safetensors_modules(
+            monkeypatch,
+            orig_safe_open=_legacy_safe_open,
+            orig_load_file=_orig_load_file,
+            load_bytes=load_bytes,
+        )
+    )
+
+    with _patch_fuse_safetensors_loaders(disable_mmap=True, mmap_setting="true"):
+        with fake_tf_mu.safe_open(str(st_file), framework="pt", device="cpu") as f_cpu:
+            np.testing.assert_allclose(f_cpu.get_tensor("w"), arr)
+        assert fake_st.safe_open(str(st_file), framework="pt", device="cuda:0") == "legacy:cuda:0"
+
+    assert len(seen_bytes_loads) == 1
+    assert legacy_safe_open_calls == [(str(st_file), "pt", "cuda:0")]
+    assert fake_st.safe_open is _legacy_safe_open
+    assert fake_tf_mu.safe_open is _legacy_safe_open
+    assert fake_tf_core.safe_open is _legacy_safe_open
+    assert fake_df_mu.safe_open is _legacy_safe_open
+    assert fake_st_torch.load_file is _orig_load_file
+    assert fake_tf_mu.safe_load_file is _orig_load_file
 
 
 def test_seedvc_librosa_mel_shim_produces_slaney_filterbank(

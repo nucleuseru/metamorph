@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import inspect
 import io
 import json
 import logging
@@ -403,6 +404,7 @@ class _BufferedSafeOpen:
         self._load_bytes_fn = load_bytes_fn
         self._framework = framework
         self._device = device
+        self._lock = threading.Lock()
         self._tensors: dict[str, Any] | None = None
 
         with open(self._path, "rb") as fh:
@@ -424,7 +426,8 @@ class _BufferedSafeOpen:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        self._tensors = None
+        with self._lock:
+            self._tensors = None
 
     def metadata(self) -> dict[str, str] | None:
         return self._metadata
@@ -432,17 +435,39 @@ class _BufferedSafeOpen:
     def keys(self) -> list[str]:
         return list(self._header.keys())
 
+    def offset_keys(self) -> list[str]:
+        return sorted(
+            self._header.keys(),
+            key=lambda k: int(self._header[k].get("data_offsets", (0, 0))[0]),
+        )
+
     def _ensure_loaded(self) -> dict[str, Any]:
-        if self._tensors is None:
-            self._tensors = self._load_bytes_fn(self._path.read_bytes())
-        assert self._tensors is not None
-        return self._tensors
+        tensors = self._tensors
+        if tensors is None:
+            with self._lock:
+                tensors = self._tensors
+                if tensors is None:
+                    tensors = self._load_bytes_fn(self._path.read_bytes())
+                    self._tensors = tensors
+        return tensors
 
     def get_tensor(self, name: str) -> Any:
         return self._ensure_loaded()[name]
 
     def get_slice(self, name: str) -> _BufferedTensorSlice:
         return _BufferedTensorSlice(self, name, self._header[name])
+
+
+def _fn_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    """Return True if `fn` explicitly accepts `kwarg` as a keyword argument."""
+    try:
+        param = inspect.signature(fn).parameters.get(kwarg)
+    except (TypeError, ValueError):
+        return False
+    return param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
 
 
 @contextlib.contextmanager
@@ -458,72 +483,133 @@ def _patch_fuse_safetensors_loaders(
 
     restorers: list[Any] = []
     load_bytes: Any = None
+    st_torch: Any = None
+    orig_load_file: Any = None
+    load_file_wrapper: Any = None
+    load_file_supports_backend = False
 
     try:
-        st_torch: Any = importlib.import_module("safetensors.torch")
-        orig_load_file = getattr(st_torch, "load_file", None)
-        load_bytes = getattr(st_torch, "load", None)
-        if callable(orig_load_file) and callable(load_bytes):
+        st_torch_mod: Any = importlib.import_module("safetensors.torch")
+        st_torch = st_torch_mod
+        orig_load_file = getattr(st_torch_mod, "load_file", None)
+        load_bytes = getattr(st_torch_mod, "load", None)
+        if callable(orig_load_file):
+            load_file_supports_backend = _fn_accepts_kwarg(orig_load_file, "backend")
+            load_file_pread_ok = load_file_supports_backend
+            if load_file_supports_backend or callable(load_bytes):
 
-            def _load_file_no_mmap(filename: str | os.PathLike[str], device: Any = "cpu") -> Any:
-                if str(device) == "cpu" and _should_disable_dit_mmap(str(filename), mmap_setting):
-                    return load_bytes(Path(filename).read_bytes())
-                return orig_load_file(filename, device=device)
+                def _load_file_no_mmap(
+                    filename: str | os.PathLike[str],
+                    device: Any = "cpu",
+                    **kwargs: Any,
+                ) -> Any:
+                    nonlocal load_file_pread_ok
+                    if _should_disable_dit_mmap(str(filename), mmap_setting):
+                        if load_file_pread_ok or "backend" in kwargs:
+                            try:
+                                return orig_load_file(
+                                    filename,
+                                    device=device,
+                                    **{**kwargs, "backend": "pread"},
+                                )
+                            except TypeError as exc:
+                                if "backend" not in str(exc):
+                                    raise
+                                load_file_pread_ok = False
+                        if str(device) == "cpu" and callable(load_bytes):
+                            return load_bytes(Path(filename).read_bytes())
+                    return orig_load_file(filename, device=device, **kwargs)
 
-            st_torch.load_file = _load_file_no_mmap
-            restorers.append(
-                lambda mod=st_torch, orig=orig_load_file: setattr(mod, "load_file", orig)
-            )
+                load_file_wrapper = _load_file_no_mmap
+                st_torch_mod.load_file = _load_file_no_mmap
+                restorers.append(
+                    lambda mod=st_torch_mod, orig=orig_load_file: setattr(mod, "load_file", orig)
+                )
     except Exception:
         pass
 
+    st_mod: Any = None
+    orig_safe_open: Any = None
+    safe_open_wrapper: Any = None
+
     try:
-        st_mod: Any = importlib.import_module("safetensors")
-        orig_safe_open = getattr(st_mod, "safe_open", None)
-        if callable(orig_safe_open) and callable(load_bytes):
-
-            def _safe_open_no_mmap(
-                filename: str | os.PathLike[str],
-                framework: str = "pt",
-                device: Any = "cpu",
-            ) -> Any:
-                if (
-                    framework == "pt"
-                    and str(device) == "cpu"
-                    and _should_disable_dit_mmap(str(filename), mmap_setting)
-                ):
-                    return _BufferedSafeOpen(
-                        filename,
-                        load_bytes_fn=load_bytes,
-                        framework=framework,
-                        device=device,
-                    )
-                return orig_safe_open(filename, framework=framework, device=device)
-
-            st_mod.safe_open = _safe_open_no_mmap
-            restorers.append(
-                lambda mod=st_mod, orig=orig_safe_open: setattr(mod, "safe_open", orig)
+        st_mod_any: Any = importlib.import_module("safetensors")
+        st_mod = st_mod_any
+        orig_safe_open = getattr(st_mod_any, "safe_open", None)
+        if callable(orig_safe_open):
+            safe_open_pread_ok = (
+                _fn_accepts_kwarg(orig_safe_open, "backend") or load_file_supports_backend
             )
+            if safe_open_pread_ok or callable(load_bytes):
 
-            for mod_name in (
-                "transformers.modeling_utils",
-                "transformers.core_model_loading",
-                "diffusers.models.modeling_utils",
+                def _safe_open_no_mmap(
+                    filename: str | os.PathLike[str],
+                    framework: str = "pt",
+                    device: Any = "cpu",
+                    **kwargs: Any,
+                ) -> Any:
+                    nonlocal safe_open_pread_ok
+                    if _should_disable_dit_mmap(str(filename), mmap_setting):
+                        if safe_open_pread_ok or "backend" in kwargs:
+                            try:
+                                return orig_safe_open(
+                                    filename,
+                                    framework=framework,
+                                    device=device,
+                                    **{**kwargs, "backend": "pread"},
+                                )
+                            except TypeError as exc:
+                                if "backend" not in str(exc):
+                                    raise
+                                safe_open_pread_ok = False
+                        if framework == "pt" and str(device) == "cpu" and callable(load_bytes):
+                            return _BufferedSafeOpen(
+                                filename,
+                                load_bytes_fn=load_bytes,
+                                framework=framework,
+                                device=device,
+                            )
+                    return orig_safe_open(filename, framework=framework, device=device, **kwargs)
+
+                safe_open_wrapper = _safe_open_no_mmap
+                st_mod_any.safe_open = _safe_open_no_mmap
+                restorers.append(
+                    lambda mod=st_mod_any, orig=orig_safe_open: setattr(mod, "safe_open", orig)
+                )
+    except Exception:
+        pass
+
+    if safe_open_wrapper is not None or load_file_wrapper is not None:
+        for mod_name in (
+            "transformers.modeling_utils",
+            "transformers.core_model_loading",
+            "diffusers.models.modeling_utils",
+        ):
+            with contextlib.suppress(Exception):
+                importlib.import_module(mod_name)
+
+        for mod_raw in list(sys.modules.values()):
+            if mod_raw is None:
+                continue
+            mod: Any = mod_raw
+            if (
+                safe_open_wrapper is not None
+                and mod is not st_mod
+                and getattr(mod, "safe_open", None) is orig_safe_open
             ):
-                with contextlib.suppress(Exception):
-                    importlib.import_module(mod_name)
-
-            for mod_raw in list(sys.modules.values()):
-                if mod_raw is None or mod_raw is st_mod:
-                    continue
-                mod: Any = mod_raw
-                if getattr(mod, "safe_open", None) is orig_safe_open:
-                    mod.safe_open = _safe_open_no_mmap
-                    restorers.append(
-                        lambda target=mod, orig=orig_safe_open: setattr(target, "safe_open", orig)
-                    )
-    except Exception:
-        pass
+                mod.safe_open = safe_open_wrapper
+                restorers.append(
+                    lambda target=mod, orig=orig_safe_open: setattr(target, "safe_open", orig)
+                )
+            if load_file_wrapper is not None and mod is not st_torch:
+                for attr in ("load_file", "safe_load_file"):
+                    if getattr(mod, attr, None) is orig_load_file:
+                        setattr(mod, attr, load_file_wrapper)
+                        restorers.append(
+                            lambda target=mod, attr_name=attr, orig=orig_load_file: setattr(
+                                target, attr_name, orig
+                            )
+                        )
 
     try:
         yield
