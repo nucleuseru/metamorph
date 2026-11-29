@@ -128,4 +128,18 @@ describe("Hardware sizing and engine env generation", () => {
     assert.equal(voiceEnv["ENGINE_VIDEO_COMPILE_MODE"], undefined);
     assert.equal(voiceEnv["HF_TOKEN"], undefined);
   });
+
+  test("sets container storage to at least 60GB when autoDownloadModels is true", () => {
+    const config = { ...defaultOrchestratorConfig, autoDownloadModels: true };
+    const voiceHw = resolveHardwareProfile({ modalities: ["voice"], quality: "standard", config });
+    const videoHw = resolveHardwareProfile({ modalities: ["video"], quality: "standard", config });
+    const dualHw = resolveHardwareProfile({
+      modalities: ["voice", "video"],
+      quality: "high",
+      config,
+    });
+    assert.equal(voiceHw.diskGb, 60);
+    assert.equal(videoHw.diskGb, 60);
+    assert.equal(dualHw.diskGb, 60);
+  });
 });
