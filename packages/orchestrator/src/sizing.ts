@@ -93,6 +93,10 @@ export function resolveHardwareProfile(input: ResolveHardwareInput): HardwareSpe
       : (input.config.dualStandardGpuIds ?? DEFAULT_HIGH_OR_DUAL_GPUS);
   }
 
+  if (input.config.autoDownloadModels) {
+    diskGb = Math.max(diskGb, 60);
+  }
+
   if (input.gpuTypeOverride) {
     runpodGpuIds = [input.gpuTypeOverride];
   }
