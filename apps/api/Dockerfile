@@ -53,6 +53,7 @@ RUN pnpm prune --prod --ignore-scripts
 
 # ---
 FROM base AS runner
+RUN apk add --no-cache ffmpeg
 ENV NODE_ENV=production \
     PORT=3001 \
     NODE_EXTRA_CA_CERTS=/etc/ssl/certs/rds-ca-bundle.pem

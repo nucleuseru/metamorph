@@ -235,7 +235,6 @@ export function CharacterDialog({
                   onSelect={setRefImageAssetId}
                   onUpload={handleUploadPhoto}
                   onClear={() => setRefImageAssetId("")}
-                  enableWebcamModal
                   onDeleteAsset={handleDeleteAsset}
                   protectedAssetIds={protectedAssetIds}
                   isBusy={isAssetBusy}

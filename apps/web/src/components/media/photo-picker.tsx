@@ -1,7 +1,7 @@
 "use client";
 
-import { CameraIcon, CheckIcon, TrashIcon, UploadSimpleIcon, XIcon } from "@phosphor-icons/react";
-import { useEffect, useId, useRef, useState } from "react";
+import { CheckIcon, TrashIcon, UploadSimpleIcon, XIcon } from "@phosphor-icons/react";
+import { useId, useRef, useState } from "react";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -17,7 +17,6 @@ import { Label } from "@/components/ui/label";
 import { Spinner } from "@/components/ui/spinner";
 import type { MediaAsset } from "@/lib/api-client";
 import { formatFriendlyError } from "@/lib/creator-copy";
-import { captureWebcamSnapshot } from "@/lib/media/devices";
 import { cn } from "@/lib/utils";
 
 const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
@@ -29,8 +28,6 @@ interface PhotoPickerProps {
   onSelect: (assetId: string) => void;
   onUpload: (file: File) => Promise<void> | void;
   onClear?: () => void;
-  onCaptureWebcam?: () => Promise<void> | void;
-  enableWebcamModal?: boolean;
   onDeleteAsset?: (asset: MediaAsset) => Promise<void> | void;
   protectedAssetIds?: ReadonlySet<string>;
   isBusy?: boolean;
@@ -43,8 +40,6 @@ export function PhotoPicker({
   onSelect,
   onUpload,
   onClear,
-  onCaptureWebcam,
-  enableWebcamModal = false,
   onDeleteAsset,
   protectedAssetIds,
   isBusy = false,
@@ -52,71 +47,10 @@ export function PhotoPicker({
 }: PhotoPickerProps) {
   const inputId = useId();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const webcamVideoRef = useRef<HTMLVideoElement | null>(null);
-  const webcamStreamRef = useRef<MediaStream | null>(null);
 
   const [localError, setLocalError] = useState<string | null>(null);
   const [assetToDelete, setAssetToDelete] = useState<MediaAsset | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
-
-  const [webcamOpen, setWebcamOpen] = useState(false);
-  const [webcamError, setWebcamError] = useState<string | null>(null);
-  const [isCapturing, setIsCapturing] = useState(false);
-
-  function stopWebcamStream() {
-    if (webcamStreamRef.current) {
-      for (const track of webcamStreamRef.current.getTracks()) {
-        track.stop();
-      }
-      webcamStreamRef.current = null;
-    }
-  }
-
-  useEffect(() => {
-    if (!enableWebcamModal || !webcamOpen) {
-      stopWebcamStream();
-      return;
-    }
-
-    let cancelled = false;
-    setWebcamError(null);
-
-    async function startWebcam() {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({ video: true });
-        if (cancelled) {
-          for (const track of stream.getTracks()) track.stop();
-          return;
-        }
-        webcamStreamRef.current = stream;
-        if (webcamVideoRef.current) {
-          webcamVideoRef.current.srcObject = stream;
-          await webcamVideoRef.current.play().catch(() => {});
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setWebcamError(
-            formatFriendlyError(err, "Could not access your camera. Check browser permissions."),
-          );
-        }
-      }
-    }
-
-    void startWebcam();
-
-    return () => {
-      cancelled = true;
-      stopWebcamStream();
-    };
-  }, [enableWebcamModal, webcamOpen]);
-
-  function attachWebcamVideo(el: HTMLVideoElement | null) {
-    webcamVideoRef.current = el;
-    if (el && webcamStreamRef.current && el.srcObject !== webcamStreamRef.current) {
-      el.srcObject = webcamStreamRef.current;
-      void el.play().catch(() => {});
-    }
-  }
 
   async function handleFileSelected(file: File) {
     setLocalError(null);
@@ -135,31 +69,6 @@ export function PhotoPicker({
     }
   }
 
-  function openWebcamModal() {
-    setWebcamError(null);
-    setWebcamOpen(true);
-  }
-
-  function closeWebcamModal() {
-    stopWebcamStream();
-    setWebcamOpen(false);
-  }
-
-  async function handleTakeModalPhoto() {
-    if (!webcamVideoRef.current) return;
-    setWebcamError(null);
-    setIsCapturing(true);
-    try {
-      const file = await captureWebcamSnapshot(webcamVideoRef.current);
-      closeWebcamModal();
-      await onUpload(file);
-    } catch (err) {
-      setWebcamError(formatFriendlyError(err, "Could not take photo. Please try again."));
-    } finally {
-      setIsCapturing(false);
-    }
-  }
-
   async function handleConfirmDelete() {
     if (!assetToDelete || !onDeleteAsset) return;
     setLocalError(null);
@@ -173,8 +82,6 @@ export function PhotoPicker({
       setIsDeleting(false);
     }
   }
-
-  const canTakePhoto = Boolean(onCaptureWebcam || enableWebcamModal);
 
   return (
     <div className="flex flex-col gap-2.5">
@@ -239,7 +146,7 @@ export function PhotoPicker({
         </div>
       ) : (
         <div className="rounded-md border border-dashed border-border bg-surface p-4 text-center text-xs text-muted-foreground">
-          No saved photos yet. Upload a photo or snap one with your camera.
+          No saved photos yet. Upload a photo below.
         </div>
       )}
 
@@ -256,37 +163,16 @@ export function PhotoPicker({
         }}
       />
 
-      <div className={cn("grid gap-2", canTakePhoto ? "grid-cols-2" : "grid-cols-1")}>
-        <Button
-          type="button"
-          variant="outline"
-          size="xs"
-          disabled={isBusy}
-          onClick={() => fileInputRef.current?.click()}
-        >
-          <UploadSimpleIcon data-icon="inline-start" />
-          Upload photo
-        </Button>
-
-        {canTakePhoto ? (
-          <Button
-            type="button"
-            variant="outline"
-            size="xs"
-            disabled={isBusy}
-            onClick={() => {
-              if (onCaptureWebcam) {
-                void onCaptureWebcam();
-              } else if (enableWebcamModal) {
-                void openWebcamModal();
-              }
-            }}
-          >
-            <CameraIcon data-icon="inline-start" />
-            Take photo
-          </Button>
-        ) : null}
-      </div>
+      <Button
+        type="button"
+        variant="outline"
+        size="xs"
+        disabled={isBusy}
+        onClick={() => fileInputRef.current?.click()}
+      >
+        <UploadSimpleIcon data-icon="inline-start" />
+        Upload photo
+      </Button>
 
       {localError ? (
         <Alert variant="destructive">
@@ -330,56 +216,6 @@ export function PhotoPicker({
           </DialogFooter>
         </DialogContent>
       </Dialog>
-
-      {/* Webcam capture modal (used when no stage webcam preview is active) */}
-      {enableWebcamModal ? (
-        <Dialog open={webcamOpen} onOpenChange={(open) => !open && closeWebcamModal()}>
-          <DialogContent>
-            <DialogHeader>
-              <DialogTitle>Take a photo</DialogTitle>
-              <DialogDescription>
-                Center yourself in the frame and capture a look photo.
-              </DialogDescription>
-            </DialogHeader>
-            <div className="mt-4 overflow-hidden rounded-md border border-border bg-background">
-              <video
-                ref={attachWebcamVideo}
-                muted
-                playsInline
-                autoPlay
-                className="aspect-video w-full object-cover"
-              />
-            </div>
-            {webcamError ? (
-              <Alert variant="destructive" className="mt-3">
-                <AlertDescription>{webcamError}</AlertDescription>
-              </Alert>
-            ) : null}
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="outline"
-                disabled={isCapturing}
-                onClick={closeWebcamModal}
-              >
-                Cancel
-              </Button>
-              <Button
-                type="button"
-                disabled={isCapturing || Boolean(webcamError)}
-                onClick={() => void handleTakeModalPhoto()}
-              >
-                {isCapturing ? (
-                  <Spinner data-icon="inline-start" />
-                ) : (
-                  <CameraIcon data-icon="inline-start" />
-                )}
-                Use photo
-              </Button>
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
-      ) : null}
     </div>
   );
 }

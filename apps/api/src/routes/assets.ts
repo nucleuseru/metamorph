@@ -16,6 +16,12 @@ import {
 } from "../api/index.ts";
 import { CurrentSession } from "../middleware/auth.ts";
 import { AssetRepository, type MediaAssetRecord } from "../repositories/index.ts";
+import {
+  ALLOWED_AUDIO_MIME,
+  AUDIO_MIME_EXT,
+  AudioProcessor,
+  normalizeMime,
+} from "../services/audio-processor.ts";
 import { ObjectStorage } from "../services/storage.ts";
 import { mapMultipartError } from "./helpers.ts";
 
@@ -24,33 +30,11 @@ const MAX_REF_AUDIO_BYTES = 25 * 1024 * 1024;
 
 const ALLOWED_IMAGE_MIME: ReadonlySet<string> = new Set(["image/jpeg", "image/png", "image/webp"]);
 
-const ALLOWED_AUDIO_MIME: ReadonlySet<string> = new Set([
-  "audio/wav",
-  "audio/x-wav",
-  "audio/wave",
-  "audio/mpeg",
-  "audio/mp3",
-  "audio/flac",
-  "audio/ogg",
-  "audio/mp4",
-  "audio/x-m4a",
-  "audio/webm",
-]);
-
 const MIME_EXT: Readonly<Record<string, string>> = {
   "image/jpeg": "jpg",
   "image/png": "png",
   "image/webp": "webp",
-  "audio/wav": "wav",
-  "audio/x-wav": "wav",
-  "audio/wave": "wav",
-  "audio/mpeg": "mp3",
-  "audio/mp3": "mp3",
-  "audio/flac": "flac",
-  "audio/ogg": "ogg",
-  "audio/mp4": "m4a",
-  "audio/x-m4a": "m4a",
-  "audio/webm": "webm",
+  ...AUDIO_MIME_EXT,
 };
 
 const decodeAssetKind = Schema.decodeUnknownEffect(AssetKind);
@@ -70,14 +54,13 @@ const formatAssetResponse = (
   updatedAt: record.updatedAt.toISOString(),
 });
 
-const normalizeMime = (raw: string): string => raw.split(";")[0]?.trim().toLowerCase() ?? "";
-
 export const AssetsHandlers = HttpApiBuilder.group(
   Api,
   "assets",
   Effect.fn(function* (handlers) {
     const assets = yield* AssetRepository;
     const storage = yield* ObjectStorage;
+    const audioProcessor = yield* AudioProcessor;
 
     return handlers.handleAll({
       upload: ({ payload }) =>
@@ -136,19 +119,40 @@ export const AssetsHandlers = HttpApiBuilder.group(
             });
           }
 
+          const processed =
+            kind === "ref_audio"
+              ? yield* audioProcessor
+                  .denoiseRefAudio({
+                    bytes: fileBytes,
+                    filename: fileName ?? "",
+                    mimeType: fileMime,
+                  })
+                  .pipe(Effect.mapError((err) => new UnprocessableEntity({ message: err.message })))
+              : {
+                  bytes: fileBytes,
+                  mimeType: fileMime,
+                  filename: fileName ?? "",
+                };
+
+          if (processed.bytes.byteLength > maxBytes) {
+            return yield* new PayloadTooLarge({
+              message: `File exceeds maximum allowed size of ${maxBytes} bytes for '${kind}'.`,
+            });
+          }
+
           const assetId = SecureRandom.uuidV4Unsafe();
-          const ext = MIME_EXT[fileMime] ?? "bin";
+          const ext = MIME_EXT[processed.mimeType] ?? "bin";
           const storageKey = `${user.id}/${kind}/${assetId}.${ext}`;
-          const sha256 = createHash("sha256").update(fileBytes).digest("hex");
+          const sha256 = createHash("sha256").update(processed.bytes).digest("hex");
           const displayName =
             customName && customName.length > 0
               ? customName
-              : fileName && fileName.length > 0
-                ? fileName
+              : processed.filename.length > 0
+                ? processed.filename
                 : `${kind}-${assetId}.${ext}`;
 
           yield* storage
-            .put({ key: storageKey, bytes: fileBytes, contentType: fileMime })
+            .put({ key: storageKey, bytes: processed.bytes, contentType: processed.mimeType })
             .pipe(Effect.orDie);
 
           const created = yield* assets
@@ -157,8 +161,8 @@ export const AssetsHandlers = HttpApiBuilder.group(
               userId: user.id,
               kind,
               name: displayName,
-              mimeType: fileMime,
-              byteSize: fileBytes.byteLength,
+              mimeType: processed.mimeType,
+              byteSize: processed.bytes.byteLength,
               storageKey,
               sha256,
             })

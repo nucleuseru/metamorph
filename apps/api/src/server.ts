@@ -21,6 +21,7 @@ import { AccountHandlers, BetterAuthRoutes, SystemHandlers } from "./routes/syst
 import { UsageHandlers } from "./routes/usage.ts";
 import { EngineWebhookRoute } from "./routes/webhooks.ts";
 import { SessionWsRelayRoute } from "./routes/ws-relay.ts";
+import { AudioProcessor } from "./services/audio-processor.ts";
 import { Auth, TrustedOrigins } from "./services/auth.ts";
 import { Database } from "./services/db.ts";
 import { EngineTokenService } from "./services/engine-tokens.ts";
@@ -78,6 +79,7 @@ const CoreInfraLayer = Layer.mergeAll(
 
 const DomainServicesLayer = Layer.mergeAll(
   Auth.layer,
+  AudioProcessor.layer,
   ObjectStorage.layer,
   EngineTokenService.layer,
   AssetRepository.layer,

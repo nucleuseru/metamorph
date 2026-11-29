@@ -20,6 +20,7 @@ import { createAuth, createDrizzleDatabase, isCrossSiteHttps } from "./auth.ts";
 import { schema } from "./db/schema.ts";
 import { AssetRepository, PersonaRepository, UsageRepository } from "./repositories/index.ts";
 import { AppRoutes } from "./server.ts";
+import { AudioProcessor } from "./services/audio-processor.ts";
 import { Auth, makeAuthShape } from "./services/auth.ts";
 import { EngineTokenService } from "./services/engine-tokens.ts";
 import { ObjectStorage } from "./services/storage.ts";
@@ -44,6 +45,7 @@ describe("HTTP routes", () => {
     HttpServer.layerServices,
   );
   const repoAndStorageLayer = Layer.mergeAll(
+    AudioProcessor.layerNoop,
     ObjectStorage.layerMemory(),
     EngineTokenService.layerEphemeral(),
     AssetRepository.layerMemory,

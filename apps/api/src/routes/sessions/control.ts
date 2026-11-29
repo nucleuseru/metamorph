@@ -3,10 +3,22 @@ import { TERMINAL_SESSION_STATUSES, type SessionConfigPatch } from "@metamorph/s
 import { Effect, Stream } from "effect";
 import type { HttpApiBuilder } from "effect/http-api";
 
-import { BadRequest, Conflict, Forbidden, NotFound, PayloadTooLarge } from "../../api/index.ts";
+import {
+  BadRequest,
+  Conflict,
+  Forbidden,
+  NotFound,
+  PayloadTooLarge,
+  UnprocessableEntity,
+} from "../../api/index.ts";
 import type { SessionsGroup } from "../../api/sessions.ts";
 import { CurrentSession } from "../../middleware/auth.ts";
 import { PersonaRepository } from "../../repositories/index.ts";
+import {
+  ALLOWED_AUDIO_MIME,
+  AudioProcessor,
+  normalizeMime,
+} from "../../services/audio-processor.ts";
 import { EngineTokenService } from "../../services/engine-tokens.ts";
 import { mapMultipartError } from "../helpers.ts";
 import { mapEngineClientError, type SessionHelpers } from "./helpers.ts";
@@ -25,6 +37,7 @@ export const makeSessionControlHandlers = <R>(
     const eventBus = yield* OrchestratorEventBus;
     const tokenService = yield* EngineTokenService;
     const personas = yield* PersonaRepository;
+    const audioProcessor = yield* AudioProcessor;
 
     const { resolveSignedAssetUrl, getOwnedSession, getControllableSession, mintShortLivedToken } =
       helpers;
@@ -214,10 +227,35 @@ export const makeSessionControlHandlers = <R>(
               message: `ref_image exceeds ${MAX_REF_IMAGE_BYTES} bytes.`,
             });
           }
-          if (refAudio && refAudio.bytes.byteLength > MAX_REF_AUDIO_BYTES) {
-            return yield* new PayloadTooLarge({
-              message: `ref_audio exceeds ${MAX_REF_AUDIO_BYTES} bytes.`,
-            });
+
+          let processedRefAudio = refAudio;
+          if (refAudio) {
+            if (refAudio.bytes.byteLength === 0) {
+              return yield* new BadRequest({ message: "Uploaded 'ref_audio' part is empty." });
+            }
+            if (refAudio.bytes.byteLength > MAX_REF_AUDIO_BYTES) {
+              return yield* new PayloadTooLarge({
+                message: `ref_audio exceeds ${MAX_REF_AUDIO_BYTES} bytes.`,
+              });
+            }
+            const normalizedAudioMime = normalizeMime(refAudio.mimeType);
+            if (!ALLOWED_AUDIO_MIME.has(normalizedAudioMime)) {
+              return yield* new UnprocessableEntity({
+                message: `Unsupported MIME type '${normalizedAudioMime || "unknown"}' for 'ref_audio'.`,
+              });
+            }
+            processedRefAudio = yield* audioProcessor
+              .denoiseRefAudio({
+                bytes: refAudio.bytes,
+                filename: refAudio.filename,
+                mimeType: normalizedAudioMime,
+              })
+              .pipe(Effect.mapError((err) => new UnprocessableEntity({ message: err.message })));
+            if (processedRefAudio.bytes.byteLength > MAX_REF_AUDIO_BYTES) {
+              return yield* new PayloadTooLarge({
+                message: `ref_audio exceeds ${MAX_REF_AUDIO_BYTES} bytes.`,
+              });
+            }
           }
 
           const { token } = yield* mintShortLivedToken(user.id, ready);
@@ -227,7 +265,7 @@ export const makeSessionControlHandlers = <R>(
               prompt,
               clearRefImage,
               refImage,
-              refAudio,
+              refAudio: processedRefAudio,
             })
             .pipe(Effect.mapError(mapEngineClientError));
 

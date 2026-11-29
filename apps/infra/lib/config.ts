@@ -5,7 +5,7 @@ export const config = {
   account: process.env.CDK_DEFAULT_ACCOUNT!,
   databaseName: "metamorph",
   repo: "nucleuseru/metamorph",
-  codeConnectionId: "cb9ea683-0227-4931-884e-21d129faf3a6",
+  codeConnectionId: "a0e6630d-2b8e-428d-83d3-432a00f17d88",
   clientOrigin: {
     production: "https://metamorph-edit.vercel.app",
     development: "https://metamorph-preview.vercel.app",
