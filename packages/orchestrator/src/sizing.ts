@@ -173,6 +173,9 @@ export function buildEngineEnv(input: BuildEngineEnvInput): Record<string, strin
   if (input.config.modelVolumeDir) {
     env["MODEL_VOLUME_DIR"] = input.config.modelVolumeDir;
   }
+  if (input.config.hfToken) {
+    env["HF_TOKEN"] = input.config.hfToken;
+  }
   if (input.config.videoCompileMode && input.hardware.enableVideo) {
     env["ENGINE_VIDEO_COMPILE_MODE"] = input.config.videoCompileMode;
   }

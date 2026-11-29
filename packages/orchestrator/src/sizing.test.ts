@@ -88,6 +88,7 @@ describe("Hardware sizing and engine env generation", () => {
         jwtIssuer: "https://api.example.com",
         jwtJwksUrl: "https://api.example.com/.well-known/engine-jwks.json",
         autoDownloadModels: true,
+        hfToken: "hf_test_token_123",
         videoCompileMode: "default",
       },
       idleTimeoutS: 120,
@@ -108,6 +109,7 @@ describe("Hardware sizing and engine env generation", () => {
     assert.equal(env["ENGINE_LIFECYCLE_WEBHOOK_SECRET"], "sec-789");
     assert.equal(env["ENGINE_INITIAL_PROMPT"], "cyberpunk neon jacket");
     assert.equal(env["AUTO_DOWNLOAD_MODELS"], "true");
+    assert.equal(env["HF_TOKEN"], "hf_test_token_123");
 
     const voiceOnlyHw = resolveHardwareProfile({
       modalities: ["voice"],
@@ -124,5 +126,6 @@ describe("Hardware sizing and engine env generation", () => {
       disconnectTimeoutS: 30,
     });
     assert.equal(voiceEnv["ENGINE_VIDEO_COMPILE_MODE"], undefined);
+    assert.equal(voiceEnv["HF_TOKEN"], undefined);
   });
 });

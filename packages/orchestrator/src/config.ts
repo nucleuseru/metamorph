@@ -1,4 +1,4 @@
-import { Config, Context, Effect, Layer, Option } from "effect";
+import { Config, Context, Effect, Layer, Option, Redacted } from "effect";
 
 export interface OrchestratorConfigShape {
   readonly imageRepo: string;
@@ -19,6 +19,7 @@ export interface OrchestratorConfigShape {
   readonly allowedAssetHosts: string | undefined;
   readonly autoDownloadModels: boolean;
   readonly modelVolumeDir: string | undefined;
+  readonly hfToken: string | undefined;
   readonly videoCompileMode: string | undefined;
   readonly voiceGpuIds: ReadonlyArray<string> | undefined;
   readonly videoStandardGpuIds: ReadonlyArray<string> | undefined;
@@ -61,6 +62,7 @@ export const defaultOrchestratorConfig: OrchestratorConfigShape = {
   allowedAssetHosts: undefined,
   autoDownloadModels: false,
   modelVolumeDir: undefined,
+  hfToken: undefined,
   videoCompileMode: undefined,
   voiceGpuIds: undefined,
   videoStandardGpuIds: undefined,
@@ -133,6 +135,7 @@ export class OrchestratorConfig extends Context.Service<
         Config.withDefault(defaultOrchestratorConfig.autoDownloadModels),
       );
       const modelVolumeDirOpt = yield* Config.option(Config.String("ENGINE_MODEL_VOLUME_DIR"));
+      const hfTokenOpt = yield* Config.option(Config.Redacted("HF_TOKEN"));
       const videoCompileModeOpt = yield* Config.option(Config.String("ENGINE_VIDEO_COMPILE_MODE"));
       const voiceGpuIdsOpt = yield* Config.option(Config.String("ORCHESTRATOR_VOICE_GPU_IDS"));
       const videoStandardGpuIdsOpt = yield* Config.option(
@@ -149,6 +152,8 @@ export class OrchestratorConfig extends Context.Service<
       );
 
       const webhookBaseUrl = cleanOpt(webhookBaseUrlOpt)?.replace(/\/+$/, "");
+
+      const hfTokenRaw = Option.isSome(hfTokenOpt) ? Redacted.value(hfTokenOpt.value).trim() : "";
 
       return OrchestratorConfig.of({
         imageRepo,
@@ -169,6 +174,7 @@ export class OrchestratorConfig extends Context.Service<
         allowedAssetHosts: cleanOpt(allowedAssetHostsOpt),
         autoDownloadModels,
         modelVolumeDir: cleanOpt(modelVolumeDirOpt),
+        hfToken: hfTokenRaw === "" ? undefined : hfTokenRaw,
         videoCompileMode: cleanOpt(videoCompileModeOpt),
         voiceGpuIds: parseCsvOption(voiceGpuIdsOpt),
         videoStandardGpuIds: parseCsvOption(videoStandardGpuIdsOpt),
