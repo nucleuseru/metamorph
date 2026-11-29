@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import ast
+import json
 import os
+import re
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 ENGINE_DIR = Path(__file__).resolve().parents[1]
 ENTRYPOINT = ENGINE_DIR / "docker" / "entrypoint.sh"
+PREPARE_SCRIPT = ENGINE_DIR / "docker" / "prepare_joyomni_ops.py"
 SCRIPTS_DIR = ENGINE_DIR / "scripts"
+VENDOR_JOYOMNI_OPS = (
+    ENGINE_DIR.parents[1] / "vendor" / "JoyAI-Video-Edit" / "deploy" / "joyomni_ops"
+)
 ALL_SHELL_SCRIPTS = [
     ENTRYPOINT,
     SCRIPTS_DIR / "download_models.sh",
@@ -101,12 +110,16 @@ def test_github_workflow_builds_and_deploys_all_targets() -> None:
         "- voice",
         "- full",
         "fromJSON(needs.test.outputs.targets)",
+        "provenance: false",
+        "sbom: false",
+        "/mnt/swapfile",
         (
             "INSTALL_SAGE_ATTN=${{ github.event_name == 'workflow_dispatch' "
             "&& inputs.install_sage_attn == false && '0' || '1' }}"
         ),
     ):
         assert required in content, f"Workflow missing expected entry: {required}"
+    assert "[ ! -f /swapfile ]" not in content
 
     job_if_lines = [line for line in content.splitlines() if line.startswith("    if:")]
     assert all("matrix." not in line for line in job_if_lines)
@@ -119,6 +132,10 @@ def test_github_workflow_builds_and_deploys_all_targets() -> None:
     assert "vendor/JoyAI-Video-Edit/deploy/rv2v_reference" in dockerignore_content
     assert "BUNDLE_VOICE_WEIGHTS=" in content
     assert 'NVCC_APPEND_FLAGS="--threads ${MAX_JOBS}"' in docker_content
+    assert 'NVCC_APPEND_FLAGS="--threads 1"' in docker_content
+    assert "prepare_joyomni_ops.py" in docker_content
+    assert "CUDA_HOME=/tmp/cuda-wrap" in docker_content
+    assert "joyomni_ops.has_fp8()" in docker_content
     assert "python -m pip" not in docker_content
     assert "setup.py install" not in docker_content
     assert "uv pip install --python /app/.venv/bin/python --no-build-isolation --no-deps" in (
@@ -390,3 +407,261 @@ def test_prewarm_cache_preserves_mode_sidecar_before_atomic_write() -> None:
     assert 'rm -f "${JOYOMNI_VOLUME_CACHE_ROOT}.compile_mode"' not in prewarm_src
     assert "force=True" in prewarm_src
     assert "warmed_shapes=warmed_shapes" in prewarm_src
+
+
+def _strip_cpp_comments_and_strings(text: str) -> str:
+    pattern = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"', re.DOTALL)
+    return pattern.sub("", text)
+
+
+def _assert_balanced_cpp(path: Path) -> None:
+    text = path.read_text(encoding="utf-8")
+    pp_depth = 0
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        stripped = line.lstrip()
+        if re.match(r"^#\s*(?:if|ifdef|ifndef)\b", stripped):
+            pp_depth += 1
+        elif re.match(r"^#\s*endif\b", stripped):
+            pp_depth -= 1
+            assert pp_depth >= 0, f"{path}:{lineno}: unmatched #endif"
+    assert pp_depth == 0, f"{path}: unbalanced #if/#endif (depth={pp_depth})"
+
+    brace_depth = 0
+    for ch in _strip_cpp_comments_and_strings(text):
+        if ch == "{":
+            brace_depth += 1
+        elif ch == "}":
+            brace_depth -= 1
+            assert brace_depth >= 0, f"{path}: unmatched closing brace"
+    assert brace_depth == 0, f"{path}: unbalanced braces (depth={brace_depth})"
+
+
+def _run_prepare(ops_dir: Path, cuda_archs: str) -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            str(PREPARE_SCRIPT),
+            "--src",
+            str(ops_dir),
+            "--cuda-archs",
+            cuda_archs,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+def test_prepare_joyomni_ops_splits_fp8_gemm_and_updates_setup(tmp_path: Path) -> None:
+    assert PREPARE_SCRIPT.is_file()
+    assert VENDOR_JOYOMNI_OPS.is_dir()
+
+    all_ops = tmp_path / "ops_all"
+    shutil.copytree(VENDOR_JOYOMNI_OPS, all_ops)
+    _run_prepare(all_ops, "89;90a;100a;120a")
+
+    csrc = all_ops / "csrc"
+    assert not (csrc / "fp8_gemm.cu").exists()
+    assert (csrc / "fp8_gemm_common.cuh").is_file()
+    assert (csrc / "fp8_gemm_dispatch.cpp").is_file()
+
+    expected_cu: list[str] = []
+    for family in ("89", "90", "100", "120"):
+        arch_cuh = csrc / f"fp8_gemm_sm{family}.cuh"
+        assert arch_cuh.is_file()
+        cuh_text = arch_cuh.read_text(encoding="utf-8")
+        assert "if constexpr (WithBias)" in cuh_text
+        assert "  if (bias) {" not in cuh_text
+        _assert_balanced_cpp(arch_cuh)
+        for dtype in ("bf16", "fp16"):
+            for bias in ("bias", "nobias"):
+                rel = f"csrc/fp8_gemm_sm{family}_{dtype}_{bias}.cu"
+                expected_cu.append(rel)
+                cu_path = all_ops / rel
+                assert cu_path.is_file()
+                _assert_balanced_cpp(cu_path)
+
+    _assert_balanced_cpp(csrc / "fp8_gemm_common.cuh")
+    _assert_balanced_cpp(csrc / "fp8_gemm_dispatch.cpp")
+
+    dispatch_text = (csrc / "fp8_gemm_dispatch.cpp").read_text(encoding="utf-8")
+    for required in (
+        "namespace joyomni_ops",
+        "fp8_scaled_mm(",
+        "TORCH_CHECK(",
+        "getSMVersion()",
+    ):
+        assert required in dispatch_text
+
+    for rel in expected_cu:
+        fn_name = Path(rel).stem.replace("fp8_gemm_", "fp8_")
+        decl_sig = (
+            f"void {fn_name}(\n"
+            "    torch::Tensor& out,\n"
+            "    const torch::Tensor& a,\n"
+            "    const torch::Tensor& b,\n"
+            "    const torch::Tensor& scales_a,\n"
+            "    const torch::Tensor& scales_b,\n"
+            "    const c10::optional<torch::Tensor>& bias);"
+        )
+        defn_sig = decl_sig[:-1] + " {"
+        assert decl_sig in dispatch_text
+        assert defn_sig in (all_ops / rel).read_text(encoding="utf-8")
+
+    setup_text = (all_ops / "setup.py").read_text(encoding="utf-8")
+    ast.parse(setup_text)
+    assert "csrc/fp8_gemm.cu" not in setup_text
+    assert '"csrc/fp8_gemm_dispatch.cpp"' in setup_text
+    for rel in expected_cu:
+        assert f'"{rel}"' in setup_text
+
+    # Subset arch selection emits only sm89 and sm120 (8 .cu files)
+    subset_ops = tmp_path / "ops_subset"
+    shutil.copytree(VENDOR_JOYOMNI_OPS, subset_ops)
+    _run_prepare(subset_ops, "89;120a")
+    subset_cu = sorted(p.name for p in (subset_ops / "csrc").glob("fp8_gemm_sm*.cu"))
+    assert len(subset_cu) == 8
+    assert all(name.startswith(("fp8_gemm_sm89_", "fp8_gemm_sm120_")) for name in subset_cu)
+    assert not (subset_ops / "csrc" / "fp8_gemm_sm90.cuh").exists()
+    assert not (subset_ops / "csrc" / "fp8_gemm_sm100.cuh").exists()
+    subset_dispatch = (subset_ops / "csrc" / "fp8_gemm_dispatch.cpp").read_text(encoding="utf-8")
+    assert "fp8_sm90_" not in subset_dispatch
+    assert "fp8_sm100_" not in subset_dispatch
+
+    # Empty --cuda-archs defaults to all 4 families (16 .cu files)
+    empty_ops = tmp_path / "ops_empty"
+    shutil.copytree(VENDOR_JOYOMNI_OPS, empty_ops)
+    _run_prepare(empty_ops, "")
+    empty_cu = list((empty_ops / "csrc").glob("fp8_gemm_sm*.cu"))
+    assert len(empty_cu) == 16
+
+
+def test_prepare_joyomni_ops_nvcc_wrapper_filters_gencode_per_arch(tmp_path: Path) -> None:
+    ops_dir = tmp_path / "ops"
+    shutil.copytree(VENDOR_JOYOMNI_OPS, ops_dir)
+
+    real_cuda = tmp_path / "real_cuda"
+    (real_cuda / "include").mkdir(parents=True)
+    (real_cuda / "lib64").mkdir(parents=True)
+    real_bin = real_cuda / "bin"
+    real_bin.mkdir(parents=True)
+    (real_bin / "ptxas").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (real_bin / "ptxas").chmod(0o755)
+
+    fake_nvcc = real_bin / "nvcc"
+    fake_nvcc.write_text(
+        f"#!{sys.executable}\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n",
+        encoding="utf-8",
+    )
+    fake_nvcc.chmod(0o755)
+
+    wrap_dir = tmp_path / "cuda_wrap"
+    subprocess.run(
+        [
+            sys.executable,
+            str(PREPARE_SCRIPT),
+            "--src",
+            str(ops_dir),
+            "--cuda-archs",
+            "89;90a;100a;120a",
+            "--cuda-wrap-dir",
+            str(wrap_dir),
+            "--real-cuda-home",
+            str(real_cuda),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert (wrap_dir / "include").is_symlink()
+    assert (wrap_dir / "lib64").is_symlink()
+    assert (wrap_dir / "bin" / "ptxas").is_symlink()
+    wrapped_nvcc = wrap_dir / "bin" / "nvcc"
+    assert wrapped_nvcc.is_file() and not wrapped_nvcc.is_symlink()
+
+    def invoke(*args: str) -> list[str]:
+        res = subprocess.run(
+            [str(wrapped_nvcc), *args],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(res.stdout)
+
+    assert invoke("--version") == ["--version"]
+
+    all_gencodes = [
+        "-gencode=arch=compute_89,code=sm_89",
+        "-gencode=arch=compute_90a,code=sm_90a",
+        "-gencode=arch=compute_100a,code=sm_100a",
+        "-gencode=arch=compute_120a,code=sm_120a",
+    ]
+    assert invoke("-O3", *all_gencodes, "-c", "csrc/rmsnorm.cu") == [
+        "-O3",
+        *all_gencodes,
+        "-c",
+        "csrc/rmsnorm.cu",
+    ]
+
+    assert invoke("-O3", *all_gencodes, "-c", "csrc/fp8_gemm_sm89_bf16_bias.cu") == [
+        "-O3",
+        "-gencode=arch=compute_89,code=sm_89",
+        "-c",
+        "csrc/fp8_gemm_sm89_bf16_bias.cu",
+    ]
+
+    sm90_mixed = invoke(
+        "-O3",
+        "-gencode",
+        "arch=compute_89,code=sm_89",
+        "-gencode",
+        "arch=compute_90a,code=sm_90a",
+        "--generate-code=arch=compute_100a,code=sm_100a",
+        "--generate-code",
+        "arch=compute_120a,code=sm_120a",
+        "-c",
+        "csrc/fp8_gemm_sm90_fp16_nobias.cu",
+    )
+    assert sm90_mixed == [
+        "-O3",
+        "-gencode",
+        "arch=compute_90a,code=sm_90a",
+        "-c",
+        "csrc/fp8_gemm_sm90_fp16_nobias.cu",
+    ]
+
+    assert invoke("-O3", *all_gencodes, "-c", "csrc/fp8_gemm_sm100_bf16_nobias.cu") == [
+        "-O3",
+        "-gencode=arch=compute_100a,code=sm_100a",
+        "-c",
+        "csrc/fp8_gemm_sm100_bf16_nobias.cu",
+    ]
+
+    sm120_with_ptx = invoke(
+        "-O3",
+        *all_gencodes,
+        "-gencode=arch=compute_120,code=compute_120",
+        "-c",
+        "csrc/fp8_gemm_sm120_bf16_bias.cu",
+    )
+    assert sm120_with_ptx == [
+        "-O3",
+        "-gencode=arch=compute_120a,code=sm_120a",
+        "-gencode=arch=compute_120,code=compute_120",
+        "-c",
+        "csrc/fp8_gemm_sm120_bf16_bias.cu",
+    ]
+
+    fail_res = subprocess.run(
+        [
+            str(wrapped_nvcc),
+            "-gencode=arch=compute_89,code=sm_89",
+            "-c",
+            "csrc/fp8_gemm_sm90_bf16_bias.cu",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert fail_res.returncode != 0
+    assert "No -gencode flags matched" in fail_res.stderr

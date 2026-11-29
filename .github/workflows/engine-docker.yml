@@ -179,14 +179,44 @@ jobs:
       - name: Free runner disk space for GPU builds
         if: matrix.target != 'mock'
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           docker system prune -af || true
-          if [ "${{ matrix.target }}" = "full" ] && [ ! -f /swapfile ]; then
-            sudo fallocate -l 8G /swapfile
-            sudo chmod 600 /swapfile
-            sudo mkswap /swapfile
-            sudo swapon /swapfile
+          if [ "${{ matrix.target }}" = "full" ]; then
+            TARGET_SWAP_MB=12288
+            if mountpoint -q /mnt; then
+              sudo swapoff /mnt/swapfile 2>/dev/null || true
+              sudo rm -f /mnt/swapfile
+              mnt_avail_mb="$(df -BM --output=avail /mnt | tail -n1 | tr -dc '0-9')"
+              swap_mb=$(( mnt_avail_mb - 1024 ))
+              if [ "$swap_mb" -gt "$TARGET_SWAP_MB" ]; then
+                swap_mb="$TARGET_SWAP_MB"
+              fi
+              if [ "$swap_mb" -ge 4096 ]; then
+                sudo fallocate -l "${swap_mb}M" /mnt/swapfile
+                sudo chmod 600 /mnt/swapfile
+                sudo mkswap /mnt/swapfile
+                sudo swapon /mnt/swapfile
+              fi
+            else
+              cur_swap_mb="$(free -m | awk '/^Swap:/ {print $2}')"
+              cur_swap_mb="${cur_swap_mb:-0}"
+              if [ "$cur_swap_mb" -lt 8192 ] && [ ! -f /swapfile-build ]; then
+                root_avail_mb="$(df -BM --output=avail / | tail -n1 | tr -dc '0-9')"
+                max_by_disk=$(( root_avail_mb - 25600 ))
+                swap_mb=$(( TARGET_SWAP_MB - cur_swap_mb ))
+                if [ "$swap_mb" -gt "$max_by_disk" ]; then
+                  swap_mb="$max_by_disk"
+                fi
+                if [ "$swap_mb" -ge 2048 ]; then
+                  sudo fallocate -l "${swap_mb}M" /swapfile-build
+                  sudo chmod 600 /swapfile-build
+                  sudo mkswap /swapfile-build
+                  sudo swapon /swapfile-build
+                fi
+              fi
+            fi
           fi
+          swapon --show || true
           free -h
           df -h
 
@@ -228,6 +258,8 @@ jobs:
           platforms: linux/amd64
           push: ${{ steps.flags.outputs.should_push == 'true' }}
           load: ${{ steps.flags.outputs.should_load == 'true' }}
+          provenance: false
+          sbom: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: ${{ steps.flags.outputs.cache_from }}

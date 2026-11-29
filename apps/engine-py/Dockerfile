@@ -229,21 +229,30 @@ RUN uv sync --frozen --no-dev --no-install-workspace --package metamorph-engine 
 
 COPY vendor/JoyAI-Video-Edit/deploy/joyomni_ops /tmp/joyomni_ops
 COPY vendor/JoyAI-Video-Edit/deploy/sageattention-cudagraph-stream.patch /tmp/sageattention-cudagraph-stream.patch
+COPY apps/engine-py/docker/prepare_joyomni_ops.py /tmp/prepare_joyomni_ops.py
 
 # Build joyomni_ops (FP8 GEMM via pinned CUTLASS commit dcf215af when BUILD_FP8=1)
 RUN if [ "${BUILD_FP8}" = "1" ]; then \
         git clone --filter=blob:none https://github.com/NVIDIA/cutlass.git /tmp/cutlass \
         && git -C /tmp/cutlass checkout dcf215af \
-        && JOYOMNI_OPS_CUTLASS_DIR=/tmp/cutlass \
+        && /app/.venv/bin/python /tmp/prepare_joyomni_ops.py \
+            --src /tmp/joyomni_ops \
+            --cuda-archs "${CUDA_ARCHS}" \
+            --cuda-wrap-dir /tmp/cuda-wrap \
+            --real-cuda-home "${CUDA_HOME}" \
+        && CUDA_HOME=/tmp/cuda-wrap \
+           JOYOMNI_OPS_CUTLASS_DIR=/tmp/cutlass \
            JOYOMNI_OPS_CUDA_ARCHS="${CUDA_ARCHS}" \
-           uv pip install --python /app/.venv/bin/python --no-build-isolation --no-deps /tmp/joyomni_ops \
-        && rm -rf /tmp/cutlass; \
+           NVCC_APPEND_FLAGS="--threads 1" \
+           uv pip install --python /app/.venv/bin/python --no-build-isolation --no-deps --no-cache /tmp/joyomni_ops \
+        && rm -rf /tmp/cutlass /tmp/cuda-wrap; \
     else \
         JOYOMNI_OPS_NO_FP8=1 \
         JOYOMNI_OPS_CUDA_ARCHS="${CUDA_ARCHS}" \
-        uv pip install --python /app/.venv/bin/python --no-build-isolation --no-deps /tmp/joyomni_ops; \
+        NVCC_APPEND_FLAGS="--threads 1" \
+        uv pip install --python /app/.venv/bin/python --no-build-isolation --no-deps --no-cache /tmp/joyomni_ops; \
     fi \
-    && rm -rf /tmp/joyomni_ops
+    && rm -rf /tmp/joyomni_ops /tmp/prepare_joyomni_ops.py
 
 # Optional SageAttention 2.2.0 (default on for full target; used at runtime on RTX 5090 / sm_120)
 RUN if [ "${INSTALL_SAGE_ATTN}" = "1" ]; then \
@@ -254,7 +263,7 @@ RUN if [ "${INSTALL_SAGE_ATTN}" = "1" ]; then \
         && TORCH_CUDA_ARCH_LIST="${SAGE_CUDA_ARCH_LIST}" \
            EXT_PARALLEL="${SAGE_EXT_PARALLEL}" \
            NVCC_APPEND_FLAGS="--threads ${MAX_JOBS}" \
-           uv pip install --python /app/.venv/bin/python --no-build-isolation --no-deps . \
+           uv pip install --python /app/.venv/bin/python --no-build-isolation --no-deps --no-cache . \
         && cd /app \
         && rm -rf /tmp/SageAttention; \
     fi \
@@ -286,6 +295,7 @@ RUN uv pip install --python /app/.venv/bin/python --no-cache --no-deps --editabl
 # ==============================================================================
 FROM ubuntu:22.04 AS full
 
+ARG BUILD_FP8=1
 ARG INSTALL_SAGE_ATTN=1
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -320,6 +330,7 @@ COPY apps/engine-py/scripts ./scripts
 RUN chmod +x /app/docker/entrypoint.sh /app/scripts/download_models.sh /app/scripts/prewarm_cache.sh /app/scripts/prune_xlsr.py /app/scripts/optimize_voice_checkpoints.py \
     && mkdir -p /models \
     && python -c "import ctypes, torch, torchvision, torchaudio, transformers, diffusers, av, cv2, numpy, PIL, scipy, metamorph_engine, joyomni_ops; assert numpy.__version__ == '2.2.6' and PIL.__version__ == '12.2.0'; ctypes.CDLL('libnvjpeg.so.12'); print('full runtime ok:', torch.__version__, numpy.__version__, PIL.__version__)" \
+    && if [ "${BUILD_FP8}" = "1" ]; then python -c "import joyomni_ops; assert joyomni_ops.has_fp8(), 'joyomni_ops built without FP8'"; fi \
     && if [ "${INSTALL_SAGE_ATTN}" = "1" ]; then python -c "import sageattention"; fi
 
 ENV ENGINE_BACKEND=gpu \
