@@ -100,7 +100,7 @@ jobs:
             esac
             echo "matrix={\"include\":[{\"target\":\"${INPUT_TARGETS}\",\"size\":\"${size}\"}]}" >> "$GITHUB_OUTPUT"
           else
-            echo 'matrix={"include":[{"target":"mock","size":"medium"},{"target":"voice","size":"large"},{"target":"full","size":"xlarge"}]}' >> "$GITHUB_OUTPUT"
+            echo 'matrix={"include":[{"target":"mock","size":"medium"},{"target":"voice","size":"large"},{"target":"full","size":"large"}]}' >> "$GITHUB_OUTPUT"
           fi
 
       - name: Checkout repository with submodules
