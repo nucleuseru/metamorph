@@ -161,7 +161,7 @@ describe("Metamorph Infra", () => {
     template.hasResourceProperties("AWS::CodeBuild::Project", {
       Name: "metamorph-engine-builder",
       Environment: Match.objectLike({
-        ComputeType: "BUILD_GENERAL1_LARGE",
+        ComputeType: "BUILD_GENERAL1_XLARGE",
         PrivilegedMode: true,
       }),
       Source: Match.objectLike({

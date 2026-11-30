@@ -49,8 +49,8 @@ export class RunnerStack extends cdk.Stack {
       timeout: cdk.Duration.minutes(60),
       environment: {
         buildImage: codebuild.LinuxBuildImage.STANDARD_7_0,
-        // 8 vCPU, 15 GiB RAM, 128 GB disk: fast parallel nvcc without over-provisioning.
-        computeType: codebuild.ComputeType.LARGE,
+        // 16 vCPU, 30 GiB RAM, 128 GB disk: headroom for split CUTLASS FP8 CUDA compilation.
+        computeType: codebuild.ComputeType.X_LARGE,
         privileged: true,
       },
       source: codebuild.Source.gitHub({

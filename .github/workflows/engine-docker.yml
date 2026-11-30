@@ -61,7 +61,7 @@ on:
       max_jobs:
         description: "Parallel CUDA compiler jobs (full target)"
         type: string
-        default: "6"
+        default: "1"
       push:
         description: "Push built images to Docker Hub"
         type: boolean
@@ -233,7 +233,7 @@ jobs:
             INSTALL_SAGE_ATTN=${{ github.event_name == 'workflow_dispatch' && inputs.install_sage_attn == false && '0' || '1' }}
             INSTALL_FA4=${{ github.event_name == 'workflow_dispatch' && inputs.install_fa4 == true && '1' || '0' }}
             BUNDLE_VOICE_WEIGHTS=${{ github.event_name == 'workflow_dispatch' && inputs.bundle_voice_weights == false && '0' || '1' }}
-            MAX_JOBS=${{ inputs.max_jobs || '6' }}
+            MAX_JOBS=${{ inputs.max_jobs || '1' }}
 
       - name: Smoke-test mock container
         if: steps.flags.outputs.should_load == 'true'

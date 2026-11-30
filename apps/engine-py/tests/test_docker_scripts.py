@@ -113,7 +113,7 @@ def test_github_workflow_builds_and_deploys_all_targets() -> None:
         "provenance: false",
         "sbom: false",
         "codebuild-metamorph-engine-builder-",
-        "MAX_JOBS=${{ inputs.max_jobs || '6' }}",
+        "MAX_JOBS=${{ inputs.max_jobs || '1' }}",
         (
             "INSTALL_SAGE_ATTN=${{ github.event_name == 'workflow_dispatch' "
             "&& inputs.install_sage_attn == false && '0' || '1' }}"
