@@ -34,8 +34,8 @@ export class PipelineStack extends cdk.Stack {
       pipelineName: `Pipeline-${props.environmentName}`,
       codeBuildDefaults: {
         buildEnvironment: {
-          buildImage: codebuild.LinuxArmBuildImage.AMAZON_LINUX_2023_STANDARD_3_0,
-          computeType: codebuild.ComputeType.SMALL,
+          buildImage: codebuild.LinuxArmBuildImage.AMAZON_LINUX_2023_STANDARD_4_0,
+          computeType: codebuild.ComputeType.LARGE,
         },
       },
       synth: new ShellStep("Synth", {

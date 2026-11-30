@@ -94,7 +94,7 @@ jobs:
             echo 'matrix={"include":[{"target":"mock","size":"medium"}]}' >> "$GITHUB_OUTPUT"
           elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TARGETS" ] && [ "$INPUT_TARGETS" != "all" ]; then
             case "$INPUT_TARGETS" in
-              full)  size="xlarge" ;;
+              full)  size="large" ;;
               voice) size="large" ;;
               *)     size="medium" ;;
             esac

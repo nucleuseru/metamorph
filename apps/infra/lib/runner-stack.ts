@@ -5,7 +5,6 @@ import { Construct } from "constructs";
 
 import { config } from "./config";
 
-/** Ephemeral AWS CodeBuild runner for GitHub Actions `full` engine Docker builds. */
 export class RunnerStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
     super(scope, id, props);
@@ -19,8 +18,6 @@ export class RunnerStack extends cdk.Stack {
     const account = this.account;
     const connectionArn = `arn:aws:codeconnections:${region}:${account}:connection/${config.codeConnectionId}`;
 
-    // Inline the CodeConnections policy on the service role so it is attached
-    // atomically before CloudFormation creates AWS::CodeBuild::Project.
     const serviceRole = new iam.Role(this, "EngineDockerRunnerRole", {
       assumedBy: new iam.ServicePrincipal("codebuild.amazonaws.com"),
       inlinePolicies: {
@@ -44,12 +41,12 @@ export class RunnerStack extends cdk.Stack {
 
     const project = new codebuild.Project(this, "EngineDockerRunner", {
       projectName: "metamorph-engine-builder",
-      description: "Ephemeral GitHub Actions runner for metamorph-engine full CUDA Docker builds",
+      description: "GitHub Actions runner for metamorph",
       role: serviceRole,
-      timeout: cdk.Duration.minutes(60),
+      timeout: cdk.Duration.hours(2),
       environment: {
-        buildImage: codebuild.LinuxBuildImage.STANDARD_7_0,
-        computeType: codebuild.ComputeType.X_LARGE,
+        buildImage: codebuild.LinuxBuildImage.AMAZON_LINUX_2023_6,
+        computeType: codebuild.ComputeType.LARGE,
         privileged: true,
       },
       source: codebuild.Source.gitHub({
