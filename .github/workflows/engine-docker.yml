@@ -61,7 +61,7 @@ on:
       max_jobs:
         description: "Parallel CUDA compiler jobs (full target)"
         type: string
-        default: "1"
+        default: "8"
       push:
         description: "Push built images to Docker Hub"
         type: boolean
@@ -77,22 +77,30 @@ concurrency:
 jobs:
   test:
     name: Test & Lint engine-py
-    runs-on: ubuntu-latest
+    runs-on:
+      - "codebuild-metamorph-engine-builder-${{ github.run_id }}-${{ github.run_attempt }}"
+      - "instance-size:medium"
+      - "job:test"
     outputs:
-      targets: ${{ steps.plan.outputs.targets }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
-      - name: Determine image build targets
+      - name: Determine image build matrix
         id: plan
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TARGETS: ${{ inputs.targets }}
         run: |
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            echo 'targets=["mock"]' >> "$GITHUB_OUTPUT"
+            echo 'matrix={"include":[{"target":"mock","size":"medium"}]}' >> "$GITHUB_OUTPUT"
           elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TARGETS" ] && [ "$INPUT_TARGETS" != "all" ]; then
-            echo "targets=[\"${INPUT_TARGETS}\"]" >> "$GITHUB_OUTPUT"
+            case "$INPUT_TARGETS" in
+              full)  size="xlarge" ;;
+              voice) size="large" ;;
+              *)     size="medium" ;;
+            esac
+            echo "matrix={\"include\":[{\"target\":\"${INPUT_TARGETS}\",\"size\":\"${size}\"}]}" >> "$GITHUB_OUTPUT"
           else
-            echo 'targets=["mock","voice","full"]' >> "$GITHUB_OUTPUT"
+            echo 'matrix={"include":[{"target":"mock","size":"medium"},{"target":"voice","size":"large"},{"target":"full","size":"xlarge"}]}' >> "$GITHUB_OUTPUT"
           fi
 
       - name: Checkout repository with submodules
@@ -123,11 +131,13 @@ jobs:
   build-and-deploy:
     name: Build & Deploy (${{ matrix.target }})
     needs: test
-    runs-on: ubuntu-latest
+    runs-on:
+      - "codebuild-metamorph-engine-builder-${{ github.run_id }}-${{ github.run_attempt }}"
+      - "instance-size:${{ matrix.size }}"
+      - "target:${{ matrix.target }}"
     strategy:
       fail-fast: false
-      matrix:
-        target: ${{ fromJSON(needs.test.outputs.targets) }}
+      matrix: ${{ fromJSON(needs.test.outputs.matrix) }}
 
     steps:
       - name: Determine build & push flags
@@ -176,20 +186,6 @@ jobs:
             fi
           } >> "$GITHUB_OUTPUT"
 
-      - name: Free runner disk space for GPU builds
-        if: matrix.target != 'mock'
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
-          docker system prune -af || true
-          if [ "${{ matrix.target }}" = "full" ] && [ ! -f /swapfile ]; then
-            sudo fallocate -l 8G /swapfile
-            sudo chmod 600 /swapfile
-            sudo mkswap /swapfile
-            sudo swapon /swapfile
-          fi
-          free -h
-          df -h
-
       - name: Checkout repository with submodules
         uses: actions/checkout@v6
         with:
@@ -228,6 +224,8 @@ jobs:
           platforms: linux/amd64
           push: ${{ steps.flags.outputs.should_push == 'true' }}
           load: ${{ steps.flags.outputs.should_load == 'true' }}
+          provenance: false
+          sbom: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: ${{ steps.flags.outputs.cache_from }}
@@ -238,7 +236,7 @@ jobs:
             INSTALL_SAGE_ATTN=${{ github.event_name == 'workflow_dispatch' && inputs.install_sage_attn == false && '0' || '1' }}
             INSTALL_FA4=${{ github.event_name == 'workflow_dispatch' && inputs.install_fa4 == true && '1' || '0' }}
             BUNDLE_VOICE_WEIGHTS=${{ github.event_name == 'workflow_dispatch' && inputs.bundle_voice_weights == false && '0' || '1' }}
-            MAX_JOBS=${{ inputs.max_jobs || '1' }}
+            MAX_JOBS=${{ inputs.max_jobs || '8' }}
 
       - name: Smoke-test mock container
         if: steps.flags.outputs.should_load == 'true'
