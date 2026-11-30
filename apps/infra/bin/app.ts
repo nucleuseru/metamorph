@@ -3,6 +3,7 @@ import * as cdk from "aws-cdk-lib/core";
 
 import { config } from "../lib/config";
 import { PipelineStack } from "../lib/pipeline-stack";
+import { RunnerStack } from "../lib/runner-stack";
 
 const app = new cdk.App();
 
@@ -24,5 +25,8 @@ new PipelineStack(app, "Pipeline-Production", {
   branchName: "main",
   environmentName: "production",
 });
+
+// oxlint-disable-next-line eslint/no-new
+new RunnerStack(app, "EngineRunnerStack", { env });
 
 app.synth();

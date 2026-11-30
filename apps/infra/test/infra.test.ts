@@ -7,6 +7,7 @@ import { Match, Template } from "aws-cdk-lib/assertions";
 
 import { AppStage } from "../lib/app-stage";
 import { PipelineStack } from "../lib/pipeline-stack";
+import { RunnerStack } from "../lib/runner-stack";
 
 const env = { account: "123456789012", region: "eu-north-1" };
 
@@ -150,5 +151,39 @@ describe("Metamorph Infra", () => {
     } finally {
       fs.rmSync(outDir, { recursive: true, force: true });
     }
+  });
+
+  test("EngineRunnerStack provisions CodeBuild GitHub Actions runner with balanced compute", () => {
+    const app = new cdk.App();
+    const runnerStack = new RunnerStack(app, "EngineRunnerStack", { env });
+    const template = Template.fromStack(runnerStack);
+
+    template.hasResourceProperties("AWS::CodeBuild::Project", {
+      Name: "metamorph-engine-builder",
+      Environment: Match.objectLike({
+        ComputeType: "BUILD_GENERAL1_LARGE",
+        PrivilegedMode: true,
+      }),
+      Source: Match.objectLike({
+        Type: "GITHUB",
+        Auth: {
+          Type: "CODECONNECTIONS",
+          Resource: Match.stringLikeRegexp(
+            "arn:aws:codeconnections:eu-north-1:123456789012:connection/",
+          ),
+        },
+      }),
+      Triggers: {
+        Webhook: true,
+        FilterGroups: [
+          [
+            Match.objectLike({
+              Type: "EVENT",
+              Pattern: "WORKFLOW_JOB_QUEUED",
+            }),
+          ],
+        ],
+      },
+    });
   });
 });

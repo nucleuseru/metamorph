@@ -61,7 +61,7 @@ on:
       max_jobs:
         description: "Parallel CUDA compiler jobs (full target)"
         type: string
-        default: "1"
+        default: "6"
       push:
         description: "Push built images to Docker Hub"
         type: boolean
@@ -123,7 +123,7 @@ jobs:
   build-and-deploy:
     name: Build & Deploy (${{ matrix.target }})
     needs: test
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.target == 'full' && format('codebuild-metamorph-engine-builder-{0}-{1}', github.run_id, github.run_attempt) || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -176,48 +176,11 @@ jobs:
             fi
           } >> "$GITHUB_OUTPUT"
 
-      - name: Free runner disk space for GPU builds
-        if: matrix.target != 'mock'
+      - name: Free runner disk space for voice build
+        if: matrix.target == 'voice'
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           docker system prune -af || true
-          if [ "${{ matrix.target }}" = "full" ]; then
-            TARGET_SWAP_MB=12288
-            if mountpoint -q /mnt; then
-              sudo swapoff /mnt/swapfile 2>/dev/null || true
-              sudo rm -f /mnt/swapfile
-              mnt_avail_mb="$(df -BM --output=avail /mnt | tail -n1 | tr -dc '0-9')"
-              swap_mb=$(( mnt_avail_mb - 1024 ))
-              if [ "$swap_mb" -gt "$TARGET_SWAP_MB" ]; then
-                swap_mb="$TARGET_SWAP_MB"
-              fi
-              if [ "$swap_mb" -ge 4096 ]; then
-                sudo fallocate -l "${swap_mb}M" /mnt/swapfile
-                sudo chmod 600 /mnt/swapfile
-                sudo mkswap /mnt/swapfile
-                sudo swapon /mnt/swapfile
-              fi
-            else
-              cur_swap_mb="$(free -m | awk '/^Swap:/ {print $2}')"
-              cur_swap_mb="${cur_swap_mb:-0}"
-              if [ "$cur_swap_mb" -lt 8192 ] && [ ! -f /swapfile-build ]; then
-                root_avail_mb="$(df -BM --output=avail / | tail -n1 | tr -dc '0-9')"
-                max_by_disk=$(( root_avail_mb - 25600 ))
-                swap_mb=$(( TARGET_SWAP_MB - cur_swap_mb ))
-                if [ "$swap_mb" -gt "$max_by_disk" ]; then
-                  swap_mb="$max_by_disk"
-                fi
-                if [ "$swap_mb" -ge 2048 ]; then
-                  sudo fallocate -l "${swap_mb}M" /swapfile-build
-                  sudo chmod 600 /swapfile-build
-                  sudo mkswap /swapfile-build
-                  sudo swapon /swapfile-build
-                fi
-              fi
-            fi
-          fi
-          swapon --show || true
-          free -h
           df -h
 
       - name: Checkout repository with submodules
@@ -270,7 +233,7 @@ jobs:
             INSTALL_SAGE_ATTN=${{ github.event_name == 'workflow_dispatch' && inputs.install_sage_attn == false && '0' || '1' }}
             INSTALL_FA4=${{ github.event_name == 'workflow_dispatch' && inputs.install_fa4 == true && '1' || '0' }}
             BUNDLE_VOICE_WEIGHTS=${{ github.event_name == 'workflow_dispatch' && inputs.bundle_voice_weights == false && '0' || '1' }}
-            MAX_JOBS=${{ inputs.max_jobs || '1' }}
+            MAX_JOBS=${{ inputs.max_jobs || '6' }}
 
       - name: Smoke-test mock container
         if: steps.flags.outputs.should_load == 'true'
