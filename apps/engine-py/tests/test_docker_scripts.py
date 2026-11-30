@@ -100,7 +100,7 @@ def test_github_workflow_builds_and_deploys_all_targets() -> None:
         "- mock",
         "- voice",
         "- full",
-        "fromJSON(needs.test.outputs.targets)",
+        "fromJSON(needs.test.outputs.matrix)",
         (
             "INSTALL_SAGE_ATTN=${{ github.event_name == 'workflow_dispatch' "
             "&& inputs.install_sage_attn == false && '0' || '1' }}"
