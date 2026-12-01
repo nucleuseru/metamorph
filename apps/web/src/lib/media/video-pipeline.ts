@@ -73,14 +73,22 @@ function isAnnexBKeyframe(payload: Uint8Array): boolean {
   return false;
 }
 
+const VIDEO_CAPTURE_BACKPRESSURE_BYTES = 192 * 1024;
+const MAX_MJPEG_RENDER_QUEUE = 12;
+
 export interface VideoPipelineCallbacks {
   onEncodedFrame: (bytes: Uint8Array, codec: VideoCodecType, ptsUs: bigint, flags: number) => void;
   onDecodedFrame?: () => void;
+  getBufferedBytes?: () => number;
 }
 
 export class VideoPipeline {
   private captureTimer: number | null = null;
   private backpressureResetTimer: number | null = null;
+  private renderRafId: number | null = null;
+  private lastMjpegRenderMs = 0;
+  private mjpegRenderInFlight = false;
+  private mjpegRenderQueue: Array<{ payload: Uint8Array; ptsUs: bigint }> = [];
   private captureCanvas: HTMLCanvasElement | null = null;
   private captureCtx: CanvasRenderingContext2D | null = null;
   private renderCanvas: HTMLCanvasElement | null = null;
@@ -89,6 +97,7 @@ export class VideoPipeline {
   private encoder: VideoEncoder | null = null;
   private decoder: VideoDecoder | null = null;
   private awaitingKeyframe = true;
+  private forceNextKeyframe = false;
   private encodingInFlight = false;
   private paused = false;
   private inputCodec: VideoCodecType = VideoCodec.MJPEG;
@@ -97,7 +106,7 @@ export class VideoPipeline {
   private height = 480;
   private baseFps = 24;
   private effectiveFps = 24;
-  private jpegQuality = 0.8;
+  private jpegQuality = 0.58;
   private frameCounter = 0;
   private callbacks: VideoPipelineCallbacks;
 
@@ -128,10 +137,14 @@ export class VideoPipeline {
     this.effectiveFps = this.baseFps;
     this.inputCodec = options.inputCodec;
     this.outputCodec = options.outputCodec;
-    this.jpegQuality = Math.max(0.5, Math.min(0.95, options.captureQuality ?? 0.8));
+    this.jpegQuality = Math.max(0.4, Math.min(0.9, options.captureQuality ?? 0.58));
     this.paused = options.paused ?? false;
     this.frameCounter = 0;
     this.awaitingKeyframe = true;
+    this.forceNextKeyframe = false;
+    this.mjpegRenderQueue = [];
+    this.mjpegRenderInFlight = false;
+    this.lastMjpegRenderMs = 0;
 
     this.captureCanvas = document.createElement("canvas");
     this.captureCanvas.width = this.width;
@@ -143,6 +156,8 @@ export class VideoPipeline {
     }
     if (this.outputCodec === VideoCodec.H264_ANNEXB) {
       this.setupH264Decoder();
+    } else {
+      this.startRenderPacer();
     }
 
     this.restartCaptureTimer();
@@ -176,7 +191,7 @@ export class VideoPipeline {
       codec: "avc1.42001f",
       width: this.width,
       height: this.height,
-      bitrate: 1_500_000,
+      bitrate: 1_200_000,
       framerate: this.baseFps,
       latencyMode: "realtime",
       avc: { format: "annexb" },
@@ -217,20 +232,31 @@ export class VideoPipeline {
     this.setupH264Decoder();
   }
 
+  requestKeyframe(): void {
+    this.forceNextKeyframe = true;
+  }
+
   notifyBackpressure(): void {
-    const throttled = Math.max(10, Math.round(this.baseFps * 0.75));
+    const throttled = Math.max(8, Math.round(this.effectiveFps * 0.8));
     if (throttled < this.effectiveFps) {
       this.effectiveFps = throttled;
       this.restartCaptureTimer();
     }
+    this.scheduleBackpressureRecovery();
+  }
+
+  private scheduleBackpressureRecovery(): void {
     if (this.backpressureResetTimer !== null) {
       window.clearTimeout(this.backpressureResetTimer);
     }
     this.backpressureResetTimer = window.setTimeout(() => {
       this.backpressureResetTimer = null;
-      if (this.effectiveFps !== this.baseFps && this.captureTimer !== null) {
-        this.effectiveFps = this.baseFps;
+      if (this.effectiveFps < this.baseFps && this.captureTimer !== null) {
+        this.effectiveFps = Math.min(this.baseFps, this.effectiveFps + 4);
         this.restartCaptureTimer();
+        if (this.effectiveFps < this.baseFps) {
+          this.scheduleBackpressureRecovery();
+        }
       }
     }, 3_000);
   }
@@ -239,6 +265,12 @@ export class VideoPipeline {
     if (this.paused || this.encodingInFlight) return;
     if (!this.videoEl || this.videoEl.readyState < 2) return;
     if (!this.captureCtx || !this.captureCanvas) return;
+
+    const buffered = this.callbacks.getBufferedBytes?.() ?? 0;
+    if (buffered > VIDEO_CAPTURE_BACKPRESSURE_BYTES) {
+      this.notifyBackpressure();
+      return;
+    }
 
     this.encodingInFlight = true;
     try {
@@ -250,7 +282,8 @@ export class VideoPipeline {
         const frame = new VideoFrame(this.captureCanvas, {
           timestamp: Number(ptsUs),
         });
-        const isKey = this.frameCounter % (this.baseFps * 2) === 0;
+        const isKey = this.forceNextKeyframe || this.frameCounter % (this.baseFps * 2) === 0;
+        this.forceNextKeyframe = false;
         this.encoder.encode(frame, { keyFrame: isKey });
         frame.close();
         this.frameCounter++;
@@ -266,6 +299,46 @@ export class VideoPipeline {
     } finally {
       this.encodingInFlight = false;
     }
+  }
+
+  private startRenderPacer(): void {
+    if (this.renderRafId !== null) return;
+    const step = (nowMs: number) => {
+      this.renderRafId = window.requestAnimationFrame(step);
+      if (this.mjpegRenderInFlight || this.mjpegRenderQueue.length === 0) return;
+      const baseInterval = 1000 / Math.max(1, this.baseFps);
+      const targetInterval = this.mjpegRenderQueue.length > 6 ? baseInterval * 0.8 : baseInterval;
+      if (this.lastMjpegRenderMs > 0 && nowMs - this.lastMjpegRenderMs < targetInterval) {
+        return;
+      }
+      const next = this.mjpegRenderQueue.shift();
+      if (!next || !this.renderCtx || !this.renderCanvas) return;
+      this.lastMjpegRenderMs = nowMs;
+      this.mjpegRenderInFlight = true;
+      const blob = new Blob([next.payload as Uint8Array<ArrayBuffer>], { type: "image/jpeg" });
+      void createImageBitmap(blob)
+        .then((bitmap) => {
+          try {
+            if (this.renderCtx && this.renderCanvas) {
+              this.renderCtx.drawImage(
+                bitmap,
+                0,
+                0,
+                this.renderCanvas.width,
+                this.renderCanvas.height,
+              );
+              this.callbacks.onDecodedFrame?.();
+            }
+          } finally {
+            bitmap.close();
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          this.mjpegRenderInFlight = false;
+        });
+    };
+    this.renderRafId = window.requestAnimationFrame(step);
   }
 
   async renderIncomingFrame(
@@ -296,13 +369,9 @@ export class VideoPipeline {
     if (!this.renderCtx || !this.renderCanvas) return;
     const copy = new Uint8Array(payload.byteLength);
     copy.set(payload);
-    const blob = new Blob([copy], { type: "image/jpeg" });
-    const bitmap = await createImageBitmap(blob);
-    try {
-      this.renderCtx.drawImage(bitmap, 0, 0, this.renderCanvas.width, this.renderCanvas.height);
-      this.callbacks.onDecodedFrame?.();
-    } finally {
-      bitmap.close();
+    this.mjpegRenderQueue.push({ payload: copy, ptsUs });
+    if (this.mjpegRenderQueue.length > MAX_MJPEG_RENDER_QUEUE) {
+      this.mjpegRenderQueue.splice(0, this.mjpegRenderQueue.length - MAX_MJPEG_RENDER_QUEUE);
     }
   }
 
@@ -319,6 +388,12 @@ export class VideoPipeline {
       window.clearTimeout(this.backpressureResetTimer);
       this.backpressureResetTimer = null;
     }
+    if (this.renderRafId !== null) {
+      window.cancelAnimationFrame(this.renderRafId);
+      this.renderRafId = null;
+    }
+    this.mjpegRenderQueue = [];
+    this.mjpegRenderInFlight = false;
     if (this.encoder) {
       try {
         this.encoder.close();

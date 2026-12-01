@@ -70,10 +70,14 @@ if [ "${ENGINE_BACKEND:-gpu}" = "gpu" ] && command -v nvidia-smi >/dev/null 2>&1
                 export JOYOMNI_SAGE_ATTN="${JOYOMNI_SAGE_ATTN:-0}"
                 export JOYOMNI_LOW_VRAM="${JOYOMNI_LOW_VRAM:-0}"
                 ;;
-            *5090*)
+            *5090*|*pro_6000*|*6000*blackwell*|*rtx_pro*)
                 export JOYOMNI_FA4_ATTN="${JOYOMNI_FA4_ATTN:-0}"
                 export JOYOMNI_FP8_FAST_ACCUM="${JOYOMNI_FP8_FAST_ACCUM:-1}"
-                export JOYOMNI_LOW_VRAM="${JOYOMNI_LOW_VRAM:-1}"
+                if [ -z "${JOYOMNI_LOW_VRAM:-}" ] && [ -n "$GPU_VRAM_MB" ] && [ "$GPU_VRAM_MB" -le 49152 ] 2>/dev/null; then
+                    export JOYOMNI_LOW_VRAM=1
+                else
+                    export JOYOMNI_LOW_VRAM="${JOYOMNI_LOW_VRAM:-0}"
+                fi
                 if [ -z "${JOYOMNI_SAGE_ATTN:-}" ]; then
                     if [ "${ENGINE_ENABLE_VIDEO:-true}" = "true" ] \
                         && python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('sageattention') else 1)" >/dev/null 2>&1; then
@@ -143,7 +147,8 @@ export TORCHINDUCTOR_CACHE_DIR="${TORCHINDUCTOR_CACHE_DIR:-$JOYOMNI_CACHE_ROOT/t
 export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-$JOYOMNI_CACHE_ROOT/triton}"
 export CUDA_CACHE_PATH="${CUDA_CACHE_PATH:-$JOYOMNI_CACHE_ROOT/nv_compute}"
 export TORCHINDUCTOR_FX_GRAPH_CACHE="${TORCHINDUCTOR_FX_GRAPH_CACHE:-1}"
-export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+export PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}}"
+unset PYTORCH_CUDA_ALLOC_CONF
 
 if [ "$PRINT_ENV" = "1" ]; then
     cat <<EOF

@@ -394,3 +394,33 @@ def test_prewarm_cache_preserves_mode_sidecar_before_atomic_write() -> None:
     assert 'rm -f "${JOYOMNI_VOLUME_CACHE_ROOT}.compile_mode"' not in prewarm_src
     assert "force=True" in prewarm_src
     assert "warmed_shapes=warmed_shapes" in prewarm_src
+
+
+def test_entrypoint_enables_blackwell_fp8_fast_accum_and_no_low_vram_on_pro_6000(
+    tmp_path: Path,
+) -> None:
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    nvidia_smi = fake_bin / "nvidia-smi"
+    nvidia_smi.write_text(
+        "#!/usr/bin/env bash\necho 'NVIDIA RTX PRO 6000 Blackwell Workstation Edition, 97887'\n"
+    )
+    nvidia_smi.chmod(0o755)
+
+    res = subprocess.run(
+        [str(ENTRYPOINT), "--print-env"],
+        env={
+            "PATH": f"{fake_bin}:{os.environ['PATH']}",
+            "ENGINE_BACKEND": "gpu",
+            "ENGINE_ENABLE_VIDEO": "false",
+            "ENGINE_ENABLE_VOICE": "true",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    parsed = dict(line.split("=", 1) for line in res.stdout.strip().splitlines() if "=" in line)
+    assert parsed["JOYOMNI_FP8_FAST_ACCUM"] == "1"
+    assert parsed["JOYOMNI_LOW_VRAM"] == "0"
+    assert parsed["JOYOMNI_FA4_ATTN"] == "0"
+    assert parsed["JOYOMNI_SAGE_ATTN"] == "0"

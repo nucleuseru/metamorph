@@ -3,7 +3,7 @@ import { Schema } from "effect";
 export const Modality = Schema.Literals(["voice", "video"]);
 export type Modality = typeof Modality.Type;
 
-export const VideoCodecName = Schema.Literals(["mjpeg"]);
+export const VideoCodecName = Schema.Literals(["mjpeg", "h264"]);
 export type VideoCodecName = typeof VideoCodecName.Type;
 
 export const AudioCodecName = Schema.Literals(["pcm_s16le"]);

@@ -34,6 +34,7 @@ import {
   formatFriendlyError,
   modalitiesFromMode,
   modeFromModalities,
+  resolvePromptForRefImage,
   type StudioMode,
 } from "@/lib/creator-copy";
 import { cn } from "@/lib/utils";
@@ -76,12 +77,13 @@ export function CharacterDialog({
 
     const source = editingCharacter ?? initialDraft ?? null;
     const mods = source?.modalities ?? ["voice", "video"];
+    const initialRefImageAssetId = source?.refImageAssetId ?? "";
 
     setName(source?.name ?? "");
     setDescription(source?.description ?? "");
     setMode(modeFromModalities(mods));
-    setPrompt(source?.prompt ?? "");
-    setRefImageAssetId(source?.refImageAssetId ?? "");
+    setPrompt(resolvePromptForRefImage(source?.prompt ?? "", initialRefImageAssetId));
+    setRefImageAssetId(initialRefImageAssetId);
     setRefAudioAssetId(source?.refAudioAssetId ?? "");
   }, [open, editingCharacter, initialDraft]);
 
@@ -106,6 +108,7 @@ export function CharacterDialog({
       file,
     });
     setRefImageAssetId(asset.id);
+    setPrompt((prev) => resolvePromptForRefImage(prev, asset.id));
   }
 
   async function handleUploadAudio(file: File) {
@@ -122,6 +125,7 @@ export function CharacterDialog({
     await deleteAssetMutation.mutateAsync(asset.id);
     if (asset.id === refImageAssetId) {
       setRefImageAssetId("");
+      setPrompt((prev) => resolvePromptForRefImage(prev, ""));
     }
     if (asset.id === refAudioAssetId) {
       setRefAudioAssetId("");
@@ -232,9 +236,15 @@ export function CharacterDialog({
                 <PhotoPicker
                   assets={imageAssets}
                   selectedAssetId={refImageAssetId}
-                  onSelect={setRefImageAssetId}
+                  onSelect={(assetId) => {
+                    setRefImageAssetId(assetId);
+                    setPrompt((prev) => resolvePromptForRefImage(prev, assetId));
+                  }}
                   onUpload={handleUploadPhoto}
-                  onClear={() => setRefImageAssetId("")}
+                  onClear={() => {
+                    setRefImageAssetId("");
+                    setPrompt((prev) => resolvePromptForRefImage(prev, ""));
+                  }}
                   onDeleteAsset={handleDeleteAsset}
                   protectedAssetIds={protectedAssetIds}
                   isBusy={isAssetBusy}

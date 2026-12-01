@@ -34,7 +34,7 @@ from metamorph_engine.pipelines.base import (
     decode_pcm_bytes,
 )
 from metamorph_engine.pipelines.mock import MockVideoPipeline, MockVoicePipeline
-from metamorph_engine.pipelines.video_joyai import JoyAIVideoPipeline
+from metamorph_engine.pipelines.video_joyai import JoyAIVideoPipeline, is_h264_codec_available
 from metamorph_engine.pipelines.voice_seedvc import SeedVCVoicePipeline
 from metamorph_engine.protocol import (
     AudioCodec,
@@ -109,9 +109,10 @@ class ActiveStreamSession:
 
         self._voice_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="voice-worker")
         self._video_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="video-worker")
+        video_in_maxsize = 24 if (video_config and video_config.input_codec == "h264") else 8
         self._voice_in_q: asyncio.Queue[AudioChunkIn | None] = asyncio.Queue(maxsize=32)
         self._video_in_q: asyncio.Queue[tuple[VideoFrameIn, float] | None] = asyncio.Queue(
-            maxsize=16
+            maxsize=video_in_maxsize
         )
 
         self._sync = AVSyncCoordinator(
@@ -315,36 +316,56 @@ class ActiveStreamSession:
 
     async def _voice_worker_loop(self) -> None:
         loop = asyncio.get_running_loop()
+        consecutive_errors = 0
         try:
             while not self._closed:
                 chunk = await self._voice_in_q.get()
                 if chunk is None or self._voice_session is None:
                     break
                 v_sess = self._voice_session
-                outputs: list[AudioChunkOut] = await loop.run_in_executor(
-                    self._voice_executor,
-                    v_sess.push_audio,
-                    chunk,
-                )
-                done_s = time.monotonic()
-                for out in outputs:
-                    await self._sync.submit_output(
-                        SyncedOutputItem(
-                            track=Track.AUDIO,
-                            codec=int(out.codec),
-                            flags=out.flags,
-                            seq=out.seq,
-                            pts_us=out.pts_us,
-                            payload=out.payload,
-                            completed_at_s=done_s,
-                        )
+                try:
+                    outputs: list[AudioChunkOut] = await loop.run_in_executor(
+                        self._voice_executor,
+                        v_sess.push_audio,
+                        chunk,
                     )
+                    done_s = time.monotonic()
+                    for out in outputs:
+                        await self._sync.submit_output(
+                            SyncedOutputItem(
+                                track=Track.AUDIO,
+                                codec=int(out.codec),
+                                flags=out.flags,
+                                seq=out.seq,
+                                pts_us=out.pts_us,
+                                payload=out.payload,
+                                completed_at_s=done_s,
+                            )
+                        )
+                    consecutive_errors = 0
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    consecutive_errors += 1
+                    logger.exception(
+                        "Voice worker error (%d/5 consecutive): %s", consecutive_errors, exc
+                    )
+                    if not self._closed:
+                        await self._send_json_cb(
+                            {"type": "error", "message": f"Voice error: {exc}"}
+                        )
+                    if consecutive_errors >= 5:
+                        logger.error(
+                            "Voice worker failed %d consecutive chunks; disabling voice track.",
+                            consecutive_errors,
+                        )
+                        self.voice_active = False
+                        self._sync.configure_tracks(
+                            voice_active=False, video_active=self.video_active
+                        )
+                        break
         except asyncio.CancelledError:
             return
-        except Exception as exc:
-            logger.exception("Voice worker error: %s", exc)
-            if not self._closed:
-                await self._send_json_cb({"type": "error", "message": f"Voice error: {exc}"})
 
     async def _video_ingest_loop(self) -> None:
         loop = asyncio.get_running_loop()
@@ -409,12 +430,40 @@ class ActiveStreamSession:
 
     async def _telemetry_loop(self) -> None:
         interval = self._settings.av_sync_stats_interval_s
+        last_log_s = time.monotonic()
+        prev_in_vid = 0
+        prev_out_vid = 0
+        prev_in_aud = 0
+        prev_out_aud = 0
         try:
             while not self._closed:
                 await asyncio.sleep(interval)
                 if self._closed:
                     break
                 telemetry = self._sync.get_telemetry()
+                now_s = time.monotonic()
+                dt_s = now_s - last_log_s
+                if dt_s >= 5.0:
+                    d_in_v = self.frames_in_video - prev_in_vid
+                    d_out_v = self.frames_out_video - prev_out_vid
+                    d_in_a = self.frames_in_audio - prev_in_aud
+                    d_out_a = self.frames_out_audio - prev_out_aud
+                    if d_in_v or d_out_v or d_in_a or d_out_a:
+                        logger.info(
+                            "Stream stats (vid_in_fps=%.1f, vid_out_fps=%.1f, "
+                            "aud_in=%d, aud_out=%d, vid_lat_ms=%.0f, aud_lat_ms=%.0f)",
+                            d_in_v / dt_s,
+                            d_out_v / dt_s,
+                            d_in_a,
+                            d_out_a,
+                            telemetry.video_latency_ms,
+                            telemetry.audio_latency_ms,
+                        )
+                    last_log_s = now_s
+                    prev_in_vid = self.frames_in_video
+                    prev_out_vid = self.frames_out_video
+                    prev_in_aud = self.frames_in_audio
+                    prev_out_aud = self.frames_out_audio
                 await self._send_json_cb(
                     {
                         "type": "sync_stats",
@@ -550,6 +599,7 @@ class EngineSessionManager:
             freeze_kv_on_static=self._settings.video_freeze_kv_on_static,
             static_diff_thresh=self._settings.video_static_diff_thresh,
             max_temporal_ids=self._settings.video_max_temporal_ids,
+            profile_timings=self._settings.video_profile_timings,
         )
         if self._staged_video_updates:
             base = replace(base, **self._staged_video_updates)
@@ -557,6 +607,14 @@ class EngineSessionManager:
             updates = self._extract_patch_updates(override)
             if updates:
                 base = replace(base, **updates)
+        if (self._settings.backend == "mock" or not is_h264_codec_available()) and (
+            base.input_codec == "h264" or base.output_codec == "h264"
+        ):
+            base = replace(
+                base,
+                input_codec="mjpeg" if base.input_codec == "h264" else base.input_codec,
+                output_codec="mjpeg" if base.output_codec == "h264" else base.output_codec,
+            )
         return base
 
     def _build_audio_config(self, override: AudioStartConfig | None) -> AudioSessionConfig:

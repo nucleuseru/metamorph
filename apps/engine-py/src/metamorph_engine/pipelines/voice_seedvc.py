@@ -24,11 +24,13 @@ from metamorph_engine.pipelines.base import (
     AudioChunkIn,
     AudioChunkOut,
     AudioSessionConfig,
+    CUDAGraphCoordinator,
     RmsHangoverVad,
     StatefulAudioResampler,
     VoicePipeline,
     VoiceSession,
     encode_pcm_bytes,
+    get_cuda_graph_coordinator,
     prepare_reference_audio,
     resample_audio_hq,
     soft_limit_audio,
@@ -648,7 +650,11 @@ class SeedVCVoiceSession(VoiceSession):
         out_pts_us = max(0, block_pts_us - self._lookahead_us)
         speech_active = self._check_speech(block)
 
-        with self._pipeline.infer_lock, torch.inference_mode():
+        with (
+            self._pipeline.gpu_coordinator.inference_section(),
+            self._pipeline.infer_lock,
+            torch.inference_mode(),
+        ):
             stream_ctx = (
                 torch.cuda.stream(self._pipeline.cuda_stream)
                 if self._pipeline.cuda_stream is not None
@@ -747,8 +753,14 @@ class SeedVCVoiceSession(VoiceSession):
 class SeedVCVoicePipeline(VoicePipeline):
     """Seed-VC v1 real-time zero-shot voice conversion pipeline."""
 
-    def __init__(self, settings: EngineSettings) -> None:
+    def __init__(
+        self,
+        settings: EngineSettings,
+        *,
+        gpu_coordinator: CUDAGraphCoordinator | None = None,
+    ) -> None:
         self.settings = settings
+        self.gpu_coordinator = gpu_coordinator or get_cuda_graph_coordinator()
         self.infer_lock = threading.Lock()
         self.cuda_stream: Any | None = None
         self._loaded: _LoadedSeedVC | None = None
@@ -1074,7 +1086,12 @@ class SeedVCVoicePipeline(VoicePipeline):
             if self.cuda_stream is not None
             else contextlib.nullcontext()
         )
-        with self.infer_lock, torch.inference_mode(), stream_ctx:
+        with (
+            self.gpu_coordinator.inference_section(),
+            self.infer_lock,
+            torch.inference_mode(),
+            stream_ctx,
+        ):
             if sample_rate == sr:
                 ref_tensor = torch.from_numpy(
                     np.asarray(cleaned_ref[:max_samples], dtype=np.float32)

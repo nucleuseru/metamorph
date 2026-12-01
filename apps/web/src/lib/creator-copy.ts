@@ -13,6 +13,24 @@ export const STUDIO_MODES: ReadonlyArray<{
   { value: "voice", label: "Voice only" },
 ];
 
+export const DEFAULT_REF_IMAGE_PROMPT =
+  "Replace the person in the video with the character in the reference image, preserving all of the reference character's features including size, outfit, complexion, facial features, hair, and every other character feature.";
+
+/**
+ * Prefills the default reference-image prompt when a reference image is set
+ * and no custom prompt exists, and clears only that default prompt when the
+ * reference image is removed.
+ */
+export function resolvePromptForRefImage(
+  currentPrompt: string,
+  refImageAssetId: string | null | undefined,
+): string {
+  if (refImageAssetId) {
+    return currentPrompt.trim() ? currentPrompt : DEFAULT_REF_IMAGE_PROMPT;
+  }
+  return currentPrompt.trim() === DEFAULT_REF_IMAGE_PROMPT ? "" : currentPrompt;
+}
+
 export const STYLE_SUGGESTIONS: ReadonlyArray<{
   readonly label: string;
   readonly value: string;

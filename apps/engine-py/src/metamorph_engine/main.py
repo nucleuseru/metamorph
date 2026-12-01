@@ -152,7 +152,7 @@ def run() -> None:
         workers=1,
         loop="uvloop",
         http="httptools",
-        ws="websockets",
+        ws="websockets-sansio",
         ws_max_size=settings.ws_max_size_bytes,
         ws_per_message_deflate=False,
         access_log=settings.access_log,

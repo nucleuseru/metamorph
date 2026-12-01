@@ -2321,3 +2321,241 @@ def test_stateful_audio_resampler_preserves_continuity_and_spectrum(
     # Identity sample rate returns exact samples
     r_id = StatefulAudioResampler(22050, 22050)
     np.testing.assert_allclose(r_id.process(chunks[0]), chunks[0], atol=1e-7)
+
+
+def test_cuda_graph_coordinator_blocks_readers_during_writer_capture() -> None:
+    """Verify CUDAGraphCoordinator lets readers overlap and isolates writer graph capture."""
+    import threading
+    import time
+
+    from metamorph_engine.pipelines.base import CUDAGraphCoordinator
+
+    coord = CUDAGraphCoordinator()
+    events: list[str] = []
+    events_lock = threading.Lock()
+    reader1_in = threading.Event()
+    reader2_in = threading.Event()
+    writer_queued = threading.Event()
+    release_readers = threading.Event()
+
+    def _reader(name: str, entered: threading.Event, wait_for_release: bool) -> None:
+        with coord.inference_section():
+            with events_lock:
+                events.append(f"{name}:enter")
+            entered.set()
+            if wait_for_release:
+                release_readers.wait(timeout=2.0)
+        with events_lock:
+            events.append(f"{name}:exit")
+
+    t_r1 = threading.Thread(target=_reader, args=("r1", reader1_in, True))
+    t_r2 = threading.Thread(target=_reader, args=("r2", reader2_in, True))
+    t_r1.start()
+    t_r2.start()
+    assert reader1_in.wait(timeout=1.0)
+    assert reader2_in.wait(timeout=1.0)
+
+    writer_entered = threading.Event()
+
+    def _writer() -> None:
+        writer_queued.set()
+        with coord.graph_capture_section():
+            writer_entered.set()
+            with events_lock:
+                events.append("w:enter")
+            time.sleep(0.03)
+        with events_lock:
+            events.append("w:exit")
+
+    t_w = threading.Thread(target=_writer)
+    t_w.start()
+    assert writer_queued.wait(timeout=1.0)
+    time.sleep(0.02)
+    # Writer must wait while readers are inside inference_section
+    assert not writer_entered.is_set()
+
+    # New reader arriving while writer is waiting must block until writer finishes
+    reader3_in = threading.Event()
+    t_r3 = threading.Thread(target=_reader, args=("r3", reader3_in, False))
+    t_r3.start()
+    time.sleep(0.02)
+    assert not reader3_in.is_set()
+
+    release_readers.set()
+    t_r1.join(timeout=2.0)
+    t_r2.join(timeout=2.0)
+    t_w.join(timeout=2.0)
+    t_r3.join(timeout=2.0)
+
+    assert events.index("w:enter") > events.index("r1:exit")
+    assert events.index("w:enter") > events.index("r2:exit")
+    assert events.index("r3:enter") > events.index("w:exit")
+
+
+def test_joyai_warmup_wraps_graph_capture_and_supports_h264_and_profile_timings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify graph capture coordinator hook, profile_timings, and H.264 encode/decode path."""
+    monkeypatch.setattr(sys, "path", list(sys.path))
+
+    capture_log: list[bool] = []
+    coord = sys.modules["metamorph_engine.pipelines.base"].CUDAGraphCoordinator()
+
+    class _FakeGraphRunner:
+        def capture(self, *args: Any, **kwargs: Any) -> str:
+            capture_log.append(coord._writer_active)
+            return "ok"
+
+    @dataclass(frozen=True)
+    class _StreamingSettings:
+        height: int = 720
+        width: int = 1248
+        num_inference_steps: int = 2
+        seed: int = 42
+        max_temporal_ids: int | None = None
+        freeze_kv_on_static: bool = True
+        static_diff_thresh: float = 0.5
+        profile_timings: bool = False
+        output_codec: str = "mjpeg"
+
+    created_settings: list[_StreamingSettings] = []
+    pushed_images: list[Image.Image] = []
+
+    class _FakeInnerSession:
+        def __init__(self, settings: _StreamingSettings) -> None:
+            self.settings = settings
+            self.results: list[Any] = []
+            created_settings.append(settings)
+
+        def inflight_chunks(self) -> int:
+            return 0
+
+        def push_frame(self, frame: Image.Image, **_kwargs: Any) -> list[Any]:
+            pushed_images.append(frame)
+            return []
+
+        def wait_async_result(self, timeout: float = 0.05) -> Any | None:
+            return self.results.pop(0) if self.results else None
+
+        def request_stop(self) -> None:
+            pass
+
+        def close(self, timeout: float = 5.0) -> None:
+            pass
+
+    class _FakeRuntime:
+        def __init__(self) -> None:
+            self.pipeline = types.SimpleNamespace(
+                vae=types.SimpleNamespace(stem=types.SimpleNamespace(stride=2))
+            )
+            self.output_quality = 55
+            self.lossless_output = False
+            self.last_session: _FakeInnerSession | None = None
+
+        @classmethod
+        def load(cls, *_args: Any, **_kwargs: Any) -> _FakeRuntime:
+            _FakeGraphRunner().capture()
+            return cls()
+
+        def create_v2v_session(self, prompt: str, *, settings: _StreamingSettings, **_kw: Any):
+            self.last_session = _FakeInnerSession(settings)
+            return self.last_session
+
+    fake_modules = {
+        "xvideo": _make_module("xvideo"),
+        "xvideo.inductor_autotune_fix": _make_module(
+            "xvideo.inductor_autotune_fix", install=lambda: None
+        ),
+        "xvideo.serving": _make_module("xvideo.serving"),
+        "xvideo.serving.graph_runner": _make_module(
+            "xvideo.serving.graph_runner", StreamingGraphRunner=_FakeGraphRunner
+        ),
+        "xvideo.serving.joyomni_streaming": _make_module(
+            "xvideo.serving.joyomni_streaming",
+            StreamingSettings=_StreamingSettings,
+            JoyOmniRuntime=_FakeRuntime,
+        ),
+        "xvideo.serving.serve_joyomni_streaming": _make_module(
+            "xvideo.serving.serve_joyomni_streaming",
+            _snap_to_align=lambda v, a: max(a, (v + a // 2) // a * a),
+        ),
+    }
+    for name, mod in fake_modules.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    import metamorph_engine.pipelines.video_joyai as vj
+
+    monkeypatch.setattr(vj, "is_h264_codec_available", lambda: True)
+
+    class _FakeH264Decoder:
+        def decode_one(self, annexb_au: bytes) -> Image.Image | None:
+            return Image.new("RGB", (64, 48), color=(10, 20, 30)) if annexb_au else None
+
+        def reset(self) -> None:
+            pass
+
+    class _FakeH264Encoder:
+        def __init__(self, quality: int = 55) -> None:
+            self.quality = quality
+
+        def set_quality(self, quality: int) -> None:
+            self.quality = quality
+
+        def encode(self, frames: list[np.ndarray]) -> list[tuple[bytes, bool]]:
+            return [(b"\x00\x00\x00\x01\x65h264", i == 0) for i in range(len(frames))]
+
+        def reset(self) -> None:
+            pass
+
+    monkeypatch.setattr(vj, "_H264Decoder", _FakeH264Decoder)
+    monkeypatch.setattr(vj, "_H264Encoder", _FakeH264Encoder)
+
+    settings = EngineSettings(
+        backend="gpu",
+        enable_voice=False,
+        enable_video=True,
+        video_profile_timings=True,
+    )
+    pipe = vj.JoyAIVideoPipeline(settings, gpu_coordinator=coord)
+    pipe.warmup()
+    assert capture_log == [True]
+
+    cfg = VideoSessionConfig(
+        prompt="test",
+        input_codec="h264",
+        output_codec="h264",
+        profile_timings=True,
+    )
+    sess = pipe.create_session(cfg)
+    assert created_settings[-1].profile_timings is True
+    assert created_settings[-1].output_codec == "h264"
+
+    # Empty AU (SPS/PPS waiting for IDR) is swallowed without error
+    assert sess.push_frame(VideoFrameIn(b"", VideoCodec.H264_ANNEXB, seq=1, pts_us=1000)) is None
+    assert len(pushed_images) == 0
+
+    # Valid AU decodes and forwards to JoyAI session
+    assert (
+        sess.push_frame(
+            VideoFrameIn(b"\x00\x00\x00\x01\x65slice", VideoCodec.H264_ANNEXB, seq=2, pts_us=2000)
+        )
+        is None
+    )
+    assert len(pushed_images) == 1
+
+    # Output RGB ndarray chunk encodes into H.264 Annex-B packets
+    inner = pipe.require_modules().runtime.last_session
+    assert inner is not None
+    inner.results.append(
+        types.SimpleNamespace(
+            jpegs=[np.zeros((48, 64, 3), dtype=np.uint8), np.zeros((48, 64, 3), dtype=np.uint8)],
+            source_metas=[{"pts_us": 2000}, {"pts_us": 42000}],
+            valid_count=2,
+        )
+    )
+    outs = sess.poll_outputs(timeout=0.01)
+    assert len(outs) == 2
+    assert outs[0].codec == VideoCodec.H264_ANNEXB
+    assert outs[0].flags & FrameFlags.KEYFRAME
+    assert not (outs[1].flags & FrameFlags.KEYFRAME)
+    assert outs[1].flags & FrameFlags.END_OF_CHUNK

@@ -34,6 +34,7 @@ import {
   isCharacterCompatibleWithMode,
   modalitiesFromMode,
   modeFromModalities,
+  resolvePromptForRefImage,
 } from "@/lib/creator-copy";
 import {
   LiveOutputRecorder,
@@ -47,6 +48,7 @@ import {
   type EngineStreamPhase,
   type VideoActivityState,
 } from "@/lib/media/session-engine-client";
+import { isWebCodecsH264Supported } from "@/lib/media/video-pipeline";
 
 import { StudioControls, type StudioConfigState } from "./studio-controls";
 import { StudioStage, type StudioViewLayout } from "./studio-stage";
@@ -219,14 +221,15 @@ export function StudioView() {
     }
     const found = personas.find((p) => p.id === initialCharacterParam);
     if (found) {
+      const nextPrompt = resolvePromptForRefImage(found.prompt ?? "", found.refImageAssetId);
       patchConfig({
         mode: modeFromModalities(found.modalities),
         personaId: found.id,
-        prompt: found.prompt ?? "",
+        prompt: nextPrompt,
         refImageAssetId: found.refImageAssetId ?? "",
         refAudioAssetId: found.refAudioAssetId ?? "",
       });
-      setAppliedPrompt(found.prompt ?? "");
+      setAppliedPrompt(nextPrompt);
       setAppliedCharacterParam(true);
     }
   }, [appliedCharacterParam, initialCharacterParam, activeSessionId, personas, patchConfig]);
@@ -238,14 +241,19 @@ export function StudioView() {
     const found = personas.find((p) => p.id === activeSession.personaId);
     if (found) {
       const curr = configRef.current;
+      const nextRefImageAssetId = curr.refImageAssetId || found.refImageAssetId || "";
+      const nextPrompt = resolvePromptForRefImage(
+        curr.prompt || found.prompt || "",
+        nextRefImageAssetId,
+      );
       patchConfig({
         personaId: found.id,
-        prompt: curr.prompt || found.prompt || "",
-        refImageAssetId: curr.refImageAssetId || found.refImageAssetId || "",
+        prompt: nextPrompt,
+        refImageAssetId: nextRefImageAssetId,
         refAudioAssetId: curr.refAudioAssetId || found.refAudioAssetId || "",
       });
-      if (!curr.prompt && found.prompt) {
-        setAppliedPrompt(found.prompt);
+      if (!curr.prompt && nextPrompt) {
+        setAppliedPrompt(nextPrompt);
       }
       hydratedSessionIdRef.current = activeSession.id;
     }
@@ -384,6 +392,7 @@ export function StudioView() {
     engineClientRef.current = client;
 
     try {
+      const preferredVideoCodec = (await isWebCodecsH264Supported()) ? "h264" : "mjpeg";
       await client.connect({
         videoEl: localVideoRef.current,
         renderCanvas: outputCanvasRef.current,
@@ -392,7 +401,7 @@ export function StudioView() {
         micMuted: m.micMuted,
         camPaused: m.camPaused,
         monitorMuted: m.monitorMuted,
-        preferredVideoCodec: "mjpeg",
+        preferredVideoCodec,
         initialOverrides: {
           prompt: session.modalities.includes("video") ? c.prompt.trim() || null : null,
         },
@@ -428,7 +437,10 @@ export function StudioView() {
     setSessionStatus(session.status);
 
     const curr = configRef.current;
-    const sessionPrompt = session.initialConfig.prompt ?? "";
+    const sessionPrompt = resolvePromptForRefImage(
+      session.initialConfig.prompt ?? "",
+      session.initialConfig.refImageUrl ? "session_ref_image" : "",
+    );
     patchConfig({
       mode: modeFromModalities(session.modalities),
       ...(session.personaId && !curr.personaId ? { personaId: session.personaId } : {}),
@@ -584,14 +596,15 @@ export function StudioView() {
       const nextMode = characterSupportsMode(found, config.mode)
         ? config.mode
         : modeFromModalities(found.modalities);
+      const nextPrompt = resolvePromptForRefImage(found.prompt ?? "", found.refImageAssetId);
       patchConfig({
         mode: nextMode,
         personaId: found.id,
-        prompt: found.prompt ?? "",
+        prompt: nextPrompt,
         refImageAssetId: found.refImageAssetId ?? "",
         refAudioAssetId: found.refAudioAssetId ?? "",
       });
-      setAppliedPrompt(found.prompt ?? "");
+      setAppliedPrompt(nextPrompt);
       return;
     }
 
@@ -600,19 +613,22 @@ export function StudioView() {
     }
 
     const applyLook = hasVideo && characterSupportsMode(found, "video");
+    const nextPrompt = applyLook
+      ? resolvePromptForRefImage(found.prompt ?? "", found.refImageAssetId)
+      : "";
 
     patchConfig({
       personaId: found.id,
       ...(applyLook
         ? {
-            prompt: found.prompt ?? "",
+            prompt: nextPrompt,
             refImageAssetId: found.refImageAssetId ?? "",
           }
         : {}),
       ...(hasVoice && found.refAudioAssetId ? { refAudioAssetId: found.refAudioAssetId } : {}),
     });
     if (applyLook) {
-      setAppliedPrompt(found.prompt ?? "");
+      setAppliedPrompt(nextPrompt);
     }
 
     if (isControllable) {
@@ -623,7 +639,7 @@ export function StudioView() {
           body: {
             ...(applyLook
               ? {
-                  prompt: found.prompt ?? null,
+                  prompt: nextPrompt || null,
                   ...(found.refImageAssetId
                     ? { refImageAssetId: found.refImageAssetId }
                     : { clearRefImage: true }),
@@ -664,29 +680,53 @@ export function StudioView() {
     }
   }
 
+  function applyRefImageState(assetId: string) {
+    const prevPrompt = configRef.current.prompt;
+    const nextPrompt = resolvePromptForRefImage(prevPrompt, assetId);
+    const promptChanged = nextPrompt !== prevPrompt;
+    patchConfig({
+      refImageAssetId: assetId,
+      personaId: "",
+      ...(promptChanged ? { prompt: nextPrompt } : {}),
+    });
+    return { nextPrompt, promptChanged };
+  }
+
   async function handleClearRefImage() {
-    patchConfig({ refImageAssetId: "", personaId: "" });
+    const { nextPrompt, promptChanged } = applyRefImageState("");
     if (!activeSession || !isControllable) return;
     setErrorBanner(null);
     try {
       await updateConfigMutation.mutateAsync({
         id: activeSession.id,
-        body: { clearRefImage: true },
+        body: {
+          clearRefImage: true,
+          ...(promptChanged ? { prompt: nextPrompt } : {}),
+        },
       });
+      if (promptChanged) {
+        setAppliedPrompt(nextPrompt);
+      }
     } catch (err) {
       setErrorBanner(formatFriendlyError(err, "Could not clear the photo. Please try again."));
     }
   }
 
   async function handleSelectRefImageAsset(assetId: string) {
-    patchConfig({ refImageAssetId: assetId, personaId: "" });
+    const { nextPrompt, promptChanged } = applyRefImageState(assetId);
     if (!activeSession || !isControllable) return;
     setErrorBanner(null);
     try {
       await updateConfigMutation.mutateAsync({
         id: activeSession.id,
-        body: assetId ? { refImageAssetId: assetId } : { clearRefImage: true },
+        body: {
+          ...(assetId ? { refImageAssetId: assetId } : { clearRefImage: true }),
+          ...(promptChanged ? { prompt: nextPrompt } : {}),
+        },
       });
+      if (promptChanged) {
+        setAppliedPrompt(nextPrompt);
+      }
     } catch (err) {
       setErrorBanner(formatFriendlyError(err, "Could not switch the photo. Please try again."));
     }
@@ -716,17 +756,23 @@ export function StudioView() {
         name: file.name,
         file,
       });
-      patchConfig({ refImageAssetId: asset.id, personaId: "" });
+      const { nextPrompt, promptChanged } = applyRefImageState(asset.id);
       if (activeSession && isControllable) {
         try {
           await updateConfigMutation.mutateAsync({
             id: activeSession.id,
-            body: { refImageAssetId: asset.id },
+            body: {
+              refImageAssetId: asset.id,
+              ...(promptChanged ? { prompt: nextPrompt } : {}),
+            },
           });
         } catch (err) {
           if (isAssetFetchFallbackError(err)) {
             const form = new FormData();
             form.append("ref_image", file);
+            if (promptChanged) {
+              form.append("prompt", nextPrompt);
+            }
             await uploadSessionAssetsMutation.mutateAsync({
               id: activeSession.id,
               formData: form,
@@ -734,6 +780,9 @@ export function StudioView() {
           } else {
             throw err;
           }
+        }
+        if (promptChanged) {
+          setAppliedPrompt(nextPrompt);
         }
       }
     } catch (err) {

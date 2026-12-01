@@ -103,7 +103,8 @@ class EngineSettings(BaseSettings):
     video_fps: int = Field(default=24, ge=1, le=120)
     video_num_inference_steps: int = Field(default=2, ge=1, le=50)
     video_seed: int = 42
-    video_output_quality: int = Field(default=60, ge=1, le=100)
+    video_output_quality: int = Field(default=55, ge=1, le=100)
+    video_profile_timings: bool = False
     video_max_inflight_chunks: int = Field(default=2, ge=0, le=16)
     video_freeze_kv_on_static: bool = True
     video_static_diff_thresh: float = Field(default=0.5, ge=0.0)

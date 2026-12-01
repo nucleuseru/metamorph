@@ -14,7 +14,7 @@ HEADER_STRUCT = struct.Struct("!BBHIQ")
 HEADER_SIZE = HEADER_STRUCT.size  # 16 bytes
 
 Modality = Literal["voice", "video"]
-VideoCodecName = Literal["mjpeg"]
+VideoCodecName = Literal["mjpeg", "h264"]
 AudioCodecName = Literal["pcm_s16le"]
 
 
@@ -28,6 +28,7 @@ class Track(IntEnum):
 class VideoCodec(IntEnum):
     """Video payload encoding carried over binary frames."""
 
+    H264_ANNEXB = 1
     MJPEG = 2
 
 
@@ -127,7 +128,7 @@ def unpack_frame(data: bytes | bytearray | memoryview) -> tuple[MediaFrameHeader
 
 def video_codec_from_name(name: VideoCodecName) -> VideoCodec:
     """Map string video codec name to enum."""
-    return VideoCodec.MJPEG
+    return VideoCodec.H264_ANNEXB if name == "h264" else VideoCodec.MJPEG
 
 
 def audio_codec_from_name(name: AudioCodecName) -> AudioCodec:

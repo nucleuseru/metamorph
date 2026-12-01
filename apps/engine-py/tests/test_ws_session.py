@@ -496,3 +496,87 @@ def test_oversized_multipart_asset_upload_returns_422(
         )
         assert resp_aud.status_code == 422
         assert "max allowed size" in resp_aud.json()["detail"]
+
+
+def test_voice_worker_survives_transient_error_and_degrades_after_repeated_failures(
+    jwks_signer: Ed25519PrivateKey,
+) -> None:
+    settings = build_test_settings(enable_voice=True, enable_video=True)
+    app = create_app(settings)
+    token = mint_jwt(jwks_signer, modalities=["voice", "video"])
+
+    with TestClient(app) as client, client.websocket_connect("/ws/session") as ws:
+        ws.send_json({"type": "auth", "token": token})
+        assert ws.receive_json()["type"] == "auth_ok"
+        ws.send_json(
+            {
+                "type": "start",
+                "audio": {
+                    "enabled": True,
+                    "input_codec": "pcm_s16le",
+                    "output_codec": "pcm_s16le",
+                    "input_sample_rate": 22050,
+                    "output_sample_rate": 22050,
+                },
+                "video": {"enabled": True, "input_codec": "h264", "output_codec": "h264"},
+            }
+        )
+        started = ws.receive_json()
+        assert started["type"] == "started"
+        # Mock backend has no H.264 support so it cleanly negotiates back to mjpeg
+        assert started["video_config"]["input_codec"] == "mjpeg"
+        assert started["video_config"]["output_codec"] == "mjpeg"
+
+        stream = app.state.session_manager.active_stream
+        assert stream is not None
+        voice_sess = stream._voice_session
+        assert voice_sess is not None
+
+        orig_push = voice_sess.push_audio
+        calls = 0
+
+        def _flaky_push(chunk):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("transient CUDA graph capture race")
+            return orig_push(chunk)
+
+        voice_sess.push_audio = _flaky_push  # type: ignore[method-assign]
+
+        voiced = make_pcm16_chunk(freq_hz=440.0, duration_s=0.32, sr=22050, amplitude=0.6)
+        ws.send_bytes(
+            pack_frame(Track.AUDIO, AudioCodec.PCM_S16LE, seq=1, pts_us=100_000, payload=voiced)
+        )
+        err_msg = ws.receive_json()
+        assert err_msg["type"] == "error"
+        assert "transient CUDA graph capture race" in err_msg["message"]
+
+        # Second chunk must still succeed without restarting the WebSocket
+        ws.send_bytes(
+            pack_frame(Track.AUDIO, AudioCodec.PCM_S16LE, seq=2, pts_us=420_000, payload=voiced)
+        )
+        frames, _ = _receive_binary_until(ws, count=1)
+        assert len(frames) == 1
+        assert frames[0][0].track == Track.AUDIO
+
+        # Repeated failures (5 consecutive) disable voice cleanly so video isn't held by A/V sync
+        def _always_fail(_chunk):
+            raise RuntimeError("persistent voice failure")
+
+        voice_sess.push_audio = _always_fail  # type: ignore[method-assign]
+        for seq in range(3, 8):
+            ws.send_bytes(
+                pack_frame(
+                    Track.AUDIO,
+                    AudioCodec.PCM_S16LE,
+                    seq=seq,
+                    pts_us=seq * 320_000,
+                    payload=voiced,
+                )
+            )
+
+        deadline = time.monotonic() + 2.0
+        while stream.voice_active and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert stream.voice_active is False

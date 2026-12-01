@@ -550,8 +550,18 @@ export class RealtimeSessionClient {
       const vCfg = started.video_config;
       const requestedQuality = this.initialOverrides.video?.output_quality;
       this.videoPipeline = new VideoPipeline({
+        getBufferedBytes: () => this.ws?.bufferedAmount ?? 0,
         onEncodedFrame: (bytes, codec, ptsUs, flags) => {
           if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+          const buffered = this.ws.bufferedAmount;
+          const maxBytes = codec === VideoCodec.H264_ANNEXB ? 384 * 1024 : 256 * 1024;
+          if (buffered > maxBytes) {
+            if (codec === VideoCodec.H264_ANNEXB) {
+              this.videoPipeline?.requestKeyframe();
+            }
+            this.videoPipeline?.notifyBackpressure();
+            return;
+          }
           const packed = packFrame({
             track: Track.VIDEO,
             codec,
@@ -572,7 +582,7 @@ export class RealtimeSessionClient {
         fps: vCfg.fps,
         inputCodec: videoCodecFromName(vCfg.input_codec),
         outputCodec: videoCodecFromName(vCfg.output_codec),
-        captureQuality: requestedQuality ? requestedQuality / 100 : 0.8,
+        captureQuality: requestedQuality ? requestedQuality / 100 : 0.58,
         paused: this.camPaused,
       });
     }

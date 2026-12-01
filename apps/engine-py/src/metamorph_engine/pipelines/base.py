@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import math
+import threading
 from abc import ABC, abstractmethod
+from collections.abc import Generator
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -53,6 +56,7 @@ class VideoSessionConfig:
     freeze_kv_on_static: bool = True
     static_diff_thresh: float = 0.5
     max_temporal_ids: int | None = 8
+    profile_timings: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -473,6 +477,68 @@ class RmsHangoverVad:
             return True
         self._remaining_hangover_s = 0.0
         return False
+
+
+class CUDAGraphCoordinator:
+    """Writer-preferring RW lock preventing concurrent CUDA RNG increments during graph capture."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._readers = 0
+        self._writers_waiting = 0
+        self._writer_active = False
+
+    @staticmethod
+    def _sync_cuda() -> None:
+        try:
+            torch_mod = importlib.import_module("torch")
+            if torch_mod.cuda.is_available():
+                torch_mod.cuda.synchronize()
+        except Exception:
+            pass
+
+    @contextlib.contextmanager
+    def inference_section(self) -> Generator[None]:
+        """Acquire shared reader access for non-graph GPU inference."""
+        with self._cond:
+            while self._writer_active or self._writers_waiting > 0:
+                self._cond.wait()
+            self._readers += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._readers -= 1
+                if self._readers == 0:
+                    self._cond.notify_all()
+
+    @contextlib.contextmanager
+    def graph_capture_section(self) -> Generator[None]:
+        """Acquire exclusive writer access around CUDA graph capture."""
+        with self._cond:
+            self._writers_waiting += 1
+            try:
+                while self._writer_active or self._readers > 0:
+                    self._cond.wait()
+                self._writer_active = True
+            finally:
+                self._writers_waiting -= 1
+        try:
+            self._sync_cuda()
+            yield
+        finally:
+            self._sync_cuda()
+            with self._cond:
+                self._writer_active = False
+                self._cond.notify_all()
+
+
+_DEFAULT_CUDA_GRAPH_COORDINATOR = CUDAGraphCoordinator()
+
+
+def get_cuda_graph_coordinator() -> CUDAGraphCoordinator:
+    """Return the process-wide CUDA graph capture coordinator."""
+    return _DEFAULT_CUDA_GRAPH_COORDINATOR
 
 
 class VoiceSession(ABC):

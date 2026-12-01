@@ -13,6 +13,7 @@ from metamorph_engine.protocol import (
     VideoCodec,
     pack_frame,
     unpack_frame,
+    video_codec_from_name,
 )
 
 
@@ -36,6 +37,27 @@ def test_pack_unpack_video_roundtrip() -> None:
     assert header.seq == 42
     assert header.pts_us == 1_234_567_890
     assert bytes(view) == payload
+
+
+def test_pack_unpack_h264_roundtrip() -> None:
+    payload = b"\x00\x00\x00\x01\x65idr-slice"
+    wire = pack_frame(
+        Track.VIDEO,
+        VideoCodec.H264_ANNEXB,
+        seq=7,
+        pts_us=987_654,
+        payload=payload,
+        flags=FrameFlags.KEYFRAME,
+    )
+    header, view = unpack_frame(wire)
+    assert header.track == Track.VIDEO
+    assert header.codec == VideoCodec.H264_ANNEXB
+    assert header.flags == FrameFlags.KEYFRAME
+    assert header.seq == 7
+    assert header.pts_us == 987_654
+    assert bytes(view) == payload
+    assert video_codec_from_name("h264") == VideoCodec.H264_ANNEXB
+    assert video_codec_from_name("mjpeg") == VideoCodec.MJPEG
 
 
 def test_pack_unpack_audio_roundtrip() -> None:

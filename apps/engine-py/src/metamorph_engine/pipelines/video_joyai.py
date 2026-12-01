@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import importlib.util
 import inspect
 import io
 import json
@@ -20,18 +21,21 @@ from collections.abc import Generator, Sequence
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from PIL import Image, UnidentifiedImageError
 
 from metamorph_engine.config import EngineSettings
 from metamorph_engine.pipelines.base import (
+    CUDAGraphCoordinator,
     VideoFrameIn,
     VideoFrameOut,
     VideoGateEvent,
     VideoPipeline,
     VideoSession,
     VideoSessionConfig,
+    get_cuda_graph_coordinator,
 )
-from metamorph_engine.protocol import FrameFlags, VideoCodec
+from metamorph_engine.protocol import FrameFlags, VideoCodec, video_codec_from_name
 
 logger = logging.getLogger("metamorph_engine.pipelines.video_joyai")
 
@@ -864,13 +868,155 @@ def _patch_joyai_compile_and_warmup(
                 restore()
 
 
+def is_h264_codec_available() -> bool:
+    """Return True when PyAV (`av`) and OpenCV (`cv2`) are installed for H.264 transcoding."""
+    return (
+        importlib.util.find_spec("av") is not None and importlib.util.find_spec("cv2") is not None
+    )
+
+
 def _decode_jpeg(data: bytes) -> Image.Image:
-    with Image.open(io.BytesIO(data)) as img:
-        return img.convert("RGB")
+    try:
+        cv2 = importlib.import_module("cv2")
+        buf = np.frombuffer(data, dtype=np.uint8)
+        bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        if bgr is None:
+            raise ValueError("cv2.imdecode returned None")
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        return Image.fromarray(rgb, mode="RGB")
+    except ImportError:
+        with Image.open(io.BytesIO(data)) as img:
+            return img.convert("RGB")
+
+
+class _H264Decoder:
+    """Stateful H.264 Annex-B decoder converting WebCodecs BT.709/tv uplink to RGB PIL Images."""
+
+    def __init__(self) -> None:
+        self._av: Any = importlib.import_module("av")
+        self._cv2: Any = importlib.import_module("cv2")
+        self._dec = self._av.CodecContext.create("h264", "r")
+        self._bt601_to_bt709 = np.array(
+            [
+                [1.086529, -0.072448, -0.014080],
+                [0.096451, 0.844939, 0.058610],
+                [-0.014082, -0.027645, 1.041727],
+            ],
+            dtype=np.float32,
+        )
+
+    def decode_one(self, annexb_au: bytes) -> Image.Image | None:
+        """Decode one H.264 Annex-B access unit; returns None while waiting for IDR/SPS/PPS."""
+        try:
+            frames = self._dec.decode(self._av.Packet(annexb_au))
+        except self._av.error.InvalidDataError:
+            return None
+        if not frames:
+            return None
+        rgb = self._cv2.cvtColor(
+            frames[-1].to_ndarray(format="yuv420p"),
+            self._cv2.COLOR_YUV2RGB_I420,
+        )
+        return Image.fromarray(self._cv2.transform(rgb, self._bt601_to_bt709), mode="RGB")
+
+    def reset(self) -> None:
+        """Reset decoder state after stream discontinuity."""
+        self._dec = self._av.CodecContext.create("h264", "r")
+
+
+class _H264Encoder:
+    """Low-latency libx264 Annex-B encoder for JoyAI decoded RGB frames."""
+
+    def __init__(self, quality: int = 55) -> None:
+        self._av: Any = importlib.import_module("av")
+        self._cv2: Any = importlib.import_module("cv2")
+        self._enc: Any | None = None
+        self._size: tuple[int, int] | None = None
+        self._crf = self.crf_for_quality(quality)
+        self._want_crf = self._crf
+        self._want_reset = False
+
+    @staticmethod
+    def crf_for_quality(quality: int) -> int:
+        """Map 1-100 quality slider to x264 CRF in [15, 30]."""
+        return max(15, min(30, round((35 - int(quality) / 4) / 5) * 5))
+
+    def set_quality(self, quality: int) -> None:
+        """Update target CRF for subsequent chunks."""
+        self._want_crf = self.crf_for_quality(quality)
+
+    def reset(self) -> None:
+        """Force encoder re-initialization on the next chunk."""
+        self._want_reset = True
+
+    def encode(self, frames: Sequence[np.ndarray]) -> list[tuple[bytes, bool]]:
+        """Encode RGB uint8 frames into Annex-B `(payload, is_keyframe)` packets."""
+        if not frames:
+            return []
+        h, w = frames[0].shape[:2]
+        want_crf = int(self._want_crf)
+        if self._enc is None or self._size != (w, h) or self._want_reset or want_crf != self._crf:
+            self._want_reset = False
+            self._crf = want_crf
+            self._enc = None
+            enc = self._av.CodecContext.create("libx264", "w")
+            enc.width = w
+            enc.height = h
+            enc.pix_fmt = "yuv420p"
+            enc.options = {
+                "preset": "veryfast",
+                "tune": "zerolatency",
+                "crf": str(self._crf),
+                "g": "16",
+                "x264-params": (
+                    "scenecut=0:repeat-headers=1:"
+                    "colorprim=smpte170m:transfer=smpte170m:colormatrix=smpte170m:range=tv"
+                ),
+            }
+            enc.open()
+            self._enc = enc
+            self._size = (w, h)
+
+        out: list[tuple[bytes, bool]] = []
+        for rgb in frames:
+            i420 = self._cv2.cvtColor(rgb, self._cv2.COLOR_RGB2YUV_I420)
+            vframe = self._av.VideoFrame.from_ndarray(i420, format="yuv420p")
+            for pkt in self._enc.encode(vframe):
+                out.append((bytes(pkt), bool(pkt.is_keyframe)))
+        return out
+
+
+_ACTIVE_GRAPH_COORDINATOR: CUDAGraphCoordinator | None = None
+
+
+def _install_graph_capture_coordinator_hook(coordinator: CUDAGraphCoordinator) -> None:
+    """Wrap `StreamingGraphRunner.capture` once under `coordinator.graph_capture_section()`."""
+    global _ACTIVE_GRAPH_COORDINATOR
+    _ACTIVE_GRAPH_COORDINATOR = coordinator
+    try:
+        graph_runner_mod = importlib.import_module("xvideo.serving.graph_runner")
+    except Exception:
+        return
+    runner_cls = getattr(graph_runner_mod, "StreamingGraphRunner", None)
+    if runner_cls is None:
+        return
+    orig_capture = getattr(runner_cls, "capture", None)
+    if (
+        not callable(orig_capture)
+        or getattr(orig_capture, "__name__", "") == "_metamorph_coordinated_capture"
+    ):
+        return
+
+    def _metamorph_coordinated_capture(self_runner: Any, *args: Any, **kwargs: Any) -> Any:
+        coord = _ACTIVE_GRAPH_COORDINATOR or get_cuda_graph_coordinator()
+        with coord.graph_capture_section():
+            return orig_capture(self_runner, *args, **kwargs)
+
+    runner_cls.capture = _metamorph_coordinated_capture
 
 
 class JoyAIVideoSession(VideoSession):
-    """Wraps `JoyOmniV2VStreamingSession` with MJPEG codec & PTS propagation."""
+    """Wraps `JoyOmniV2VStreamingSession` with MJPEG/H.264 codecs & PTS propagation."""
 
     def __init__(
         self,
@@ -882,9 +1028,22 @@ class JoyAIVideoSession(VideoSession):
         self._config = config
         self._ref_image = ref_image.convert("RGB") if ref_image is not None else None
         self._lock = threading.Lock()
+        self._decode_lock = threading.Lock()
+        self._encode_lock = threading.Lock()
+        self._h264_decoder: _H264Decoder | None = None
+        self._h264_encoder: _H264Encoder | None = None
+        self._output_codec = self._resolve_output_codec(config)
         self._out_seq = 0
         self._session: Any | None = None
         self._create_streaming_session(config, self._ref_image)
+
+    @staticmethod
+    def _resolve_output_codec(config: VideoSessionConfig) -> VideoCodec:
+        requested = video_codec_from_name(config.output_codec)
+        if requested == VideoCodec.H264_ANNEXB and not is_h264_codec_available():
+            logger.warning("H.264 requested but av/cv2 unavailable; falling back to MJPEG output.")
+            return VideoCodec.MJPEG
+        return requested
 
     def _create_streaming_session(
         self,
@@ -901,6 +1060,9 @@ class JoyAIVideoSession(VideoSession):
         height = snap(config.height, align)
         width = snap(config.width, align)
 
+        self._output_codec = self._resolve_output_codec(config)
+        out_codec_str = "h264" if self._output_codec == VideoCodec.H264_ANNEXB else "mjpeg"
+
         runtime.output_quality = config.output_quality
         runtime.lossless_output = False
 
@@ -912,14 +1074,22 @@ class JoyAIVideoSession(VideoSession):
             max_temporal_ids=config.max_temporal_ids,
             freeze_kv_on_static=config.freeze_kv_on_static,
             static_diff_thresh=config.static_diff_thresh,
-            profile_timings=False,
-            output_codec="mjpeg",
+            profile_timings=config.profile_timings,
+            output_codec=out_codec_str,
         )
         self._session = runtime.create_v2v_session(
             prompt=config.prompt,
             settings=settings,
             ref_image=ref_image,
         )
+
+    def _decode_frame(self, frame: VideoFrameIn) -> Image.Image | None:
+        if frame.codec == VideoCodec.H264_ANNEXB:
+            with self._decode_lock:
+                if self._h264_decoder is None:
+                    self._h264_decoder = _H264Decoder()
+                return self._h264_decoder.decode_one(frame.payload)
+        return _decode_jpeg(frame.payload)
 
     def push_frame(self, frame: VideoFrameIn) -> VideoGateEvent | None:
         with self._lock:
@@ -931,19 +1101,25 @@ class JoyAIVideoSession(VideoSession):
             if max_inflight and session.inflight_chunks() >= max_inflight:
                 return VideoGateEvent(event_type="dropped", reason="backpressure")
 
-            try:
-                image = _decode_jpeg(frame.payload)
-            except (UnidentifiedImageError, OSError, ValueError):
-                logger.warning("Dropping corrupt/undecodable video frame seq=%s", frame.seq)
-                return VideoGateEvent(event_type="dropped", reason="invalid_frame")
-            meta = {
-                "seq": frame.seq,
-                "pts_us": frame.pts_us,
-                "t_capture_ms": frame.pts_us / 1000.0,
-            }
+        try:
+            image = self._decode_frame(frame)
+        except (UnidentifiedImageError, OSError, ValueError):
+            logger.warning("Dropping corrupt/undecodable video frame seq=%s", frame.seq)
+            return VideoGateEvent(event_type="dropped", reason="invalid_frame")
+        if image is None:
+            return None
+
+        meta = {
+            "seq": frame.seq,
+            "pts_us": frame.pts_us,
+            "t_capture_ms": frame.pts_us / 1000.0,
+        }
+        with self._lock:
+            if self._session is not session:
+                return None
             with self._pipeline.infer_lock:
                 session.push_frame(image, frame_meta=meta, drain_results=False)
-            return None
+        return None
 
     def poll_outputs(self, timeout: float = 0.05) -> list[VideoFrameOut]:
         with self._lock:
@@ -972,7 +1148,40 @@ class JoyAIVideoSession(VideoSession):
         if not items:
             return []
 
-        out_frames: list[VideoFrameOut] = []
+        if self._output_codec == VideoCodec.H264_ANNEXB and not isinstance(
+            items[0], (bytes, bytearray, memoryview)
+        ):
+            with self._encode_lock:
+                if self._h264_encoder is None:
+                    self._h264_encoder = _H264Encoder(self._config.output_quality)
+                else:
+                    self._h264_encoder.set_quality(self._config.output_quality)
+                packets = self._h264_encoder.encode(items)
+            if not packets:
+                return []
+            out_frames: list[VideoFrameOut] = []
+            total = len(packets)
+            for idx, (nal_bytes, is_key) in enumerate(packets):
+                meta = metas[min(idx, len(metas) - 1)]
+                pts_us = int(
+                    meta.get("pts_us", round(float(meta.get("t_capture_ms", 0.0)) * 1000.0))
+                )
+                self._out_seq += 1
+                flags = FrameFlags.KEYFRAME if is_key else FrameFlags.NONE
+                if idx == total - 1:
+                    flags |= FrameFlags.END_OF_CHUNK
+                out_frames.append(
+                    VideoFrameOut(
+                        payload=nal_bytes,
+                        codec=VideoCodec.H264_ANNEXB,
+                        seq=self._out_seq,
+                        pts_us=pts_us,
+                        flags=flags,
+                    )
+                )
+            return out_frames
+
+        out_frames = []
         total = len(items)
         for idx, raw_jpeg in enumerate(items):
             meta = metas[min(idx, len(metas) - 1)]
@@ -999,6 +1208,12 @@ class JoyAIVideoSession(VideoSession):
             if old is not None:
                 old.request_stop()
                 old.close(timeout=self._pipeline.settings.video_session_close_timeout_s)
+            with self._decode_lock:
+                if self._h264_decoder is not None:
+                    self._h264_decoder.reset()
+            with self._encode_lock:
+                if self._h264_encoder is not None:
+                    self._h264_encoder.reset()
             self._config = config
             self._ref_image = ref_image.convert("RGB") if ref_image is not None else None
             self._create_streaming_session(config, self._ref_image)
@@ -1028,8 +1243,14 @@ class _JoyAIModules:
 class JoyAIVideoPipeline(VideoPipeline):
     """JoyAI-Video-Edit streaming RV2V/V2V runtime wrapper."""
 
-    def __init__(self, settings: EngineSettings) -> None:
+    def __init__(
+        self,
+        settings: EngineSettings,
+        *,
+        gpu_coordinator: CUDAGraphCoordinator | None = None,
+    ) -> None:
         self.settings = settings
+        self.gpu_coordinator = gpu_coordinator or get_cuda_graph_coordinator()
         self.infer_lock = threading.Lock()
         self._modules: _JoyAIModules | None = None
         self._persist_thread: threading.Thread | None = None
@@ -1060,6 +1281,7 @@ class JoyAIVideoPipeline(VideoPipeline):
 
         streaming_mod = importlib.import_module("xvideo.serving.joyomni_streaming")
         serving_mod = importlib.import_module("xvideo.serving.serve_joyomni_streaming")
+        _install_graph_capture_coordinator_hook(self.gpu_coordinator)
 
         ckpt_root = deploy_dir / "deps" / "checkpoints"
         dit_ckpt = self.settings.video_dit_ckpt or str(
