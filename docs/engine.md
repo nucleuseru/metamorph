@@ -131,7 +131,7 @@ Voice-only images (`:voice`) bake pruned XLSR-L12 and stripped full-precision Se
 - **Required Secrets**: `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN` (plus optional `SUBMODULES_TOKEN` if vendor submodules are private).
 - **Optional Repository Variable**: `DOCKERHUB_IMAGE` (defaults to `metamorph-engine`).
 - **Published Tags**: `:<target>` (`full`, `voice`, `mock`) and `:latest` (`full`) on `main`, `:<target>-sha-<short>`, plus semver tags on `engine-v*` releases.
-- **Manual Dispatch Inputs**: Select `targets` (`all` | `full` | `voice` | `mock`), `cuda_archs`, `build_fp8`, `install_sage_attn`, `install_fa4`, `max_jobs`, and `push`.
+- **Manual Dispatch Inputs**: Select `targets` (`all` | `full` | `voice` | `mock`), `cuda_archs` (defaults to `120a` for RTX 5090 / RTX PRO 6000), `build_fp8`, `install_sage_attn`, `install_fa4`, `max_jobs` (defaults to `2` for free `ubuntu-latest` runners), and `push`.
 
 ### Container Runtime Contract (`apps/api`)
 

@@ -110,6 +110,9 @@ def test_github_workflow_builds_and_deploys_all_targets() -> None:
 
     job_if_lines = [line for line in content.splitlines() if line.startswith("    if:")]
     assert all("matrix." not in line for line in job_if_lines)
+    assert "codebuild" not in content.lower()
+    assert "runs-on: ubuntu-latest" in content
+    assert "swapon /swapfile" in content
 
     docker_content = dockerfile.read_text(encoding="utf-8")
     dockerignore_content = (ENGINE_DIR / "Dockerfile.dockerignore").read_text(encoding="utf-8")
@@ -129,7 +132,7 @@ def test_github_workflow_builds_and_deploys_all_targets() -> None:
         "FROM python:3.12-slim AS voice-builder",
         "FROM python:3.12-slim AS voice",
         "FROM ubuntu:22.04 AS full",
-        'ARG CUDA_ARCHS="89;90a;100a;120a"',
+        'ARG CUDA_ARCHS="120a"',
         "NVIDIA_VISIBLE_DEVICES=all",
         "--optimize-voice-ckpts",
         "--skip-campplus",
@@ -141,8 +144,9 @@ def test_github_workflow_builds_and_deploys_all_targets() -> None:
         "numpy==2.2.6",
         "pillow==12.2.0",
         "ENGINE_ASYNC_STARTUP=true",
-        "CUDA_ARCHS=${{ inputs.cuda_archs || '89;90a;100a;120a' }}",
-        'default: "89;90a;100a;120a"',
+        "CUDA_ARCHS=${{ inputs.cuda_archs || '120a' }}",
+        'default: "120a"',
+        "MAX_JOBS=${{ inputs.max_jobs || '2' }}",
     ):
         assert expected in (docker_content + "\n" + content), (
             f"Dockerfile/workflow missing expected line: {expected}"

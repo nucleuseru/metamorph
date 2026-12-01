@@ -249,7 +249,8 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
         wheel
 
 # 2) Build joyomni_ops (FP8 GEMM via pinned CUTLASS commit dcf215af when BUILD_FP8=1)
-ARG CUDA_ARCHS="89;90a;100a;120a"
+# Default targets sm_120a (RTX 5090 / RTX PRO 6000 Blackwell)
+ARG CUDA_ARCHS="120a"
 ARG BUILD_FP8=1
 ARG MAX_JOBS=8
 COPY vendor/JoyAI-Video-Edit/deploy/joyomni_ops /tmp/joyomni_ops
