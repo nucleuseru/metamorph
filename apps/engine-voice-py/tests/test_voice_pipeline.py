@@ -648,7 +648,7 @@ def test_seedvc_warmup_exercises_infer_window_and_vocoder_runs_outside_autocast(
     assert len(voiced_outs) == 1
     assert bool(voiced_outs[0].flags & FrameFlags.SPEECH_ACTIVE) is True
     assert state["cfm_calls"] == 2
-    assert state["diffusion_steps"] == [2, 20]
+    assert state["diffusion_steps"] == [2, 25]
     assert state["hift_autocast_depths"] == [0, 0]
     assert state["hift_dtypes"] == [np.float32, np.float32]
 
@@ -693,9 +693,9 @@ def test_prepare_reference_audio_trims_silence_removes_dc_and_normalizes() -> No
 
 
 def test_voice_engine_defaults_favor_high_clarity() -> None:
-    """Verify balanced 20-step Seed-VC & fast startup parameters stay internally consistent."""
+    """Verify balanced 25-step Seed-VC & fast startup parameters stay internally consistent."""
     settings = VoiceEngineSettings()
-    assert settings.voice_diffusion_steps == 20
+    assert settings.voice_diffusion_steps == 25
     assert settings.voice_warmup_diffusion_steps == 2
     assert settings.voice_model_dir == "/models"
     assert settings.voice_cfg_rate == 0.7
@@ -706,7 +706,9 @@ def test_voice_engine_defaults_favor_high_clarity() -> None:
     assert settings.voice_crossfade_s == 0.08
     assert settings.voice_block_time_s == 0.32
     assert settings.voice_vad_hangover_s == 0.5
-    assert settings.voice_vad_threshold_db == -48.0
+    assert settings.voice_vad_threshold_db == -42.0
+    assert settings.voice_hift_mixed_precision is False
+    assert settings.voice_hift_left_context_s == 0.6
 
     session_cfg = AudioSessionConfig()
     assert session_cfg.diffusion_steps == settings.voice_diffusion_steps

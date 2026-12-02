@@ -20,10 +20,10 @@ class AudioSessionConfig:
     output_codec: AudioCodec = AudioCodec.PCM_S16LE
     input_sample_rate: int = 22050
     output_sample_rate: int = 22050
-    diffusion_steps: int = 20
+    diffusion_steps: int = 25
     cfg_rate: float = 0.7
     block_time_s: float = 0.32
-    vad_threshold_db: float = -48.0
+    vad_threshold_db: float = -42.0
     passthrough: bool = False
 
 
