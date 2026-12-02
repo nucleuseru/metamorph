@@ -2507,3 +2507,99 @@ def test_voice_accel_audit_fixes() -> None:
 
     # Ensure CfmGraphCache / HiftGraphCache also don't replay on miss
     _ = (CfmGraphCache, HiftGraphCache)
+
+
+def test_cfm_graph_cache_retains_t_span_buffer_for_replay() -> None:
+    import gc
+    import weakref
+
+    import metamorph_engine_voice.pipelines.seedvc_accel as accel_mod
+    from metamorph_engine_voice.pipelines.seedvc_accel import CfmGraphCache
+
+    class _NullCtx:
+        def __enter__(self) -> None:
+            pass
+
+        def __exit__(self, *_a: object) -> None:
+            pass
+
+    class _Tensor:
+        def __init__(self, shape: tuple[int, ...]) -> None:
+            self.shape = shape
+
+        def size(self, dim: int | None = None) -> Any:
+            return self.shape if dim is None else self.shape[dim]
+
+        def copy_(self, _other: _Tensor) -> _Tensor:
+            return self
+
+        def normal_(self) -> _Tensor:
+            return self
+
+        def clone(self) -> _Tensor:
+            return _Tensor(self.shape)
+
+        def __getitem__(self, _idx: Any) -> _Tensor:
+            return _Tensor((1, 80, 4))
+
+    replay_calls = 0
+
+    class _Graph:
+        def replay(self) -> None:
+            nonlocal replay_calls
+            replay_calls += 1
+
+    t_span_refs: list[weakref.ref[_Tensor]] = []
+
+    def _linspace(_a: float, _b: float, steps: int, **_kw: Any) -> _Tensor:
+        t = _Tensor((steps,))
+        t_span_refs.append(weakref.ref(t))
+        return t
+
+    fake_torch = types.SimpleNamespace(
+        float16="fp16",
+        empty_like=lambda t: _Tensor(t.shape),
+        empty=lambda s, **_kw: _Tensor(tuple(s)),
+        linspace=_linspace,
+        autocast=lambda **_kw: _NullCtx(),
+        cuda=types.SimpleNamespace(
+            CUDAGraph=_Graph,
+            graph=lambda _g, **_kw: _NullCtx(),
+            stream=lambda _s: _NullCtx(),
+            current_stream=lambda _d: object(),
+            Stream=lambda **_kw: object(),
+            synchronize=lambda _d: None,
+        ),
+    )
+
+    est = types.SimpleNamespace(is_causal=False, final_layer_type="mlp")
+    cfm = types.SimpleNamespace(in_channels=80, estimator=est, _metamorph_patched_cfm=True)
+    model = types.SimpleNamespace(cfm=cfm)
+    dev_cuda = types.SimpleNamespace(type="cuda")
+    cache = CfmGraphCache(
+        fake_torch, types.SimpleNamespace(), dev_cuda, "fp16", model, enabled=True
+    )
+
+    orig_solve = accel_mod.solve_euler_fast
+    cast(Any, accel_mod).solve_euler_fast = lambda *_a, **_kw: _Tensor((1, 80, 12))
+    try:
+        cat_cond = _Tensor((1, 12, 384))
+        mel2 = _Tensor((1, 80, 8))
+        style2 = _Tensor((1, 192))
+
+        cache.run(cat_cond, mel2, style2, diffusion_steps=10, cfg_rate=0.5)
+        gc.collect()
+        assert len(t_span_refs) == 1
+        assert t_span_refs[0]() is not None
+        cached_entry = next(iter(cache._entries.values()))
+        assert t_span_refs[0]() in cached_entry
+        del cached_entry
+
+        cache.run(cat_cond, mel2, style2, diffusion_steps=10, cfg_rate=0.5)
+        assert replay_calls == 1
+
+        cache.clear()
+        gc.collect()
+        assert t_span_refs[0]() is None
+    finally:
+        accel_mod.solve_euler_fast = orig_solve

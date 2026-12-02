@@ -982,13 +982,13 @@ class CfmGraphCache(_BaseCudaGraphCache):
                     cfg_rate=cfg_rate,
                 )
             graph, out_full = captured
-            entry = (graph, in_mu, in_prompt, in_style, in_noise, out_full, prompt_len)
+            entry = (graph, in_mu, in_prompt, in_style, in_noise, t_span, out_full, prompt_len)
             self._store_entry(key, entry)
             with self._replay_stream_ctx(stream):
                 return out_full[:, :, prompt_len:].clone()
 
         self._entries.move_to_end(key)
-        graph, in_mu, in_prompt, in_style, in_noise, out_full, prompt_len = entry
+        graph, in_mu, in_prompt, in_style, in_noise, _t_span, out_full, prompt_len = entry
         with self._replay_stream_ctx(stream):
             in_mu.copy_(cat_cond)
             in_prompt.copy_(mel2)
