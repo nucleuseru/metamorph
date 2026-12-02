@@ -160,22 +160,33 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
     }
 
     const strictSearchQuery: Record<string, unknown> = { ...baseSearchQuery };
+    const relaxedBwSearchQuery: Record<string, unknown> = { ...baseSearchQuery };
     const minInetDownMbps = config.minInetDownMbps ?? (request.hardware.enableVideo ? 1000 : 500);
     const minPcieBwGbps = config.minPcieBwGbps ?? (request.hardware.enableVideo ? 12 : undefined);
     const minCpuRamGb = config.minCpuRamGb ?? (request.hardware.enableVideo ? 48 : 16);
 
-    let hasRelaxableFilters = false;
+    let hasBwFilters = false;
+    let hasCpuRamFilter = false;
     if (minInetDownMbps > 0) {
       strictSearchQuery["inet_down"] = { gte: minInetDownMbps };
-      hasRelaxableFilters = true;
+      hasBwFilters = true;
     }
     if (minPcieBwGbps !== undefined && minPcieBwGbps > 0) {
       strictSearchQuery["pcie_bw"] = { gte: minPcieBwGbps };
-      hasRelaxableFilters = true;
+      hasBwFilters = true;
     }
     if (minCpuRamGb > 0) {
       strictSearchQuery["cpu_ram"] = { gte: minCpuRamGb * 1024 };
-      hasRelaxableFilters = true;
+      relaxedBwSearchQuery["cpu_ram"] = { gte: minCpuRamGb * 1024 };
+      hasCpuRamFilter = true;
+    }
+
+    const searchTiers: Array<Record<string, unknown>> = [strictSearchQuery];
+    if (hasBwFilters && hasCpuRamFilter) {
+      searchTiers.push(relaxedBwSearchQuery);
+    }
+    if (hasBwFilters || hasCpuRamFilter) {
+      searchTiers.push(baseSearchQuery);
     }
 
     const searchBundles = Effect.fn("VastAiProvider.searchBundles")(function* (
@@ -234,107 +245,106 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
       );
     });
 
-    let searchData = yield* searchBundles(strictSearchQuery);
-    if (searchData.offers.length === 0 && hasRelaxableFilters) {
-      searchData = yield* searchBundles(baseSearchQuery);
-    }
-
-    if (searchData.offers.length === 0) {
-      return yield* new NoCapacityError({
-        modalities: [...request.modalities],
-        quality: request.quality,
-        attemptedProviders: ["vastai"],
-        message: `No Vast.ai offers found with >=${request.hardware.minVramGb}GB VRAM and CUDA >=${request.hardware.minCudaVersion}.`,
-      });
-    }
-
     const envMap: Record<string, string> = {
       "-p 8000:8000": "1",
       ...request.env,
     };
 
+    const triedOfferIds = new Set<number>();
+    let anyOffersSeen = false;
     let lastMsg = "Failed to rent any Vast.ai offer.";
-    for (const offer of searchData.offers.slice(0, 3)) {
-      const createResp = yield* HttpClientRequest.put(`/asks/${offer.id}/`).pipe(
-        HttpClientRequest.bodyJsonUnsafe({
-          image: request.hardware.image,
-          disk: request.hardware.diskGb,
-          runtype: "args",
-          label: `${METAMORPH_LABEL_PREFIX}${request.instanceId}`,
-          cancel_unavail: true,
-          env: envMap,
-        }),
-        client.execute,
-        Effect.mapError(
-          (cause) =>
-            new ProviderUnavailableError({
-              provider: "vastai",
-              message: `Vast.ai PUT /asks/${offer.id}/ failed: ${cause.message}`,
-              retryable: true,
-              cause,
-            }),
-        ),
-      );
 
-      if (createResp.status === 400 || createResp.status === 404 || createResp.status === 409) {
-        const text = yield* createResp.text.pipe(Effect.orElseSucceed(() => ""));
-        lastMsg = `Vast.ai offer ${offer.id} unavailable (HTTP ${createResp.status}): ${text}`;
-        continue;
+    for (const tierQuery of searchTiers) {
+      const searchData = yield* searchBundles(tierQuery);
+      if (searchData.offers.length > 0) {
+        anyOffersSeen = true;
       }
+      const candidates = searchData.offers.filter((offer) => !triedOfferIds.has(offer.id));
+      for (const offer of candidates.slice(0, 3)) {
+        triedOfferIds.add(offer.id);
+        const createResp = yield* HttpClientRequest.put(`/asks/${offer.id}/`).pipe(
+          HttpClientRequest.bodyJsonUnsafe({
+            image: request.hardware.image,
+            disk: request.hardware.diskGb,
+            runtype: "args",
+            label: `${METAMORPH_LABEL_PREFIX}${request.instanceId}`,
+            cancel_unavail: true,
+            env: envMap,
+          }),
+          client.execute,
+          Effect.mapError(
+            (cause) =>
+              new ProviderUnavailableError({
+                provider: "vastai",
+                message: `Vast.ai PUT /asks/${offer.id}/ failed: ${cause.message}`,
+                retryable: true,
+                cause,
+              }),
+          ),
+        );
 
-      if (createResp.status < 200 || createResp.status >= 300) {
-        return yield* new ProviderUnavailableError({
+        if (createResp.status === 400 || createResp.status === 404 || createResp.status === 409) {
+          const text = yield* createResp.text.pipe(Effect.orElseSucceed(() => ""));
+          lastMsg = `Vast.ai offer ${offer.id} unavailable (HTTP ${createResp.status}): ${text}`;
+          continue;
+        }
+
+        if (createResp.status < 200 || createResp.status >= 300) {
+          return yield* new ProviderUnavailableError({
+            provider: "vastai",
+            message: `Vast.ai PUT /asks/${offer.id}/ returned HTTP ${createResp.status}`,
+            retryable: createResp.status === 429 || createResp.status >= 500,
+          });
+        }
+
+        const createJson = yield* createResp.json.pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProviderUnavailableError({
+                provider: "vastai",
+                message: `Invalid Vast.ai create JSON: ${cause.message}`,
+                retryable: true,
+                cause,
+              }),
+          ),
+        );
+        const created = yield* decodeVastCreate(createJson).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProviderUnavailableError({
+                provider: "vastai",
+                message: `Unexpected Vast.ai create response: ${cause.message}`,
+                retryable: false,
+                cause,
+              }),
+          ),
+        );
+
+        const contractId = String(created.new_contract);
+        const result: ProvisionedInstance = {
           provider: "vastai",
-          message: `Vast.ai PUT /asks/${offer.id}/ returned HTTP ${createResp.status}`,
-          retryable: createResp.status === 429 || createResp.status >= 500,
-        });
+          providerInstanceId: contractId,
+          gpuType: offer.gpu_name ?? "vastai-gpu",
+          hourlyRateUsd: offer.dph_total ?? null,
+          httpUrl: config.tlsProxyBaseUrl
+            ? `${config.tlsProxyBaseUrl.replace(/\/+$/, "")}/${contractId}`
+            : null,
+          wsUrl: config.tlsProxyBaseUrl
+            ? `${config.tlsProxyBaseUrl.replace(/\/+$/, "").replace(/^http(s?):\/\//i, "ws$1://")}/${contractId}/ws/session`
+            : null,
+          tlsSupported: Boolean(config.tlsProxyBaseUrl),
+        };
+        return result;
       }
-
-      const createJson = yield* createResp.json.pipe(
-        Effect.mapError(
-          (cause) =>
-            new ProviderUnavailableError({
-              provider: "vastai",
-              message: `Invalid Vast.ai create JSON: ${cause.message}`,
-              retryable: true,
-              cause,
-            }),
-        ),
-      );
-      const created = yield* decodeVastCreate(createJson).pipe(
-        Effect.mapError(
-          (cause) =>
-            new ProviderUnavailableError({
-              provider: "vastai",
-              message: `Unexpected Vast.ai create response: ${cause.message}`,
-              retryable: false,
-              cause,
-            }),
-        ),
-      );
-
-      const contractId = String(created.new_contract);
-      const result: ProvisionedInstance = {
-        provider: "vastai",
-        providerInstanceId: contractId,
-        gpuType: offer.gpu_name ?? "vastai-gpu",
-        hourlyRateUsd: offer.dph_total ?? null,
-        httpUrl: config.tlsProxyBaseUrl
-          ? `${config.tlsProxyBaseUrl.replace(/\/+$/, "")}/${contractId}`
-          : null,
-        wsUrl: config.tlsProxyBaseUrl
-          ? `${config.tlsProxyBaseUrl.replace(/\/+$/, "").replace(/^http(s?):\/\//i, "ws$1://")}/${contractId}/ws/session`
-          : null,
-        tlsSupported: Boolean(config.tlsProxyBaseUrl),
-      };
-      return result;
     }
 
     return yield* new NoCapacityError({
       modalities: [...request.modalities],
       quality: request.quality,
       attemptedProviders: ["vastai"],
-      message: lastMsg,
+      message: anyOffersSeen
+        ? lastMsg
+        : `No Vast.ai offers found with >=${request.hardware.minVramGb}GB VRAM and CUDA >=${request.hardware.minCudaVersion}.`,
     });
   });
 

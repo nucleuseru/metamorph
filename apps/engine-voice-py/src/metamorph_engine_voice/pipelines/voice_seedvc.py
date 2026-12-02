@@ -790,6 +790,7 @@ class SeedVCVoicePipeline(VoicePipeline):
         if len(w2v.encoder.layers) > output_layer:
             w2v.encoder.layers = w2v.encoder.layers[:output_layer]
         w2v = w2v.to(device).eval()
+        fold_all_weight_norms(w2v, torch)
         if w2v_dtype == torch.float16:
             w2v = w2v.half()
 
@@ -906,7 +907,8 @@ class SeedVCVoicePipeline(VoicePipeline):
         sr = loaded.sr
         zc = sr // 50
         blk_len = max(1, round(self.settings.voice_block_time_s * sr / zc)) * zc
-        dummy_blk = np.zeros(blk_len, dtype=np.float32)
+        t_blk = np.arange(blk_len, dtype=np.float32) / float(sr)
+        dummy_blk = (0.05 * np.sin(2.0 * np.pi * 220.0 * t_blk)).astype(np.float32)
         sess = self.create_session(
             AudioSessionConfig(
                 input_sample_rate=sr,

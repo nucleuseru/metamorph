@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import time
@@ -11,6 +12,8 @@ from _video_helpers import build_video_test_settings, create_mock_video_app, mak
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 from metamorph_engine_video.assets import VideoAssetLoader
+from metamorph_engine_video.pipelines.base import VideoFrameIn, VideoSessionConfig
+from metamorph_engine_video.session import VideoStreamSession
 from metamorph_shared.assets import AssetError
 from metamorph_shared.protocol import (
     AudioCodec,
@@ -218,3 +221,75 @@ def test_oversized_multipart_image_upload_returns_422(
         )
         assert resp.status_code == 422
         assert "max allowed size" in resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_h264_queue_backpressure_preserves_gop_and_flushes_on_idr() -> None:
+    """Verify full H.264 queue drops incoming P-frames and flushes stale GOP on incoming IDR."""
+    pushed: list[VideoFrameIn] = []
+
+    class _DummySess:
+        def push_frame(self, frame: VideoFrameIn) -> None:
+            pushed.append(frame)
+
+        def poll_outputs(self, timeout: float = 0.05) -> list[Any]:
+            del timeout
+            return []
+
+        def update_config(self, config: Any, ref_image: Any) -> None:
+            del config, ref_image
+
+        def close(self) -> None:
+            pass
+
+    from typing import Any, cast
+
+    settings = build_video_test_settings()
+    stream = VideoStreamSession(
+        session_id="s-h264",
+        settings=settings,
+        video_pipeline=cast(Any, object()),
+        video_config=VideoSessionConfig(input_codec="h264", output_codec="h264"),
+        ref_image=None,
+        send_bytes_cb=lambda _b: asyncio.sleep(0),
+        send_json_cb=lambda _j: asyncio.sleep(0),
+    )
+    stream._video_session = cast(Any, _DummySess())
+
+    for seq in range(1, 25):
+        await stream.submit_binary_frame(
+            track=Track.VIDEO,
+            codec=int(VideoCodec.H264_ANNEXB),
+            flags=FrameFlags.NONE,
+            seq=seq,
+            pts_us=seq * 1000,
+            payload=memoryview(b"pframe"),
+        )
+    assert stream._video_in_q.full()
+
+    # Incoming P-frame 25 is dropped while queued P1..P24 remain intact
+    await stream.submit_binary_frame(
+        track=Track.VIDEO,
+        codec=int(VideoCodec.H264_ANNEXB),
+        flags=FrameFlags.NONE,
+        seq=25,
+        pts_us=25000,
+        payload=memoryview(b"p25"),
+    )
+    raw_q = cast(Any, stream._video_in_q)._queue
+    assert len(raw_q) == 24
+    assert raw_q[0][0].seq == 1
+
+    # Incoming IDR flushes stale P-frames and queues only the fresh IDR
+    await stream.submit_binary_frame(
+        track=Track.VIDEO,
+        codec=int(VideoCodec.H264_ANNEXB),
+        flags=FrameFlags.KEYFRAME,
+        seq=26,
+        pts_us=26000,
+        payload=memoryview(b"idr26"),
+    )
+    assert len(raw_q) == 1
+    assert raw_q[0][0].seq == 26
+
+    await stream.flush_and_close()

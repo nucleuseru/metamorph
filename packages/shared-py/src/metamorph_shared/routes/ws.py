@@ -174,6 +174,8 @@ async def ws_session(websocket: WebSocket) -> None:
     await websocket.accept()
 
     send_lock = asyncio.Lock()
+    handler_task = asyncio.current_task()
+    in_receive = False
     superseded_event = asyncio.Event()
 
     async def _send_json(payload: dict[str, Any]) -> None:
@@ -207,6 +209,8 @@ async def ws_session(websocket: WebSocket) -> None:
             await _send_json({"type": "session_superseded", "message": reason})
         with contextlib.suppress(Exception):
             await websocket.close(code=4009, reason=reason)
+        if in_receive and handler_task is not None and not handler_task.done():
+            handler_task.cancel()
 
     try:
         lease_id = await lifecycle.register_connection(claims.sub, _supersede)
@@ -253,6 +257,8 @@ async def ws_session(websocket: WebSocket) -> None:
                         ws_code=4001,
                         reason="JWT expired",
                     )
+                if in_receive and handler_task is not None and not handler_task.done():
+                    handler_task.cancel()
             except asyncio.CancelledError:
                 return
 
@@ -280,7 +286,17 @@ async def ws_session(websocket: WebSocket) -> None:
                     )
                 break
 
-            message = await websocket.receive()
+            in_receive = True
+            try:
+                message = await websocket.receive()
+            except asyncio.CancelledError:
+                if expired_event.is_set() or superseded_event.is_set():
+                    if handler_task is not None:
+                        handler_task.uncancel()
+                    break
+                raise
+            finally:
+                in_receive = False
 
             if (
                 message.get("type") == "websocket.disconnect"

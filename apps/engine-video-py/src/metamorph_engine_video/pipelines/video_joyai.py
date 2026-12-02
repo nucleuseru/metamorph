@@ -47,6 +47,8 @@ _VALID_COMPILE_MODES = frozenset(
     {"none", "default", "reduce-overhead", "max-autotune-no-cudagraphs"}
 )
 _NVJPEG_DECODE_OK: bool | None = None
+_NVJPEG_CONSECUTIVE_ERRORS: int = 0
+_NVJPEG_MAX_CONSECUTIVE_ERRORS = 5
 
 
 def _dir_has_files(path: Path) -> bool:
@@ -107,6 +109,8 @@ def _configure_and_seed_compile_cache(cache_dir: Path, cache_url: str | None) ->
 
     if cache_url:
         proc: subprocess.Popen[bytes] | None = None
+        err_thread: threading.Thread | None = None
+        stderr_chunks: list[bytes] = []
         try:
             t0 = time.monotonic()
             proc = subprocess.Popen(
@@ -116,6 +120,28 @@ def _configure_and_seed_compile_cache(cache_dir: Path, cache_url: str | None) ->
                 stderr=subprocess.PIPE,
             )
             assert proc.stdin is not None
+
+            def _drain_stderr(pipe: Any) -> None:
+                remaining = 65536
+                with contextlib.suppress(OSError, ValueError):
+                    while True:
+                        buf = pipe.read(4096)
+                        if not buf:
+                            break
+                        if remaining > 0:
+                            take = buf[:remaining]
+                            stderr_chunks.append(take)
+                            remaining -= len(take)
+
+            if proc.stderr is not None:
+                err_thread = threading.Thread(
+                    target=_drain_stderr,
+                    args=(proc.stderr,),
+                    daemon=True,
+                    name="tar-stderr-drain",
+                )
+                err_thread.start()
+
             with (
                 httpx.Client(timeout=120.0, follow_redirects=True) as client,
                 client.stream("GET", cache_url) as resp,
@@ -124,8 +150,10 @@ def _configure_and_seed_compile_cache(cache_dir: Path, cache_url: str | None) ->
                 for chunk in resp.iter_bytes():
                     proc.stdin.write(chunk)
             proc.stdin.close()
-            stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
             rc = proc.wait()
+            if err_thread is not None:
+                err_thread.join(timeout=2.0)
+            stderr_bytes = b"".join(stderr_chunks)
             if rc != 0:
                 raise subprocess.CalledProcessError(rc, proc.args, stderr=stderr_bytes)
             logger.info(
@@ -140,6 +168,8 @@ def _configure_and_seed_compile_cache(cache_dir: Path, cache_url: str | None) ->
                 with contextlib.suppress(Exception):
                     proc.kill()
                     proc.wait(timeout=5)
+            if err_thread is not None and err_thread.is_alive():
+                err_thread.join(timeout=1.0)
         finally:
             if proc is not None:
                 if proc.stdin is not None and not proc.stdin.closed:
@@ -540,7 +570,7 @@ def _decode_jpeg(
     use_nvjpeg: bool = False,
     device: str = "cuda:0",
 ) -> Any:
-    global _NVJPEG_DECODE_OK
+    global _NVJPEG_DECODE_OK, _NVJPEG_CONSECUTIVE_ERRORS
     if use_nvjpeg and _NVJPEG_DECODE_OK is not False:
         try:
             torch_mod = importlib.import_module("torch")
@@ -548,19 +578,33 @@ def _decode_jpeg(
                 tv_io = importlib.import_module("torchvision.io")
                 buf_t = torch_mod.frombuffer(bytearray(data), dtype=torch_mod.uint8)
                 rgb_chw = tv_io.decode_jpeg(buf_t, mode=tv_io.ImageReadMode.RGB, device=device)
+                cuda_mod = getattr(torch_mod, "cuda", None)
+                if cuda_mod is not None and hasattr(cuda_mod, "current_stream"):
+                    cuda_mod.current_stream(rgb_chw.device).synchronize()
                 _NVJPEG_DECODE_OK = True
+                _NVJPEG_CONSECUTIVE_ERRORS = 0
                 return rgb_chw
         except (ImportError, TypeError, AttributeError):
             _NVJPEG_DECODE_OK = False
         except Exception as exc:
-            # Verify with cv2 whether this frame is corrupt vs nvJPEG runtime failure
+            # Verify via CPU decode so corrupt or progressive/CMYK frames do not permanently
+            # disable nvJPEG for subsequent baseline frames.
             try:
                 cv2 = importlib.import_module("cv2")
-                if cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR) is None:
+                bgr = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+                if bgr is None:
                     raise ValueError("Corrupt JPEG frame") from exc
+                _NVJPEG_CONSECUTIVE_ERRORS += 1
+                if _NVJPEG_CONSECUTIVE_ERRORS >= _NVJPEG_MAX_CONSECUTIVE_ERRORS:
+                    _NVJPEG_DECODE_OK = False
+                return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
             except ImportError:
-                pass
-            _NVJPEG_DECODE_OK = False
+                with Image.open(io.BytesIO(data)) as img:
+                    rgb_img = img.convert("RGB")
+                _NVJPEG_CONSECUTIVE_ERRORS += 1
+                if _NVJPEG_CONSECUTIVE_ERRORS >= _NVJPEG_MAX_CONSECUTIVE_ERRORS:
+                    _NVJPEG_DECODE_OK = False
+                return rgb_img
 
     try:
         cv2 = importlib.import_module("cv2")
@@ -646,6 +690,7 @@ class _NvencH264Encoder:
         self._torch: Any = importlib.import_module("torch")
         self._enc: Any | None = None
         self._size: tuple[int, int] | None = None
+        self._bound_stream_ptr: int | None = None
         self._qp = self.crf_for_quality(quality)
         self._want_qp = self._qp
         self._want_reset = False
@@ -660,7 +705,18 @@ class _NvencH264Encoder:
     def reset(self) -> None:
         self._want_reset = True
 
-    def _ensure_encoder(self, width: int, height: int) -> None:
+    def close(self) -> None:
+        """Flush and release the underlying NVENC hardware encoder session."""
+        if self._enc is not None:
+            with contextlib.suppress(Exception):
+                end_fn = getattr(self._enc, "EndEncode", None)
+                if callable(end_fn):
+                    end_fn()
+            self._enc = None
+            self._size = None
+            self._bound_stream_ptr = None
+
+    def _ensure_encoder(self, width: int, height: int, *, device: Any = None) -> None:
         want_qp = int(self._want_qp)
         if (
             self._enc is not None
@@ -669,30 +725,63 @@ class _NvencH264Encoder:
             and want_qp == self._qp
         ):
             return
+        self.close()
         self._want_reset = False
         self._qp = want_qp
-        self._enc = self._nvc.CreateEncoder(
-            width=width,
-            height=height,
-            fmt="NV12",
-            usecpuinputbuffer=False,
-            codec="h264",
-            preset="P1",
-            tuning_info="ultra_low_latency",
-            rc="constqp",
-            initqp=self._qp,
-            gop=16,
-            idrperiod=16,
-            repeatspspps=1,
-        )
+        stream_ptr: int | None = None
+        cuda_mod = getattr(self._torch, "cuda", None)
+        if device is not None and cuda_mod is not None and hasattr(cuda_mod, "current_stream"):
+            with contextlib.suppress(Exception):
+                cur_stream = cuda_mod.current_stream(device)
+                raw_ptr = getattr(cur_stream, "cuda_stream", None)
+                if isinstance(raw_ptr, int) and raw_ptr > 0:
+                    stream_ptr = raw_ptr
+
+        enc_kwargs: dict[str, Any] = {
+            "width": width,
+            "height": height,
+            "fmt": "NV12",
+            "usecpuinputbuffer": False,
+            "codec": "h264",
+            "preset": "P1",
+            "tuning_info": "ultra_low_latency",
+            "rc": "constqp",
+            "initqp": self._qp,
+            "gop": 16,
+            "idrperiod": 16,
+            "repeatspspps": 1,
+        }
+        if stream_ptr is not None:
+            try:
+                self._enc = self._nvc.CreateEncoder(**enc_kwargs, cudastream=stream_ptr)
+                self._bound_stream_ptr = stream_ptr
+                self._size = (width, height)
+                return
+            except TypeError:
+                pass
+        self._enc = self._nvc.CreateEncoder(**enc_kwargs)
+        self._bound_stream_ptr = None
         self._size = (width, height)
 
     def encode_one(self, frame: _GpuNv12Chunk) -> list[tuple[bytes, bool]]:
         """Encode one CUDA NV12 frame via DLPack into Annex-B `(payload, is_keyframe)` packets."""
-        self._ensure_encoder(frame.width, frame.height)
+        self._ensure_encoder(frame.width, frame.height, device=frame.tensor.device)
         assert self._enc is not None
         if frame.event is not None:
-            self._torch.cuda.current_stream(frame.tensor.device).wait_event(frame.event)
+            cuda_mod = getattr(self._torch, "cuda", None)
+            cur_stream = (
+                cuda_mod.current_stream(frame.tensor.device)
+                if cuda_mod is not None and hasattr(cuda_mod, "current_stream")
+                else None
+            )
+            if (
+                self._bound_stream_ptr is not None
+                and cur_stream is not None
+                and getattr(cur_stream, "cuda_stream", None) == self._bound_stream_ptr
+            ):
+                cur_stream.wait_event(frame.event)
+            else:
+                frame.event.synchronize()
         bitstream = self._enc.Encode(frame.tensor)
         if not bitstream:
             return []
@@ -817,6 +906,7 @@ class JoyAIVideoSession(VideoSession):
     ) -> None:
         self._pipeline = pipeline
         self._config = config
+        self._raw_ref_image: Image.Image | None = ref_image
         self._ref_image = _as_rgb_pil(ref_image)
         self._lock = threading.Lock()
         self._decode_lock = threading.Lock()
@@ -952,6 +1042,8 @@ class JoyAIVideoSession(VideoSession):
         items: Sequence[Any],
         metas: Sequence[dict[str, Any]],
         on_frame: Callable[[VideoFrameOut], None],
+        *,
+        progress_out: list[int] | None = None,
     ) -> int:
         emitted = 0
         total_items = len(items)
@@ -969,6 +1061,9 @@ class JoyAIVideoSession(VideoSession):
                         on_frame=on_frame,
                     )
                     emitted += 1
+                if progress_out is not None:
+                    progress_out[0] = idx + 1
+                    progress_out[1] = emitted
             return emitted
 
         packets = encoder.encode(items)
@@ -983,6 +1078,9 @@ class JoyAIVideoSession(VideoSession):
                 on_frame=on_frame,
             )
             emitted += 1
+        if progress_out is not None:
+            progress_out[0] = total_items
+            progress_out[1] = emitted
         return emitted
 
     def poll_outputs_stream(
@@ -1028,20 +1126,39 @@ class JoyAIVideoSession(VideoSession):
                     and is_nvenc_available()
                 )
                 if want_nvenc:
+                    progress = [0, 0]
                     try:
                         if self._nvenc_encoder is None:
                             self._nvenc_encoder = _NvencH264Encoder(self._config.output_quality)
                         else:
                             self._nvenc_encoder.set_quality(self._config.output_quality)
                         return self._emit_h264_with_encoder(
-                            self._nvenc_encoder, items, metas, on_frame
+                            self._nvenc_encoder,
+                            items,
+                            metas,
+                            on_frame,
+                            progress_out=progress,
                         )
                     except Exception as exc:
                         logger.warning(
                             "NVENC H.264 encode failed (%s); falling back to libx264.", exc
                         )
                         self._nvenc_failed = True
-                        self._nvenc_encoder = None
+                        if self._nvenc_encoder is not None:
+                            self._nvenc_encoder.close()
+                            self._nvenc_encoder = None
+                        done_idx, done_pkts = progress
+                        rem_items = items[done_idx:]
+                        rem_metas = metas[done_idx:] if done_idx < len(metas) else metas[-1:]
+                        if not rem_items:
+                            return done_pkts
+                        if self._h264_encoder is None:
+                            self._h264_encoder = _H264Encoder(self._config.output_quality)
+                        else:
+                            self._h264_encoder.set_quality(self._config.output_quality)
+                        return done_pkts + self._emit_h264_with_encoder(
+                            self._h264_encoder, rem_items, rem_metas, on_frame
+                        )
 
                 if self._h264_encoder is None:
                     self._h264_encoder = _H264Encoder(self._config.output_quality)
@@ -1077,7 +1194,8 @@ class JoyAIVideoSession(VideoSession):
 
     def update_config(self, config: VideoSessionConfig, ref_image: Image.Image | None) -> None:
         with self._lock:
-            norm_ref = self._ref_image if ref_image is self._ref_image else _as_rgb_pil(ref_image)
+            same_ref = (ref_image is self._raw_ref_image) or (ref_image is self._ref_image)
+            norm_ref = self._ref_image if same_ref else _as_rgb_pil(ref_image)
             structural_unchanged = (
                 self._session is not None
                 and config.prompt == self._config.prompt
@@ -1130,6 +1248,7 @@ class JoyAIVideoSession(VideoSession):
                 if self._h264_encoder is not None:
                     self._h264_encoder.reset()
             self._config = config
+            self._raw_ref_image = ref_image
             self._ref_image = norm_ref
             self._create_streaming_session(config, self._ref_image)
 
@@ -1140,6 +1259,11 @@ class JoyAIVideoSession(VideoSession):
         if session is not None:
             session.request_stop()
             session.close(timeout=self._pipeline.settings.video_session_close_timeout_s)
+        with self._encode_lock:
+            if self._nvenc_encoder is not None:
+                self._nvenc_encoder.close()
+                self._nvenc_encoder = None
+            self._h264_encoder = None
 
 
 class _JoyAIModules:

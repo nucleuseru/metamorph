@@ -162,11 +162,83 @@ describe("GPU providers & failover", () => {
         assert.deepEqual(searchBodies[0]?.["inet_down"], { gte: 500 });
         assert.deepEqual(searchBodies[0]?.["cpu_ram"], { gte: 16 * 1024 });
         assert.equal("pcie_bw" in (searchBodies[0] ?? {}), false);
-        // Relaxed second search drops bandwidth/pcie/ram floors so availability is preserved
+        // Tier 2 drops bandwidth/PCIe while keeping cpu_ram floor intact
         assert.equal("inet_down" in (searchBodies[1] ?? {}), false);
         assert.equal("pcie_bw" in (searchBodies[1] ?? {}), false);
-        assert.equal("cpu_ram" in (searchBodies[1] ?? {}), false);
+        assert.deepEqual(searchBodies[1]?.["cpu_ram"], { gte: 16 * 1024 });
         assert.equal(provisioned.providerInstanceId, "88822");
+      }).pipe(Effect.provide(clientLayer)),
+    );
+  });
+
+  test("Vast.ai falls through to relaxed tiers preserving cpu_ram when strict offers fail with 409", async () => {
+    const searchBodies: Array<Record<string, unknown>> = [];
+    let bundleCalls = 0;
+    const clientLayer = makeEffectMockHttpClient(({ method, url, bodyText }) => {
+      if (method === "POST" && url.endsWith("/bundles/")) {
+        bundleCalls += 1;
+        if (bodyText) {
+          searchBodies.push(JSON.parse(bodyText) as Record<string, unknown>);
+        }
+        if (bundleCalls === 1) {
+          return new Response(
+            JSON.stringify({
+              offers: [{ id: 901, gpu_name: "RTX 5090", gpu_ram: 32000, dph_total: 0.9 }],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (bundleCalls === 2) {
+          return new Response(JSON.stringify({ offers: [] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            offers: [{ id: 903, gpu_name: "RTX 5090", gpu_ram: 32000, dph_total: 0.95 }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (method === "PUT" && url.endsWith("/asks/901/")) {
+        return new Response("already rented", { status: 409 });
+      }
+      if (method === "PUT" && url.endsWith("/asks/903/")) {
+        return new Response(JSON.stringify({ success: true, new_contract: 99933 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const vastai = yield* makeVastAiProvider({ apiKey: "vast_test" });
+        const registry = makeProviderRegistry([vastai]);
+        const videoHw = resolveHardwareProfile({
+          modalities: ["video"],
+          quality: "standard",
+          config: defaultOrchestratorConfig,
+        });
+
+        const provisioned = yield* registry.provisionWithFailover({
+          instanceId: "inst-video-409",
+          userId: "user-video",
+          modalities: ["video"],
+          quality: "standard",
+          hardware: videoHw,
+          env: {},
+        });
+
+        assert.equal(bundleCalls, 3);
+        assert.deepEqual(searchBodies[0]?.["inet_down"], { gte: 1000 });
+        assert.deepEqual(searchBodies[0]?.["cpu_ram"], { gte: 48 * 1024 });
+        assert.equal("inet_down" in (searchBodies[1] ?? {}), false);
+        assert.deepEqual(searchBodies[1]?.["cpu_ram"], { gte: 48 * 1024 });
+        assert.equal("cpu_ram" in (searchBodies[2] ?? {}), false);
+        assert.equal(provisioned.providerInstanceId, "99933");
       }).pipe(Effect.provide(clientLayer)),
     );
   });

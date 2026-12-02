@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import gc
 import importlib
 import importlib.util
 import json
 import logging
+import os
 import struct
 import threading
 import time
@@ -94,6 +96,8 @@ def _patch_sgl_fused_ops(torch_mod: Any) -> None:
             raise RuntimeError("joyomni_ops not available")
         bsz, seq_len, dim = x.shape
         x_2d = x.reshape(-1, dim)
+        if hasattr(x_2d, "stride") and x_2d.stride(-1) != 1:
+            x_2d = x_2d.contiguous()
 
         is_single_mod = (
             bsz == 1
@@ -143,6 +147,8 @@ def _patch_sgl_fused_ops(torch_mod: Any) -> None:
             and k.dtype == bf16
             and cos.dim() == 2
             and sin.dim() == 2
+            and cos.shape[0] == seq_len
+            and sin.shape[0] == seq_len
             and cos.shape[-1] == head_dim // 2
             and sin.shape[-1] == head_dim // 2
             and cos.device == q.device
@@ -200,17 +206,16 @@ def _patch_fp8_gelu_fusion(torch_mod: Any) -> None:
 
             @triton.jit
             def _fa_gelu_quant_kernel(
-                x_ptr: Any,
-                xq_ptr: Any,
-                xs_ptr: Any,
-                m_dim: int,
-                k_dim: int,
-                sxm: int,
-                sxk: int,
+                x_ptr,
+                xq_ptr,
+                xs_ptr,
+                m_dim,
+                k_dim,
+                sxm,
+                sxk,
                 BLOCK: tl.constexpr,
                 QMAX: tl.constexpr,
-            ) -> None:
-                del m_dim
+            ):
                 row = tl.program_id(0)
                 offs = tl.arange(0, BLOCK)
                 amax_acc = tl.zeros((BLOCK,), dtype=tl.float32)
@@ -632,7 +637,11 @@ def _patch_dit_hot_loops(torch_mod: Any) -> None:
                 )
             )
 
-        img = torch_mod.cat(latent_segments, dim=1) if len(latent_segments) > 1 else hidden_tokens
+        img = (
+            torch_mod.cat(latent_segments, dim=1)
+            if len(latent_segments) > 1
+            else hidden_tokens.contiguous()
+        )
         visual_source_id = torch_mod.cat(source_id_segments, dim=0).unsqueeze(0)
         cos_3d = (
             torch_mod.cat([rot[0] for rot in rotary_segments], dim=0).unsqueeze(0)
@@ -664,11 +673,14 @@ def _patch_dit_hot_loops(torch_mod: Any) -> None:
             vis_freqs_cis = (new_cos, new_sin)
 
         precomputed_txt = getattr(self, "_metamorph_precomputed_txt", None)
+        target_dtype = (
+            encoder_hidden_states.dtype if encoder_hidden_states is not None else img.dtype
+        )
         if skip_text_stream:
-            vec = _embed_time_only(self.condition_embedder, timestep, encoder_hidden_states.dtype)
+            vec = _embed_time_only(self.condition_embedder, timestep, target_dtype)
             txt = None
         elif precomputed_txt is not None:
-            vec = _embed_time_only(self.condition_embedder, timestep, encoder_hidden_states.dtype)
+            vec = _embed_time_only(self.condition_embedder, timestep, target_dtype)
             txt = precomputed_txt
         else:
             vec, txt = self.condition_embedder(timestep, encoder_hidden_states)
@@ -788,6 +800,36 @@ def _patch_graph_runner(torch_mod: Any) -> None:
         orig_bind(self, token, prompt_embeds)
         self._metamorph_last_prev1_id = None
 
+    def _detach_pub_alias(
+        runner: Any,
+        scope_store: dict[Any, Any],
+        mem_id: Any,
+    ) -> dict[Any, Any] | None:
+        store = scope_store.get(mem_id)
+        if store is None:
+            return None
+        # Detach frozen anchor entries if they alias the 2-slot pub_k/pub_v ring buffer.
+        sample_k = store[0]["key"] if 0 in store and isinstance(store[0], dict) else None
+        pub_k = getattr(runner, "pub_k", None)
+        if (
+            sample_k is not None
+            and pub_k is not None
+            and hasattr(sample_k, "untyped_storage")
+            and hasattr(pub_k, "untyped_storage")
+            and sample_k.untyped_storage().data_ptr() == pub_k.untyped_storage().data_ptr()
+        ):
+            detached = {
+                li: {
+                    "key": entry["key"].clone(),
+                    "value": entry["value"].clone(),
+                    "pre_rope": entry.get("pre_rope", True),
+                }
+                for li, entry in store.items()
+            }
+            scope_store[mem_id] = detached
+            return detached
+        return store
+
     def _seed_from_cache(
         self: Any,
         scope_store: dict[Any, Any],
@@ -797,6 +839,8 @@ def _patch_graph_runner(torch_mod: Any) -> None:
         prev1_pos: int,
         ref_mem_id: int | None,
     ) -> None:
+        _detach_pub_alias(self, scope_store, sink_mem_id)
+        _detach_pub_alias(self, scope_store, prev1_mem_id)
         orig_seed(
             self,
             scope_store,
@@ -814,7 +858,7 @@ def _patch_graph_runner(torch_mod: Any) -> None:
         prev1_mem_id: int,
         prev1_pos: int,
     ) -> None:
-        store = scope_store.get(prev1_mem_id)
+        store = _detach_pub_alias(self, scope_store, prev1_mem_id)
         if store is None:
             raise RuntimeError(f"graph seed_prev1_only: python cache missing mem_id={prev1_mem_id}")
         self._seed_segment(store, self.prev1_off, self.chunk_tokens, self._pos_freqs(prev1_pos))
@@ -1061,114 +1105,119 @@ def _patch_streaming_session(torch_mod: Any, *, use_nvenc_pack: bool) -> None:
         profile: dict[str, Any] | None = None,
         chunk_idx: int,
     ) -> list[Any]:
-        post_device = self.postprocess_device
-        dev_type = getattr(torch_mod.device(post_device), "type", "cpu")
-        x = decoded_pixels.to(device=post_device)
-        if x.dtype != torch_mod.float16 and dev_type == "cuda":
-            x = x.to(torch_mod.float16)
-        elif dev_type != "cuda":
-            x = x.to(torch_mod.float32)
+        no_grad_ctx = (
+            torch_mod.no_grad() if hasattr(torch_mod, "no_grad") else contextlib.nullcontext()
+        )
+        with no_grad_ctx:
+            post_device = self.postprocess_device
+            dev_type = getattr(torch_mod.device(post_device), "type", "cpu")
+            x = decoded_pixels.to(device=post_device)
+            if x.dtype != torch_mod.float16 and dev_type == "cuda":
+                x = x.to(torch_mod.float16)
+            elif dev_type != "cuda":
+                x = x.to(torch_mod.float32)
 
-        # (1, 3, T, H, W) -> (T, 3, H, W) uint8 RGB in [0, 255]
-        rgb_f = x[0].mul(127.5).add_(127.5).clamp_(0.0, 255.0).permute(1, 0, 2, 3)
+            # (1, 3, T, H, W) -> (T, 3, H, W) uint8 RGB in [0, 255]
+            rgb_f = x[0].mul(127.5).add_(127.5).clamp_(0.0, 255.0).permute(1, 0, 2, 3)
 
-        if self.runtime.lossless_output:
-            frames_hwc = rgb_f.round().to(torch_mod.uint8).permute(0, 2, 3, 1).contiguous()
-            return list(frames_hwc.cpu().numpy())
+            if self.runtime.lossless_output:
+                frames_hwc = rgb_f.round().to(torch_mod.uint8).permute(0, 2, 3, 1).contiguous()
+                return list(frames_hwc.cpu().numpy())
 
-        if self.settings.output_codec == "h264":
-            t_frames, _, height, width = rgb_f.shape
-            rgb_calc = rgb_f if dev_type == "cuda" else rgb_f.float()
-            r, g, b = rgb_calc[:, 0], rgb_calc[:, 1], rgb_calc[:, 2]
-            y_plane = (
-                (0.256788 * r + 0.504129 * g + 0.097906 * b + 16.0)
-                .round()
-                .clamp(16, 235)
-                .to(torch_mod.uint8)
-            )
-            rgb_half = f_mod.avg_pool2d(rgb_calc.float(), kernel_size=2, stride=2)
-            r2, g2, b2 = rgb_half[:, 0], rgb_half[:, 1], rgb_half[:, 2]
-            u_plane = (
-                (-0.148223 * r2 - 0.290993 * g2 + 0.439216 * b2 + 128.0)
-                .round()
-                .clamp(16, 240)
-                .to(torch_mod.uint8)
-            )
-            v_plane = (
-                (0.439216 * r2 - 0.367788 * g2 - 0.071427 * b2 + 128.0)
-                .round()
-                .clamp(16, 240)
-                .to(torch_mod.uint8)
-            )
-
-            if (
-                getattr(sess_cls, "_metamorph_use_nvenc_pack", True)
-                and dev_type == "cuda"
-                and is_nvenc_available()
-            ):
-                uv = torch_mod.stack([u_plane, v_plane], dim=-1).reshape(
-                    t_frames, height // 2, width
+            if self.settings.output_codec == "h264":
+                t_frames, _, height, width = rgb_f.shape
+                rgb_calc = rgb_f if dev_type == "cuda" else rgb_f.float()
+                r, g, b = rgb_calc[:, 0], rgb_calc[:, 1], rgb_calc[:, 2]
+                y_plane = (
+                    (0.256788 * r + 0.504129 * g + 0.097906 * b + 16.0)
+                    .round()
+                    .clamp(16, 235)
+                    .to(torch_mod.uint8)
                 )
-                nv12 = torch_mod.cat([y_plane, uv], dim=1).contiguous()
-                ev = torch_mod.cuda.Event()
-                ev.record(torch_mod.cuda.current_stream(post_device))
+                rgb_half = f_mod.avg_pool2d(rgb_calc.float(), kernel_size=2, stride=2)
+                r2, g2, b2 = rgb_half[:, 0], rgb_half[:, 1], rgb_half[:, 2]
+                u_plane = (
+                    (-0.148223 * r2 - 0.290993 * g2 + 0.439216 * b2 + 128.0)
+                    .round()
+                    .clamp(16, 240)
+                    .to(torch_mod.uint8)
+                )
+                v_plane = (
+                    (0.439216 * r2 - 0.367788 * g2 - 0.071427 * b2 + 128.0)
+                    .round()
+                    .clamp(16, 240)
+                    .to(torch_mod.uint8)
+                )
+
+                if (
+                    getattr(sess_cls, "_metamorph_use_nvenc_pack", True)
+                    and dev_type == "cuda"
+                    and is_nvenc_available()
+                ):
+                    uv = torch_mod.stack([u_plane, v_plane], dim=-1).reshape(
+                        t_frames, height // 2, width
+                    )
+                    nv12 = torch_mod.cat([y_plane, uv], dim=1).contiguous()
+                    ev = torch_mod.cuda.Event()
+                    ev.record(torch_mod.cuda.current_stream(post_device))
+                    return [
+                        _GpuNv12Chunk(tensor=nv12[t], width=width, height=height, event=ev)
+                        for t in range(t_frames)
+                    ]
+
+                y_flat = y_plane.reshape(t_frames, height * width)
+                u_flat = u_plane.reshape(t_frames, (height // 2) * (width // 2))
+                v_flat = v_plane.reshape(t_frames, (height // 2) * (width // 2))
+                i420_cpu = (
+                    torch_mod.cat([y_flat, u_flat, v_flat], dim=1)
+                    .reshape(t_frames, height + height // 2, width)
+                    .cpu()
+                    .numpy()
+                )
                 return [
-                    _GpuNv12Chunk(tensor=nv12[t], width=width, height=height, event=ev)
+                    _CpuI420Chunk(planes=i420_cpu[t], width=width, height=height)
                     for t in range(t_frames)
                 ]
 
-            y_flat = y_plane.reshape(t_frames, height * width)
-            u_flat = u_plane.reshape(t_frames, (height // 2) * (width // 2))
-            v_flat = v_plane.reshape(t_frames, (height // 2) * (width // 2))
-            i420_cpu = (
-                torch_mod.cat([y_flat, u_flat, v_flat], dim=1)
-                .reshape(t_frames, height + height // 2, width)
-                .cpu()
-                .numpy()
-            )
-            return [
-                _CpuI420Chunk(planes=i420_cpu[t], width=width, height=height)
-                for t in range(t_frames)
-            ]
-
-        quality = max(1, min(100, int(self.runtime.output_quality)))
-        chw_u8 = rgb_f.round().to(torch_mod.uint8).contiguous()
-        if getattr(stream_mod, "_NVJPEG_OK", False) and chw_u8.device.type == "cuda":
-            started = time.perf_counter()
-            try:
-                cur_stream = torch_mod.cuda.current_stream(chw_u8.device)
-                cur_stream.synchronize()
-                encoded = stream_mod._tv_encode_jpeg(list(chw_u8.unbind(0)), quality=quality)
-                cur_stream.synchronize()
-                jpegs = [bytes(e.cpu().numpy()) for e in encoded]
-                if profile is not None:
-                    profile["jpeg_encode_s"] = float(profile.get("jpeg_encode_s", 0.0)) + (
-                        time.perf_counter() - started
+            quality = max(1, min(100, int(self.runtime.output_quality)))
+            chw_u8 = rgb_f.round().to(torch_mod.uint8).contiguous()
+            if getattr(stream_mod, "_NVJPEG_OK", False) and chw_u8.device.type == "cuda":
+                started = time.perf_counter()
+                try:
+                    cur_stream = torch_mod.cuda.current_stream(chw_u8.device)
+                    cur_stream.synchronize()
+                    encoded = stream_mod._tv_encode_jpeg(list(chw_u8.unbind(0)), quality=quality)
+                    torch_mod.cuda.synchronize(chw_u8.device)
+                    jpegs = [bytes(e.cpu().numpy()) for e in encoded]
+                    if profile is not None:
+                        profile["jpeg_encode_s"] = float(profile.get("jpeg_encode_s", 0.0)) + (
+                            time.perf_counter() - started
+                        )
+                    return jpegs
+                except Exception as exc:
+                    stream_mod._NVJPEG_OK = False
+                    print(
+                        f"#####[STREAM] nvJPEG encode failed, falling back to cv2: {exc!r}",
+                        flush=True,
                     )
-                return jpegs
-            except Exception as exc:
-                stream_mod._NVJPEG_OK = False
-                print(
-                    f"#####[STREAM] nvJPEG encode failed, falling back to cv2: {exc!r}", flush=True
+
+            cv2: Any = importlib.import_module("cv2")
+
+            arr_hwc = chw_u8.permute(0, 2, 3, 1).contiguous().cpu().numpy()
+            started = time.perf_counter()
+            enc_params = [int(cv2.IMWRITE_JPEG_QUALITY), quality]
+            jpegs = []
+            for t in range(arr_hwc.shape[0]):
+                bgr = cv2.cvtColor(arr_hwc[t], cv2.COLOR_RGB2BGR)
+                ok, buf = cv2.imencode(".jpg", bgr, enc_params)
+                if not ok:
+                    raise RuntimeError(f"cv2.imencode failed for frame {t} of chunk {chunk_idx}")
+                jpegs.append(buf.tobytes())
+            if profile is not None:
+                profile["jpeg_encode_s"] = float(profile.get("jpeg_encode_s", 0.0)) + (
+                    time.perf_counter() - started
                 )
-
-        cv2: Any = importlib.import_module("cv2")
-
-        arr_hwc = chw_u8.permute(0, 2, 3, 1).contiguous().cpu().numpy()
-        started = time.perf_counter()
-        enc_params = [int(cv2.IMWRITE_JPEG_QUALITY), quality]
-        jpegs = []
-        for t in range(arr_hwc.shape[0]):
-            bgr = cv2.cvtColor(arr_hwc[t], cv2.COLOR_RGB2BGR)
-            ok, buf = cv2.imencode(".jpg", bgr, enc_params)
-            if not ok:
-                raise RuntimeError(f"cv2.imencode failed for frame {t} of chunk {chunk_idx}")
-            jpegs.append(buf.tobytes())
-        if profile is not None:
-            profile["jpeg_encode_s"] = float(profile.get("jpeg_encode_s", 0.0)) + (
-                time.perf_counter() - started
-            )
-        return jpegs
+            return jpegs
 
     def _resize_frame(self: Any, frame: Any) -> Any:
         target_w, target_h = self.settings.width, self.settings.height
@@ -1200,19 +1249,25 @@ def _patch_streaming_session(torch_mod: Any, *, use_nvenc_pack: bool) -> None:
         first = frames[0]
         if torch_mod.is_tensor(first):
             # nvJPEG path: CUDA uint8 (3, H, W) tensors
-            stacked = torch_mod.stack([f.to(encode_device) for f in frames], dim=0)
-            if stacked.shape[-2] != target_h or stacked.shape[-1] != target_w:
-                stacked = f_mod.interpolate(
-                    stacked.float(), size=(target_h, target_w), mode="bilinear", align_corners=False
-                )
+            if any(f.shape[-2:] != (target_h, target_w) for f in frames):
+                resized_tensors = [
+                    f_mod.interpolate(
+                        f.to(encode_device).unsqueeze(0).float(),
+                        size=(target_h, target_w),
+                        mode="bilinear",
+                        align_corners=False,
+                    ).squeeze(0)
+                    if f.shape[-2:] != (target_h, target_w)
+                    else f.to(encode_device).float()
+                    for f in frames
+                ]
+                stacked = torch_mod.stack(resized_tensors, dim=0)
             else:
-                stacked = stacked.float()
+                stacked = torch_mod.stack([f.to(encode_device) for f in frames], dim=0).float()
             pixel = stacked.permute(1, 0, 2, 3).unsqueeze(0)
             return pixel / 127.5 - 1.0
 
-        if isinstance(first, _Yuv420Frame):
-            # H.264 YUV420p (BT.709 limited-range) -> RGB directly on GPU
-            stacked_yuv = np.stack([f.i420 for f in frames], axis=0)
+        def _yuv_chunk_to_rgb(stacked_yuv: np.ndarray) -> Any:
             t_frames, h_yuv, src_w = stacked_yuv.shape
             src_h = h_yuv * 2 // 3
             yuv_t = torch_mod.from_numpy(stacked_yuv)
@@ -1244,22 +1299,71 @@ def _patch_streaming_session(torch_mod: Any, *, use_nvenc_pack: bool) -> None:
                 rgb = f_mod.interpolate(
                     rgb, size=(target_h, target_w), mode="bilinear", align_corners=False
                 )
+            return rgb
+
+        if isinstance(first, _Yuv420Frame):
+            # H.264 YUV420p (BT.709 limited-range) -> RGB directly on GPU
+            if all(
+                isinstance(f, _Yuv420Frame) and f.width == first.width and f.height == first.height
+                for f in frames
+            ):
+                rgb = _yuv_chunk_to_rgb(np.stack([f.i420 for f in frames], axis=0))
+            else:
+                parts = []
+                for f in frames:
+                    if isinstance(f, _Yuv420Frame):
+                        parts.append(_yuv_chunk_to_rgb(f.i420[None, :, :]))
+                    else:
+                        resized_f = self._resize_frame(f)
+                        arr_f = (
+                            resized_f
+                            if isinstance(resized_f, np.ndarray)
+                            else np.asarray(resized_f, dtype=np.uint8)
+                        )
+                        t_f = torch_mod.from_numpy(arr_f[None, ...])
+                        if on_cuda:
+                            t_f = t_f.to(encode_device, non_blocking=True)
+                        parts.append(t_f.permute(0, 3, 1, 2).float())
+                rgb = torch_mod.cat(parts, dim=0)
             pixel = rgb.permute(1, 0, 2, 3).unsqueeze(0)
             return pixel / 127.5 - 1.0
 
-        arrays = [f if isinstance(f, np.ndarray) else np.asarray(f, dtype=np.uint8) for f in frames]
+        resized = [self._resize_frame(f) for f in frames]
+        arrays = [
+            f if isinstance(f, np.ndarray) else np.asarray(f, dtype=np.uint8) for f in resized
+        ]
         stacked_np = np.stack(arrays, axis=0)
         u8 = torch_mod.from_numpy(stacked_np)
         if on_cuda:
             pin_shape = tuple(stacked_np.shape)
-            staging = getattr(self, "_metamorph_pinned_staging", None)
-            if staging is None or tuple(staging.shape) != pin_shape:
+            ring = getattr(self, "_metamorph_pinned_ring", None)
+            if ring is None or len(ring) != 2 or tuple(ring[0][0].shape) != pin_shape:
+                ring = None
                 with contextlib.suppress(RuntimeError):
-                    staging = torch_mod.empty(pin_shape, dtype=torch_mod.uint8, pin_memory=True)
-                    self._metamorph_pinned_staging = staging
-            if staging is not None and tuple(staging.shape) == pin_shape:
+                    ring = [
+                        [torch_mod.empty(pin_shape, dtype=torch_mod.uint8, pin_memory=True), None],
+                        [torch_mod.empty(pin_shape, dtype=torch_mod.uint8, pin_memory=True), None],
+                    ]
+                    self._metamorph_pinned_ring = ring
+                    self._metamorph_pinned_idx = 0
+            if ring is not None:
+                slot_idx = getattr(self, "_metamorph_pinned_idx", 0) % 2
+                self._metamorph_pinned_idx = slot_idx ^ 1
+                slot: list[Any] = ring[slot_idx]
+                staging, prev_ev = slot[0], slot[1]
+                if prev_ev is not None:
+                    prev_ev.synchronize()
                 staging.copy_(u8)
                 u8 = staging.to(encode_device, non_blocking=True)
+                cuda_mod = getattr(torch_mod, "cuda", None)
+                if (
+                    cuda_mod is not None
+                    and hasattr(cuda_mod, "Event")
+                    and hasattr(cuda_mod, "current_stream")
+                ):
+                    ev = cuda_mod.Event()
+                    ev.record(cuda_mod.current_stream(encode_device))
+                    slot[1] = ev
             else:
                 u8 = u8.to(encode_device, non_blocking=True)
         pixel = u8.permute(3, 0, 1, 2).unsqueeze(0).to(torch_mod.float32)
@@ -1289,34 +1393,50 @@ def _patch_streaming_session(torch_mod: Any, *, use_nvenc_pack: bool) -> None:
     def _encode_streaming_prompt(self: Any, anchor_frame: Any) -> None:
         from PIL import Image
 
-        prompt_image: Any
-        if isinstance(anchor_frame, _Yuv420Frame):
-            cv2_y: Any = importlib.import_module("cv2")
+        no_grad_ctx = (
+            torch_mod.no_grad() if hasattr(torch_mod, "no_grad") else contextlib.nullcontext()
+        )
+        with no_grad_ctx:
+            prompt_image: Any
+            if isinstance(anchor_frame, _Yuv420Frame):
+                cv2_y: Any = importlib.import_module("cv2")
 
-            rgb = cv2_y.cvtColor(anchor_frame.i420, cv2_y.COLOR_YUV2RGB_I420)
-            prompt_image = Image.fromarray(rgb, mode="RGB")
-        elif torch_mod.is_tensor(anchor_frame):
-            prompt_image = Image.fromarray(
-                anchor_frame.permute(1, 2, 0).detach().cpu().numpy(), mode="RGB"
+                rgb = cv2_y.cvtColor(anchor_frame.i420, cv2_y.COLOR_YUV2RGB_I420)
+                if hasattr(cv2_y, "transform"):
+                    bt601_to_bt709 = np.array(
+                        [
+                            [1.086529, -0.072448, -0.014080],
+                            [0.096451, 0.844939, 0.058610],
+                            [-0.014082, -0.027645, 1.041727],
+                        ],
+                        dtype=np.float32,
+                    )
+                    rgb = cv2_y.transform(rgb, bt601_to_bt709)
+                prompt_image = Image.fromarray(rgb, mode="RGB")
+            elif torch_mod.is_tensor(anchor_frame):
+                prompt_image = Image.fromarray(
+                    anchor_frame.permute(1, 2, 0).detach().cpu().numpy(), mode="RGB"
+                )
+            elif isinstance(anchor_frame, np.ndarray):
+                prompt_image = Image.fromarray(anchor_frame, mode="RGB")
+            else:
+                prompt_image = anchor_frame
+
+            prompt_image = self._resize_frame(prompt_image)
+
+            prompt = f"<|im_start|>user\n<image>\n{self.prompt}<|im_end|>\n"
+            max_sequence_length = self.settings.max_sequence_length or int(
+                self.cfg.text_token_max_length
             )
-        elif isinstance(anchor_frame, np.ndarray):
-            prompt_image = Image.fromarray(anchor_frame, mode="RGB")
-        else:
-            prompt_image = self._resize_frame(anchor_frame)
-
-        prompt = f"<|im_start|>user\n<image>\n{self.prompt}<|im_end|>\n"
-        max_sequence_length = self.settings.max_sequence_length or int(
-            self.cfg.text_token_max_length
-        )
-        prompt_embeds, _ = self.pipeline.encode_prompt(
-            prompt=[prompt],
-            images=[prompt_image],
-            device=self.device,
-            num_videos_per_prompt=1,
-            max_sequence_length=max_sequence_length,
-            template_type="video",
-        )
-        self.streaming_cond_embeds = prompt_embeds
+            prompt_embeds, _ = self.pipeline.encode_prompt(
+                prompt=[prompt],
+                images=[prompt_image],
+                device=self.device,
+                num_videos_per_prompt=1,
+                max_sequence_length=max_sequence_length,
+                template_type="video",
+            )
+            self.streaming_cond_embeds = prompt_embeds
 
     sess_cls._graph_runner_for_chunk = _graph_runner_for_chunk
     sess_cls._pack_decoded_pixels = _pack_decoded_pixels
@@ -1449,6 +1569,14 @@ def load_prequantized_fp8_dit(
             setattr(block, f"_fp8_{stream}_installed", True)
 
     remaining = {k: (v.to(dtype=dtype) if v.is_floating_point() else v) for k, v in tensors.items()}
+    if (
+        "img_in.weight" in remaining
+        and hasattr(model, "img_in")
+        and model.img_in.weight.shape != remaining["img_in.weight"].shape
+    ):
+        w_img = remaining["img_in.weight"]
+        logger.info("Inflate img_in.weight from %s to %s", w_img.shape, model.img_in.weight.shape)
+        remaining["img_in.weight"] = w_img.reshape_as(w_img.new_zeros(model.img_in.weight.shape))
     model.load_state_dict(remaining, assign=True, strict=False)
     model = model.to(device=device_obj)
     if getattr(model.config, "causal", False):
@@ -1459,8 +1587,85 @@ def load_prequantized_fp8_dit(
     return model.eval()
 
 
+def _load_pth_dit_low_ram(
+    cfg: Any,
+    device_obj: Any,
+    *,
+    models_mod: Any,
+    torch_mod: Any,
+) -> Any:
+    """Load a `.pth` DiT via `meta` + `assign=True` so mmap pages are never duplicated in RAM."""
+    lowvram_mod: Any = importlib.import_module("xvideo.lowvram")
+    pipe_mod: Any = importlib.import_module("xvideo.models.pipeline")
+    low_vram = bool(lowvram_mod.low_vram_enabled()) and device_obj.type == "cuda"
+
+    logger.info("Loading DiT checkpoint (zero-copy meta+assign): %s", cfg.dit_ckpt)
+    mmap_ok = "SPACE_ID" not in os.environ
+    try:
+        raw = torch_mod.load(cfg.dit_ckpt, map_location="cpu", weights_only=True, mmap=mmap_ok)
+    except TypeError:
+        raw = torch_mod.load(cfg.dit_ckpt, map_location="cpu", weights_only=True)
+
+    state_dict = raw["model"] if isinstance(raw, dict) and "model" in raw else raw
+    del raw
+
+    for prefix in ("model.", "module.", "transformer."):
+        if any(k.startswith(prefix) for k in state_dict):
+            state_dict = {
+                (k[len(prefix) :] if k.startswith(prefix) else k): v for k, v in state_dict.items()
+            }
+
+    dtype = pipe_mod.PRECISION_TO_TYPE[cfg.dit_precision]
+    with torch_mod.device("meta"):
+        model = models_mod.Transformer3DModel(
+            dtype=dtype, device="meta", **models_mod._arch_params(cfg.dit_arch_config)
+        )
+
+    load_state_dict: dict[str, Any] = {}
+    for k, v in state_dict.items():
+        if (
+            k == "img_in.weight"
+            and hasattr(model, "img_in")
+            and model.img_in.weight.shape != v.shape
+        ):
+            logger.info("Inflate %s from %s to %s", k, v.shape, model.img_in.weight.shape)
+            v = v.reshape_as(v.new_zeros(model.img_in.weight.shape))
+        load_state_dict[k] = v
+    del state_dict
+
+    missing_keys, unexpected_keys = model.load_state_dict(load_state_dict, strict=True, assign=True)
+    del load_state_dict
+    if missing_keys:
+        logger.warning("Missing keys when loading DiT: %s", list(missing_keys)[:20])
+    if unexpected_keys:
+        logger.warning("Unexpected keys when loading DiT: %s", list(unexpected_keys)[:20])
+
+    if low_vram:
+        dit_mod: Any = importlib.import_module("xvideo.models.dit.dit")
+        fp8_streams = [s for s in ("img", "txt") if dit_mod._fp8_stream_wanted(s)]
+        for name, child in model.named_children():
+            if name != "double_blocks":
+                child.to(device=device_obj, dtype=dtype)
+        for i, block in enumerate(model.double_blocks):
+            block.to(device=device_obj, dtype=dtype)
+            for stream in fp8_streams:
+                dit_mod._maybe_install_fp8_stream(block, stream)
+            if (i + 1) % 8 == 0:
+                gc.collect()
+        gc.collect()
+        if hasattr(torch_mod, "cuda") and hasattr(torch_mod.cuda, "empty_cache"):
+            torch_mod.cuda.empty_cache()
+    else:
+        model = model.to(device=device_obj, dtype=dtype)
+        gc.collect()
+
+    if hasattr(model, "requires_grad_"):
+        model.requires_grad_(False)
+    return model.eval()
+
+
 def _patch_load_dit(torch_mod: Any) -> None:
-    """Hook `xvideo.models.models.load_dit` to fast-load pre-quantized `.safetensors` DiT."""
+    """Hook `xvideo.models.models.load_dit` for low-RAM `.pth` and direct FP8 `.safetensors`."""
     try:
         models_mod: Any = importlib.import_module("xvideo.models.models")
     except Exception:
@@ -1473,12 +1678,16 @@ def _patch_load_dit(torch_mod: Any) -> None:
     @functools.wraps(orig_load_dit)
     def _fast_load_dit(cfg: Any, device: Any) -> Any:
         ckpt = getattr(cfg, "dit_ckpt", None)
-        if isinstance(ckpt, str) and ckpt.endswith(".safetensors") and Path(ckpt).is_file():
-            meta = _read_safetensors_metadata(Path(ckpt))
-            if "metamorph_fp8_format" in meta:
-                return load_prequantized_fp8_dit(
-                    cfg, torch_mod.device(device), models_mod=models_mod, torch_mod=torch_mod
-                )
+        if isinstance(ckpt, str) and Path(ckpt).is_file():
+            if ckpt.endswith(".safetensors"):
+                meta = _read_safetensors_metadata(Path(ckpt))
+                if "metamorph_fp8_format" in meta:
+                    return load_prequantized_fp8_dit(
+                        cfg, torch_mod.device(device), models_mod=models_mod, torch_mod=torch_mod
+                    )
+            return _load_pth_dit_low_ram(
+                cfg, torch_mod.device(device), models_mod=models_mod, torch_mod=torch_mod
+            )
         return orig_load_dit(cfg, device)
 
     models_mod.load_dit = _fast_load_dit

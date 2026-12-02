@@ -47,9 +47,7 @@ export const EngineCacheRoute = HttpRouter.use((router) =>
           return yield* HttpServerResponse.json({ error: "Unauthorized" }, { status: 401 });
         }
 
-        const rawJson = yield* request.json.pipe(
-          Effect.orElseSucceed(() => null),
-        );
+        const rawJson = yield* request.json.pipe(Effect.orElseSucceed(() => null));
         const parsed = yield* decodeCacheUploadRequest(rawJson).pipe(
           Effect.mapError(() => "Invalid JSON body: expected integer width and height (64..4096)"),
         );

@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -85,6 +86,8 @@ class VideoStreamSession:
 
         self._latency = TrackLatencyTracker(Track.VIDEO)
         self._tasks: list[asyncio.Task[None]] = []
+        self._egress_slots = threading.Semaphore(32)
+        self._egress_poll_future: asyncio.Future[Any] | None = None
         self._closed = False
         self.frames_in_video = 0
         self.frames_out_video = 0
@@ -156,13 +159,19 @@ class VideoStreamSession:
             flags=flags,
         )
         if self._video_in_q.full():
-            if VideoCodec(codec) == VideoCodec.H264_ANNEXB and not (flags & FrameFlags.KEYFRAME):
-                raw_deque = getattr(self._video_in_q, "_queue", None)
-                if raw_deque and (raw_deque[0][0].flags & FrameFlags.KEYFRAME):
-                    # Preserve queued IDR keyframe instead of tearing down GOP on backpressure
+            if VideoCodec(codec) == VideoCodec.H264_ANNEXB:
+                if flags & FrameFlags.KEYFRAME:
+                    while True:
+                        try:
+                            self._video_in_q.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                else:
+                    # Drop incoming P/B frame instead of popping earlier references out of order
                     return
-            with contextlib.suppress(asyncio.QueueEmpty):
-                self._video_in_q.get_nowait()
+            else:
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    self._video_in_q.get_nowait()
         await self._video_in_q.put((v_frame, now_s))
 
     async def hot_swap(
@@ -194,16 +203,22 @@ class VideoStreamSession:
         if self._closed:
             return
         self._closed = True
+        self._egress_slots.release()
 
         with contextlib.suppress(asyncio.QueueFull):
             self._video_in_q.put_nowait(None)
 
+        poll_fut = self._egress_poll_future
         for task in self._tasks:
             if not task.done():
                 task.cancel()
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks.clear()
+
+        if poll_fut is not None and not poll_fut.done():
+            with contextlib.suppress(TimeoutError, asyncio.CancelledError, Exception):
+                await asyncio.wait_for(asyncio.shield(poll_fut), timeout=1.0)
 
         loop = asyncio.get_running_loop()
         if self._video_session is not None:
@@ -272,8 +287,19 @@ class VideoStreamSession:
                 )
 
                 def _emit_cb(out: VideoFrameOut) -> None:
-                    if not self._closed:
+                    acquired = False
+                    while not self._closed:
+                        if self._egress_slots.acquire(timeout=0.05):
+                            acquired = True
+                            break
+                    if not acquired or self._closed:
+                        if acquired:
+                            self._egress_slots.release()
+                        return
+                    try:
                         loop.call_soon_threadsafe(out_q.put_nowait, (out, None))
+                    except RuntimeError:
+                        self._egress_slots.release()
 
                 def _poll_thread() -> None:
                     try:
@@ -293,6 +319,7 @@ class VideoStreamSession:
                         loop.call_soon_threadsafe(out_q.put_nowait, (None, None))
 
                 poll_future = loop.run_in_executor(self._egress_executor, _poll_thread)
+                self._egress_poll_future = poll_future
                 try:
                     while not self._closed:
                         item, err = await out_q.get()
@@ -300,10 +327,15 @@ class VideoStreamSession:
                             raise err
                         if item is None:
                             break
-                        if self._closed:
-                            break
-                        await self._send_video_frame_out(item, time.monotonic())
+                        try:
+                            if self._closed:
+                                break
+                            await self._send_video_frame_out(item, time.monotonic())
+                        finally:
+                            self._egress_slots.release()
                 finally:
+                    if self._egress_poll_future is poll_future:
+                        self._egress_poll_future = None
                     if not poll_future.done():
                         poll_future.cancel()
                 return

@@ -54,7 +54,7 @@ export const verifyWebhookSignature = Effect.fn("verifyWebhookSignature")(functi
     });
   }
 
-  return yield* Effect.undefined
+  return yield* Effect.undefined;
 });
 
 /** Signs a raw payload using the same `sha256=<hex>` format emitted by `apps/engine-py`. */

@@ -8,7 +8,7 @@ import logging
 import math
 import sys
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from typing import Any
 
 logger = logging.getLogger("metamorph_engine_voice.pipelines.seedvc_accel")
@@ -99,6 +99,16 @@ def _is_real_hift_generator(hift_gen: Any) -> bool:
     return all(hasattr(hift_gen, attr) for attr in required)
 
 
+def _set_nonpersistent_buffer(mod: Any, name: str, tensor: Any) -> None:
+    """Register `tensor` as a non-persistent buffer on nn.Module or attribute on test doubles."""
+    register_fn = getattr(mod, "register_buffer", None)
+    if callable(register_fn):
+        with contextlib.suppress(RuntimeError, TypeError):
+            register_fn(name, tensor, persistent=False)
+            return
+    setattr(mod, name, tensor)
+
+
 def patch_hift_generator(
     hift_gen: Any,
     torch_mod: Any,
@@ -139,7 +149,7 @@ def patch_hift_generator(
             )
             / sampling_rate
         )
-        sin_gen._metamorph_harmonics = harmonics
+        _set_nonpersistent_buffer(sin_gen, "_metamorph_harmonics", harmonics)
 
         def _gpu_sinegen_forward(f0: Any) -> tuple[Any, Any, Any]:
             with torch_mod.no_grad(), torch_mod.autocast(device_type=f0.device.type, enabled=False):
@@ -147,6 +157,7 @@ def patch_hift_generator(
                 h_scale = sin_gen._metamorph_harmonics
                 if h_scale.device != f0_f.device:
                     h_scale = h_scale.to(device=f0_f.device, dtype=torch_mod.float32)
+                    sin_gen._metamorph_harmonics = h_scale
                 f_mat = f0_f * h_scale
                 theta_mat = (2.0 * math.pi) * torch_mod.remainder(
                     torch_mod.cumsum(f_mat, dim=-1), 1.0
@@ -165,42 +176,136 @@ def patch_hift_generator(
 
         sin_gen.forward = _gpu_sinegen_forward
 
-    def _fast_stft(x: Any) -> tuple[Any, Any]:
-        with torch_mod.autocast(device_type=x.device.type, enabled=False):
-            win = hift_gen.stft_window
-            if win.device != x.device or win.dtype != torch_mod.float32:
-                win = win.to(device=x.device, dtype=torch_mod.float32)
-            n_fft = hift_gen.istft_params["n_fft"]
-            hop_len = hift_gen.istft_params["hop_len"]
-            spec = torch_mod.stft(
-                x.float(),
-                n_fft,
-                hop_len,
-                n_fft,
-                window=win,
-                return_complex=True,
-            )
-            spec = torch_mod.view_as_real(spec)
-            return spec[..., 0], spec[..., 1]
+    conv_stft_ok = all(hasattr(f_mod, a) for a in ("conv1d", "conv_transpose1d", "pad")) and all(
+        hasattr(torch_mod, a) for a in ("cos", "sin", "cat", "ones", "full", "clamp")
+    )
 
-    def _fast_istft(magnitude: Any, phase: Any) -> Any:
-        with torch_mod.autocast(device_type=magnitude.device.type, enabled=False):
-            mag = torch_mod.clamp(magnitude.float(), max=100.0)
-            ph = phase.float()
-            real = mag * torch_mod.cos(ph)
-            imag = mag * torch_mod.sin(ph)
-            win = hift_gen.stft_window
-            if win.device != mag.device or win.dtype != torch_mod.float32:
-                win = win.to(device=mag.device, dtype=torch_mod.float32)
-            n_fft = hift_gen.istft_params["n_fft"]
-            hop_len = hift_gen.istft_params["hop_len"]
-            return torch_mod.istft(
-                torch_mod.complex(real, imag),
-                n_fft,
-                hop_len,
-                n_fft,
-                window=win,
-            )
+    if conv_stft_ok:
+        n_fft = int(hift_gen.istft_params["n_fft"])
+        hop_len = int(hift_gen.istft_params["hop_len"])
+        half_bins = n_fft // 2 + 1
+        pad = n_fft // 2
+
+        n_idx = torch_mod.arange(0, n_fft, device=device, dtype=torch_mod.float32).view(1, n_fft)
+        k_idx = torch_mod.arange(0, half_bins, device=device, dtype=torch_mod.float32).view(
+            half_bins, 1
+        )
+        angles = (2.0 * math.pi / float(n_fft)) * (k_idx * n_idx)
+        win_row = hift_gen.stft_window.view(1, n_fft)
+        cos_a = torch_mod.cos(angles)
+        sin_a = torch_mod.sin(angles)
+
+        stft_basis = (
+            torch_mod.cat([cos_a * win_row, -sin_a * win_row], dim=0)
+            .view(2 * half_bins, 1, n_fft)
+            .contiguous()
+        )
+        inv_scale = torch_mod.full(
+            (half_bins, 1), 2.0 / float(n_fft), device=device, dtype=torch_mod.float32
+        )
+        inv_scale[0, 0] = 1.0 / float(n_fft)
+        if n_fft % 2 == 0:
+            inv_scale[-1, 0] = 1.0 / float(n_fft)
+        istft_basis = (
+            torch_mod.cat([(cos_a * inv_scale) * win_row, (-sin_a * inv_scale) * win_row], dim=0)
+            .view(2 * half_bins, 1, n_fft)
+            .contiguous()
+        )
+        win_sq_kernel = (hift_gen.stft_window * hift_gen.stft_window).view(1, 1, n_fft).contiguous()
+
+        _set_nonpersistent_buffer(hift_gen, "_metamorph_stft_basis", stft_basis)
+        _set_nonpersistent_buffer(hift_gen, "_metamorph_istft_basis", istft_basis)
+        _set_nonpersistent_buffer(hift_gen, "_metamorph_win_sq_kernel", win_sq_kernel)
+
+        def _fast_stft(x: Any) -> tuple[Any, Any]:
+            with torch_mod.autocast(device_type=x.device.type, enabled=False):
+                x_fp32 = x.float()
+                squeeze_batch = x_fp32.dim() == 1
+                x_3d = x_fp32.view(1, 1, -1) if squeeze_batch else x_fp32.unsqueeze(1)
+                if pad > 0:
+                    x_3d = f_mod.pad(x_3d, (pad, pad), mode="reflect")
+                basis = hift_gen._metamorph_stft_basis
+                if basis.device != x_3d.device:
+                    basis = basis.to(device=x_3d.device, dtype=torch_mod.float32)
+                    hift_gen._metamorph_stft_basis = basis
+                spec = f_mod.conv1d(x_3d, basis, stride=hop_len)
+                real = spec[:, :half_bins, :]
+                imag = spec[:, half_bins:, :]
+                if squeeze_batch:
+                    return real.squeeze(0), imag.squeeze(0)
+                return real, imag
+
+        def _fast_istft(magnitude: Any, phase: Any) -> Any:
+            with torch_mod.autocast(device_type=magnitude.device.type, enabled=False):
+                mag = torch_mod.clamp(magnitude.float(), max=100.0)
+                ph = phase.float()
+                squeeze_batch = mag.dim() == 2
+                if squeeze_batch:
+                    mag = mag.unsqueeze(0)
+                    ph = ph.unsqueeze(0)
+                real = mag * torch_mod.cos(ph)
+                imag = mag * torch_mod.sin(ph)
+                spec_ri = torch_mod.cat([real, imag], dim=1)
+                istft_b = hift_gen._metamorph_istft_basis
+                win_sq_k = hift_gen._metamorph_win_sq_kernel
+                if istft_b.device != spec_ri.device:
+                    istft_b = istft_b.to(device=spec_ri.device, dtype=torch_mod.float32)
+                    win_sq_k = win_sq_k.to(device=spec_ri.device, dtype=torch_mod.float32)
+                    hift_gen._metamorph_istft_basis = istft_b
+                    hift_gen._metamorph_win_sq_kernel = win_sq_k
+                y_ola = f_mod.conv_transpose1d(spec_ri, istft_b, stride=hop_len)
+                ones = torch_mod.ones(
+                    (1, 1, spec_ri.size(-1)),
+                    device=spec_ri.device,
+                    dtype=torch_mod.float32,
+                )
+                win_env = f_mod.conv_transpose1d(ones, win_sq_k, stride=hop_len)
+                if pad > 0:
+                    y_ola = y_ola[..., pad:-pad]
+                    win_env = win_env[..., pad:-pad]
+                out = y_ola.squeeze(1) / torch_mod.clamp(win_env.squeeze(1), min=1e-11)
+                return out.squeeze(0) if squeeze_batch else out
+
+    else:
+
+        def _fast_stft(x: Any) -> tuple[Any, Any]:
+            with torch_mod.autocast(device_type=x.device.type, enabled=False):
+                win = hift_gen.stft_window
+                if win.device != x.device or win.dtype != torch_mod.float32:
+                    win = win.to(device=x.device, dtype=torch_mod.float32)
+                    hift_gen.stft_window = win
+                n_fft = hift_gen.istft_params["n_fft"]
+                hop_len = hift_gen.istft_params["hop_len"]
+                spec = torch_mod.stft(
+                    x.float(),
+                    n_fft,
+                    hop_len,
+                    n_fft,
+                    window=win,
+                    return_complex=True,
+                )
+                spec = torch_mod.view_as_real(spec)
+                return spec[..., 0], spec[..., 1]
+
+        def _fast_istft(magnitude: Any, phase: Any) -> Any:
+            with torch_mod.autocast(device_type=magnitude.device.type, enabled=False):
+                mag = torch_mod.clamp(magnitude.float(), max=100.0)
+                ph = phase.float()
+                real = mag * torch_mod.cos(ph)
+                imag = mag * torch_mod.sin(ph)
+                win = hift_gen.stft_window
+                if win.device != mag.device or win.dtype != torch_mod.float32:
+                    win = win.to(device=mag.device, dtype=torch_mod.float32)
+                    hift_gen.stft_window = win
+                n_fft = hift_gen.istft_params["n_fft"]
+                hop_len = hift_gen.istft_params["hop_len"]
+                return torch_mod.istft(
+                    torch_mod.complex(real, imag),
+                    n_fft,
+                    hop_len,
+                    n_fft,
+                    window=win,
+                )
 
     hift_gen._stft = _fast_stft
     hift_gen._istft = _fast_istft
@@ -617,6 +722,24 @@ class _BaseCudaGraphCache:
             self._entries.popitem(last=False)
         self._entries[key] = entry
 
+    @contextlib.contextmanager
+    def _replay_stream_ctx(self, stream: Any) -> Generator[None]:
+        cuda_mod = getattr(self._torch, "cuda", None)
+        if stream is None or cuda_mod is None or not hasattr(cuda_mod, "stream"):
+            yield
+            return
+        caller_stream = (
+            cuda_mod.current_stream(self._device) if hasattr(cuda_mod, "current_stream") else None
+        )
+        with cuda_mod.stream(stream):
+            if (
+                caller_stream is not None
+                and stream is not caller_stream
+                and hasattr(stream, "wait_stream")
+            ):
+                stream.wait_stream(caller_stream)
+            yield
+
     def _capture_with_stream(
         self,
         key: tuple[Any, ...],
@@ -624,17 +747,39 @@ class _BaseCudaGraphCache:
         fn: Callable[[], Any],
     ) -> tuple[Any, Any] | None:
         torch_mod = self._torch
+        caller_stream = (
+            torch_mod.cuda.current_stream(self._device)
+            if hasattr(torch_mod.cuda, "current_stream")
+            else None
+        )
+        capture_stream = stream
+        if capture_stream is None and hasattr(torch_mod.cuda, "Stream"):
+            capture_stream = torch_mod.cuda.Stream(device=self._device)
         stream_ctx = (
-            torch_mod.cuda.stream(stream) if stream is not None else contextlib.nullcontext()
+            torch_mod.cuda.stream(capture_stream)
+            if capture_stream is not None
+            else contextlib.nullcontext()
         )
         try:
             with stream_ctx:
+                if (
+                    capture_stream is not None
+                    and caller_stream is not None
+                    and capture_stream is not caller_stream
+                    and hasattr(capture_stream, "wait_stream")
+                ):
+                    capture_stream.wait_stream(caller_stream)
                 fn()
                 fn()
                 torch_mod.cuda.synchronize(self._device)
                 graph = torch_mod.cuda.CUDAGraph()
                 out: Any
-                with torch_mod.cuda.graph(graph):
+                graph_ctx = (
+                    torch_mod.cuda.graph(graph, stream=capture_stream)
+                    if capture_stream is not None
+                    else torch_mod.cuda.graph(graph)
+                )
+                with graph_ctx:
                     out = fn()
                 torch_mod.cuda.synchronize(self._device)
             return graph, out
@@ -668,8 +813,9 @@ class XlsrGraphCache(_BaseCudaGraphCache):
 
         entry = self._entries.get(key)
         if entry is None:
-            in_wav = self._torch.empty_like(waves_16k)
-            in_wav.copy_(waves_16k)
+            with self._replay_stream_ctx(stream):
+                in_wav = self._torch.empty_like(waves_16k)
+                in_wav.copy_(waves_16k)
             captured = self._capture_with_stream(
                 key,
                 stream,
@@ -680,13 +826,15 @@ class XlsrGraphCache(_BaseCudaGraphCache):
             graph, out_hidden = captured
             entry = (graph, in_wav, out_hidden)
             self._store_entry(key, entry)
-        else:
-            self._entries.move_to_end(key)
+            with self._replay_stream_ctx(stream):
+                return out_hidden.clone()
 
+        self._entries.move_to_end(key)
         graph, in_wav, out_hidden = entry
-        in_wav.copy_(waves_16k)
-        graph.replay()
-        return out_hidden.clone()
+        with self._replay_stream_ctx(stream):
+            in_wav.copy_(waves_16k)
+            graph.replay()
+            return out_hidden.clone()
 
 
 class CfmGraphCache(_BaseCudaGraphCache):
@@ -798,16 +946,17 @@ class CfmGraphCache(_BaseCudaGraphCache):
             torch_mod = self._torch
             prompt_len = int(mel2.size(-1))
             total_t = int(cat_cond.size(1))
-            in_mu = torch_mod.empty_like(cat_cond)
-            in_prompt = torch_mod.empty_like(mel2)
-            in_style = torch_mod.empty_like(style2)
-            in_noise = torch_mod.empty((1, cfm.in_channels, total_t), device=self._device)
-            t_span = torch_mod.linspace(0, 1, diffusion_steps + 1, device=self._device)
+            with self._replay_stream_ctx(stream):
+                in_mu = torch_mod.empty_like(cat_cond)
+                in_prompt = torch_mod.empty_like(mel2)
+                in_style = torch_mod.empty_like(style2)
+                in_noise = torch_mod.empty((1, cfm.in_channels, total_t), device=self._device)
+                t_span = torch_mod.linspace(0, 1, diffusion_steps + 1, device=self._device)
 
-            in_mu.copy_(cat_cond)
-            in_prompt.copy_(mel2)
-            in_style.copy_(style2)
-            in_noise.normal_()
+                in_mu.copy_(cat_cond)
+                in_prompt.copy_(mel2)
+                in_style.copy_(style2)
+                in_noise.normal_()
 
             def _run_step_graph() -> Any:
                 with torch_mod.autocast(device_type="cuda", dtype=self._dtype):
@@ -835,16 +984,18 @@ class CfmGraphCache(_BaseCudaGraphCache):
             graph, out_full = captured
             entry = (graph, in_mu, in_prompt, in_style, in_noise, out_full, prompt_len)
             self._store_entry(key, entry)
-        else:
-            self._entries.move_to_end(key)
+            with self._replay_stream_ctx(stream):
+                return out_full[:, :, prompt_len:].clone()
 
+        self._entries.move_to_end(key)
         graph, in_mu, in_prompt, in_style, in_noise, out_full, prompt_len = entry
-        in_mu.copy_(cat_cond)
-        in_prompt.copy_(mel2)
-        in_style.copy_(style2)
-        in_noise.normal_()
-        graph.replay()
-        return out_full[:, :, prompt_len:].clone()
+        with self._replay_stream_ctx(stream):
+            in_mu.copy_(cat_cond)
+            in_prompt.copy_(mel2)
+            in_style.copy_(style2)
+            in_noise.normal_()
+            graph.replay()
+            return out_full[:, :, prompt_len:].clone()
 
 
 class HiftGraphCache(_BaseCudaGraphCache):
@@ -873,8 +1024,9 @@ class HiftGraphCache(_BaseCudaGraphCache):
 
         entry = self._entries.get(key)
         if entry is None:
-            in_mel = self._torch.empty_like(mel_fp32)
-            in_mel.copy_(mel_fp32)
+            with self._replay_stream_ctx(stream):
+                in_mel = self._torch.empty_like(mel_fp32)
+                in_mel.copy_(mel_fp32)
             captured = self._capture_with_stream(
                 key,
                 stream,
@@ -885,10 +1037,12 @@ class HiftGraphCache(_BaseCudaGraphCache):
             graph, out_wave = captured
             entry = (graph, in_mel, out_wave)
             self._store_entry(key, entry)
-        else:
-            self._entries.move_to_end(key)
+            with self._replay_stream_ctx(stream):
+                return out_wave.clone().squeeze()
 
+        self._entries.move_to_end(key)
         graph, in_mel, out_wave = entry
-        in_mel.copy_(mel_fp32)
-        graph.replay()
-        return out_wave.clone().squeeze()
+        with self._replay_stream_ctx(stream):
+            in_mel.copy_(mel_fp32)
+            graph.replay()
+            return out_wave.clone().squeeze()

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
-from typing import Any
+import types
+from typing import Any, cast
 
 import jwt
 import pytest
@@ -212,3 +214,72 @@ def test_ws_token_expiry_watchdog_closes_idle_connection(
         with pytest.raises(WebSocketDisconnect) as exc_info:
             ws.receive_text()
         assert exc_info.value.code == 4001
+
+
+@pytest.mark.asyncio
+async def test_ws_expiry_watchdog_unblocks_stuck_receive_and_releases_lease(
+    jwks_signer: Ed25519PrivateKey,
+) -> None:
+    """Half-open client stuck inside websocket.receive() must still unwind cleanly on expiry."""
+    from metamorph_shared.auth import JWTAuthenticator
+    from metamorph_shared.lifecycle import LifecycleState
+    from metamorph_shared.routes.ws import ws_session
+
+    settings = build_shared_test_settings(jwt_leeway_s=0)
+    authenticator = JWTAuthenticator(settings)
+    short_lived = mint_jwt(jwks_signer, modalities=["voice"], exp_offset_s=1)
+
+    events: list[str] = []
+    sent_json: list[dict[str, Any]] = []
+    closed_codes: list[int] = []
+    stuck_receive: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+
+    class _FakeLifecycle:
+        state = LifecycleState.READY_IDLE
+
+        async def register_connection(self, sub: str, supersede_cb: Any) -> str:
+            del sub, supersede_cb
+            events.append("registered")
+            return "lease-1"
+
+        async def release_connection(self, lease_id: str) -> None:
+            events.append(f"released:{lease_id}")
+
+    class _FakeManager:
+        def get_bootstrap_status(self) -> Any:
+            return types.SimpleNamespace(model_dump=lambda: {})
+
+    app = types.SimpleNamespace(
+        state=types.SimpleNamespace(
+            settings=settings,
+            authenticator=authenticator,
+            lifecycle=_FakeLifecycle(),
+            session_manager=_FakeManager(),
+        )
+    )
+
+    class _HalfOpenWs:
+        def __init__(self) -> None:
+            self.app = app
+            self.headers = {"authorization": f"Bearer {short_lived}"}
+
+        async def accept(self) -> None:
+            pass
+
+        async def send_json(self, payload: dict[str, Any]) -> None:
+            sent_json.append(payload)
+
+        async def send_bytes(self, data: bytes) -> None:
+            del data
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            del reason
+            closed_codes.append(code)
+
+        async def receive(self) -> dict[str, Any]:
+            return await stuck_receive
+
+    await asyncio.wait_for(ws_session(cast(Any, _HalfOpenWs())), timeout=3.0)
+    assert closed_codes == [4001]
+    assert any(m.get("code") == "token_expired" for m in sent_json)
+    assert events == ["registered", "released:lease-1"]

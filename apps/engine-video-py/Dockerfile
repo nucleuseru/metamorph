@@ -54,7 +54,6 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
         av==13.1.0 \
         loguru==0.7.3 \
         huggingface-hub>=0.28.1 \
-        hf-transfer>=0.1.9 \
         hf-xet>=1.1.0 \
         PyNvVideoCodec>=2.0.0 \
         pyyaml>=6.0.2 \
@@ -132,7 +131,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility,video \
-    HF_HUB_ENABLE_HF_TRANSFER=1 \
+    HF_XET_HIGH_PERFORMANCE=1 \
     ENGINE_ASYNC_STARTUP=true \
     ENGINE_VENDOR_DIR=/app/vendor \
     ENGINE_HOST=0.0.0.0 \

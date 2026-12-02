@@ -1286,3 +1286,573 @@ def test_quantize_dit_fp8_state_dict_and_metadata(monkeypatch: pytest.MonkeyPatc
         np.array([7.0 / 14.0, 2.0 / 14.0, 7.0 / 14.0], dtype=np.float32),
     )
     assert "proj_out.weight" in quantized
+
+
+def test_joyai_load_dit_pth_uses_meta_assign_and_stages_blocks_low_ram(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `.pth` load_dit builds on meta, assigns mmap tensors zero-copy, and stages blocks."""
+    from metamorph_engine_video.pipelines.joyai_accel import _patch_load_dit
+
+    ckpt = tmp_path / "joyai_dit.pth"
+    ckpt.write_bytes(b"stub")
+
+    load_calls: list[dict[str, Any]] = []
+    meta_ctx_devices: list[str] = []
+    model_init_devices: list[Any] = []
+    assign_calls: list[tuple[dict[str, Any], bool, bool]] = []
+    staged_children: list[tuple[str, str, Any]] = []
+    staged_blocks: list[tuple[int, str, Any]] = []
+    fp8_installed: list[tuple[int, str]] = []
+    orig_called = False
+    empty_cache_calls = 0
+
+    class _DevCtx:
+        def __init__(self, spec: str) -> None:
+            self._spec = str(spec)
+            self.type = "cuda" if "cuda" in self._spec else "cpu"
+
+        def __enter__(self) -> None:
+            meta_ctx_devices.append(self._spec)
+
+        def __exit__(self, *_a: object) -> None:
+            pass
+
+    class _Child:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def to(self, *, device: Any, dtype: Any) -> _Child:
+            staged_children.append((self.name, device.type, dtype))
+            return self
+
+    class _Block:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+
+        def to(self, *, device: Any, dtype: Any) -> _Block:
+            staged_blocks.append((self.idx, device.type, dtype))
+            return self
+
+    class _FakeDiT:
+        def __init__(self, *, dtype: Any, device: Any, **_kw: Any) -> None:
+            del dtype
+            model_init_devices.append(device)
+            self.proj_out = _Child("proj_out")
+            self.double_blocks = [_Block(0), _Block(1)]
+
+        def load_state_dict(
+            self,
+            sd: dict[str, Any],
+            *,
+            strict: bool = False,
+            assign: bool = False,
+        ) -> tuple[list[str], list[str]]:
+            assign_calls.append((sd, strict, assign))
+            return [], []
+
+        def named_children(self) -> list[tuple[str, Any]]:
+            return [("proj_out", self.proj_out), ("double_blocks", self.double_blocks)]
+
+        def requires_grad_(self, flag: bool) -> _FakeDiT:
+            assert flag is False
+            return self
+
+        def eval(self) -> _FakeDiT:
+            return self
+
+    def _fake_torch_load(
+        path: str,
+        *,
+        map_location: str,
+        weights_only: bool,
+        mmap: bool = False,
+    ) -> dict[str, Any]:
+        load_calls.append(
+            {"path": path, "map_location": map_location, "weights_only": weights_only, "mmap": mmap}
+        )
+        return {"model": {"transformer.proj_out.weight": "w0"}}
+
+    def _inc_empty_cache() -> None:
+        nonlocal empty_cache_calls
+        empty_cache_calls += 1
+
+    fake_torch = _make_module(
+        "torch",
+        device=lambda d: _DevCtx(d),
+        load=_fake_torch_load,
+        cuda=_make_module("torch.cuda", empty_cache=_inc_empty_cache),
+    )
+
+    def _orig_load_dit(*_a: Any, **_kw: Any) -> None:
+        nonlocal orig_called
+        orig_called = True
+
+    models_mod = _make_module(
+        "xvideo.models.models",
+        Transformer3DModel=_FakeDiT,
+        _arch_params=lambda cfg: cfg,
+        load_dit=_orig_load_dit,
+    )
+    stream_mod = _make_module("xvideo.serving.joyomni_streaming", load_dit=_orig_load_dit)
+
+    monkeypatch.setitem(sys.modules, "xvideo", _make_module("xvideo"))
+    monkeypatch.setitem(
+        sys.modules, "xvideo.lowvram", _make_module("xvideo.lowvram", low_vram_enabled=lambda: True)
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "xvideo.models.pipeline",
+        _make_module("xvideo.models.pipeline", PRECISION_TO_TYPE={"bf16": "bf16_dt"}),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "xvideo.models.dit.dit",
+        _make_module(
+            "xvideo.models.dit.dit",
+            _fp8_stream_wanted=lambda s: s in ("img", "txt"),
+            _maybe_install_fp8_stream=lambda b, s: fp8_installed.append((b.idx, s)),
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "xvideo.models.models", models_mod)
+    monkeypatch.setitem(sys.modules, "xvideo.serving.joyomni_streaming", stream_mod)
+
+    _patch_load_dit(fake_torch)
+    cfg = types.SimpleNamespace(dit_ckpt=str(ckpt), dit_precision="bf16", dit_arch_config={})
+    models_mod.load_dit(cfg, "cuda:0")
+
+    assert orig_called is False
+    assert load_calls == [
+        {"path": str(ckpt), "map_location": "cpu", "weights_only": True, "mmap": True}
+    ]
+    assert meta_ctx_devices == ["meta"]
+    assert model_init_devices == ["meta"]
+    assert len(assign_calls) == 1
+    assigned_sd, strict_flag, assign_flag = assign_calls[0]
+    assert strict_flag is True and assign_flag is True
+    assert "proj_out.weight" in assigned_sd
+    assert staged_children == [("proj_out", "cuda", "bf16_dt")]
+    assert staged_blocks == [(0, "cuda", "bf16_dt"), (1, "cuda", "bf16_dt")]
+    assert fp8_installed == [(0, "img"), (0, "txt"), (1, "img"), (1, "txt")]
+    assert empty_cache_calls == 1
+
+
+def test_joyai_accel_audit_regressions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ring-buffer detach in seed_prev1_only and frame resizing in prompt/tensor hooks."""
+    from metamorph_engine_video.pipelines import joyai_accel
+
+    class _BufTensor:
+        def __init__(self, arr: np.ndarray, ptr: int) -> None:
+            self.arr = arr
+            self._ptr = ptr
+
+        @property
+        def shape(self) -> tuple[int, ...]:
+            return self.arr.shape
+
+        @property
+        def dtype(self) -> Any:
+            return np.float32
+
+        def untyped_storage(self) -> Any:
+            return types.SimpleNamespace(data_ptr=lambda: self._ptr)
+
+        def clone(self) -> _BufTensor:
+            return _BufTensor(self.arr.copy(), self._ptr + 999)
+
+        def to(self, *_a: Any, **_kw: Any) -> _BufTensor:
+            return self
+
+        def permute(self, *axes: int) -> _BufTensor:
+            return _BufTensor(np.transpose(self.arr, axes), self._ptr)
+
+        def unsqueeze(self, dim: int) -> _BufTensor:
+            return _BufTensor(np.expand_dims(self.arr, axis=dim), self._ptr)
+
+        def __truediv__(self, other: float) -> _BufTensor:
+            return _BufTensor(self.arr / other, self._ptr)
+
+        def __sub__(self, other: float) -> _BufTensor:
+            return _BufTensor(self.arr - other, self._ptr)
+
+    class _Ctx:
+        def __enter__(self) -> None:
+            pass
+
+        def __exit__(self, *_a: object) -> None:
+            pass
+
+    fake_torch = _make_module(
+        "torch",
+        bfloat16=np.float32,
+        float32=np.float32,
+        uint8=np.uint8,
+        no_grad=lambda: _Ctx(),
+        is_tensor=lambda x: isinstance(x, _BufTensor),
+        from_numpy=lambda arr: _BufTensor(np.asarray(arr), 10),
+        device=lambda d: types.SimpleNamespace(type="cpu"),
+        cuda=_make_module("torch.cuda", is_available=lambda: False),
+        nn=_make_module("torch.nn", functional=_make_module("torch.nn.functional")),
+    )
+
+    class _FakeRunner:
+        def __init__(self) -> None:
+            self.prev1_off = 0
+            self.chunk_tokens = 2
+            self.pool_dirty = True
+            self._metamorph_last_prev1_id = None
+            self.pub_k = _BufTensor(np.full((1, 2, 4), 7.0, dtype=np.float32), ptr=12345)
+            self.seeded: list[Any] = []
+
+        def bind_session(self, *_a: Any) -> None:
+            pass
+
+        def seed_from_cache(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def _pos_freqs(self, pos: int) -> int:
+            return pos
+
+        def _seed_segment(self, store: dict[int, Any], *_a: Any) -> None:
+            self.seeded.append(store[0]["key"])
+
+    encode_prompt_images: list[Any] = []
+
+    class _FakeStreamSess:
+        settings = types.SimpleNamespace(width=8, height=4, max_sequence_length=16)
+        cfg = types.SimpleNamespace(text_token_max_length=16)
+        device = types.SimpleNamespace(type="cpu")
+        prompt = "edit"
+
+        def __init__(self) -> None:
+            self.pipeline = types.SimpleNamespace(
+                vae=types.SimpleNamespace(device=self.device),
+                encode_prompt=lambda *, images, **_kw: (
+                    encode_prompt_images.extend(images) or ("embeds", None)
+                ),
+            )
+            self.streaming_cond_embeds = None
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(
+        sys.modules,
+        "xvideo.serving.graph_runner",
+        _make_module("xvideo.serving.graph_runner", StreamingGraphRunner=_FakeRunner),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "xvideo.serving.joyomni_streaming",
+        _make_module(
+            "xvideo.serving.joyomni_streaming",
+            JoyOmniV2VStreamingSession=_FakeStreamSess,
+            _module_device=lambda m: m.device,
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "cv2",
+        _make_module(
+            "cv2",
+            INTER_LINEAR=1,
+            COLOR_YUV2RGB_I420=2,
+            resize=lambda arr, sz, **_kw: np.zeros((sz[1], sz[0], 3), dtype=np.uint8),
+            cvtColor=lambda _arr, _code: np.zeros((6, 12, 3), dtype=np.uint8),
+        ),
+    )
+
+    joyai_accel._patch_graph_runner(fake_torch)
+    joyai_accel._patch_streaming_session(fake_torch, use_nvenc_pack=False)
+
+    # 1. Verify _seed_prev1_only detaches aliased pub_k/pub_v buffers before pub_k mutates
+    runner = _FakeRunner()
+    aliased_k = _BufTensor(runner.pub_k.arr, ptr=12345)
+    aliased_v = _BufTensor(np.full((1, 2, 4), 5.0, dtype=np.float32), ptr=12345)
+    scope_store: dict[Any, Any] = {("clean", 1): {0: {"key": aliased_k, "value": aliased_v}}}
+    cast(Any, runner).seed_prev1_only(scope_store, prev1_mem_id=("clean", 1), prev1_pos=1)
+    runner.pub_k.arr[:] = -1.0
+    assert np.all(scope_store[("clean", 1)][0]["key"].arr == 7.0)
+    assert scope_store[("clean", 1)][0]["key"]._ptr != runner.pub_k._ptr
+
+    # 2. Verify _frames_to_tensor and _encode_streaming_prompt resize mismatched inputs
+    sess = _FakeStreamSess()
+    pil_big = Image.new("RGB", (16, 10), color=(10, 20, 30))
+    tensor_out = cast(Any, sess)._frames_to_tensor([pil_big])
+    assert tensor_out.shape == (1, 3, 1, 4, 8)
+
+    cast(Any, sess)._encode_streaming_prompt(np.zeros((10, 16, 3), dtype=np.uint8))
+    cast(Any, sess)._encode_streaming_prompt(
+        joyai_accel._Yuv420Frame(i420=np.zeros((9, 12), dtype=np.uint8), width=12, height=6)
+    )
+    assert len(encode_prompt_images) == 2
+    assert all(img.size == (8, 4) for img in encode_prompt_images)
+
+
+def test_video_accel_audit_fixes_round2(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify round-2 audit fixes across joyai_accel, video_joyai, and session codecs."""
+    import metamorph_engine_video.pipelines.joyai_accel as joyai_accel
+    import metamorph_engine_video.pipelines.video_joyai as vj
+    from PIL import Image as PilImage
+
+    # 1. seed_from_cache detaches aliased pub_k/pub_v on sink and prev1
+    class _AliasT:
+        def __init__(self, arr: np.ndarray, ptr: int) -> None:
+            self.arr = arr
+            self._ptr = ptr
+
+        def untyped_storage(self) -> Any:
+            return types.SimpleNamespace(data_ptr=lambda: self._ptr)
+
+        def clone(self) -> _AliasT:
+            return _AliasT(self.arr.copy(), self._ptr + 100)
+
+    class _Runner:
+        def __init__(self) -> None:
+            self.prev1_off = 0
+            self.chunk_tokens = 2
+            self.pool_dirty = True
+            self._metamorph_last_prev1_id = None
+            self.pub_k = _AliasT(np.full((1, 2, 4), 3.0, dtype=np.float32), ptr=777)
+
+        def bind_session(self, *_a: Any) -> None:
+            pass
+
+        def seed_from_cache(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def _pos_freqs(self, pos: int) -> int:
+            return pos
+
+        def _seed_segment(self, *_a: Any) -> None:
+            pass
+
+    monkeypatch.setitem(
+        sys.modules,
+        "xvideo.serving.graph_runner",
+        _make_module("xvideo.serving.graph_runner", StreamingGraphRunner=_Runner),
+    )
+    joyai_accel._patch_graph_runner(types.SimpleNamespace())
+    runner = _Runner()
+    scope_store: dict[Any, Any] = {
+        ("clean", 0): {
+            0: {"key": _AliasT(np.ones((1, 2)), 777), "value": _AliasT(np.ones((1, 2)), 777)}
+        },
+        ("clean", 1): {
+            0: {"key": _AliasT(np.ones((1, 2)), 777), "value": _AliasT(np.ones((1, 2)), 777)}
+        },
+    }
+    runner.seed_from_cache(
+        scope_store,
+        sink_mem_id=("clean", 0),
+        prev1_mem_id=("clean", 1),
+        prev1_pos=1,
+        ref_mem_id=None,
+    )
+    assert scope_store[("clean", 0)][0]["key"]._ptr != 777
+    assert scope_store[("clean", 1)][0]["key"]._ptr != 777
+
+    # 2. _decode_jpeg syncs CUDA stream and does not poison nvJPEG on a progressive frame
+    sync_calls: list[Any] = []
+    monkeypatch.setattr(vj, "_NVJPEG_DECODE_OK", None)
+    monkeypatch.setattr(vj, "_NVJPEG_CONSECUTIVE_ERRORS", 0)
+
+    class _FakeCudaImg:
+        device = "cuda:0"
+
+    decode_mode = "ok"
+
+    def _tv_decode_jpeg(_buf: Any, mode: Any = None, device: Any = None) -> Any:
+        del mode, device
+        if decode_mode == "prog":
+            raise RuntimeError("Progressive JPEG unsupported by nvJPEG")
+        return _FakeCudaImg()
+
+    fake_torch_j = _make_module(
+        "torch",
+        uint8=np.uint8,
+        frombuffer=lambda b, dtype=None: b,
+        cuda=_make_module(
+            "torch.cuda",
+            is_available=lambda: True,
+            current_stream=lambda dev: types.SimpleNamespace(
+                synchronize=lambda: sync_calls.append(dev)
+            ),
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch_j)
+    monkeypatch.setitem(
+        sys.modules,
+        "torchvision.io",
+        _make_module(
+            "torchvision.io",
+            ImageReadMode=types.SimpleNamespace(RGB="RGB"),
+            decode_jpeg=_tv_decode_jpeg,
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "cv2",
+        _make_module(
+            "cv2",
+            IMREAD_COLOR=1,
+            COLOR_BGR2RGB=2,
+            imdecode=lambda _b, _f: np.zeros((4, 4, 3), dtype=np.uint8),
+            cvtColor=lambda arr, _c: arr,
+        ),
+    )
+    res_ok = vj._decode_jpeg(b"jpg1", use_nvjpeg=True)
+    assert isinstance(res_ok, _FakeCudaImg)
+    assert sync_calls == ["cuda:0"]
+
+    decode_mode = "prog"
+    res_prog = vj._decode_jpeg(b"prog", use_nvjpeg=True)
+    assert isinstance(res_prog, np.ndarray)
+    assert vj._NVJPEG_DECODE_OK is True  # Not poisoned on single progressive JPEG
+
+    decode_mode = "ok"
+    vj._decode_jpeg(b"jpg2", use_nvjpeg=True)
+    assert vj._NVJPEG_CONSECUTIVE_ERRORS == 0
+
+    # 3. _NvencH264Encoder EndEncode cleanup + partial-chunk libx264 fallback (no duplicate frames)
+    end_encode_calls = 0
+
+    class _FakeEncCtx:
+        def Encode(self, tensor: Any) -> bytes:
+            if getattr(tensor, "fail", False):
+                raise RuntimeError("NVENC mid-chunk failure")
+            return b"\x00\x00\x00\x01\x65idr"
+
+        def EndEncode(self) -> None:
+            nonlocal end_encode_calls
+            end_encode_calls += 1
+
+    monkeypatch.setitem(
+        sys.modules,
+        "PyNvVideoCodec",
+        _make_module("PyNvVideoCodec", CreateEncoder=lambda **_kw: _FakeEncCtx()),
+    )
+    monkeypatch.setattr(vj, "is_nvenc_available", lambda: True)
+    monkeypatch.setattr(vj, "is_h264_codec_available", lambda: True)
+
+    nv_enc = vj._NvencH264Encoder(quality=60)
+    ok_item = joyai_accel._GpuNv12Chunk(
+        tensor=types.SimpleNamespace(device="cuda:0", fail=False), width=8, height=4, event=None
+    )
+    bad_item = joyai_accel._GpuNv12Chunk(
+        tensor=types.SimpleNamespace(device="cuda:0", fail=True), width=8, height=4, event=None
+    )
+    fallback_items: list[Any] = []
+
+    class _StubCpuEnc:
+        def set_quality(self, _q: int) -> None:
+            pass
+
+        def reset(self) -> None:
+            pass
+
+        def encode_one(self, item: Any) -> list[tuple[bytes, bool]]:
+            fallback_items.append(item)
+            return [(b"\x00\x00\x00\x01\x65fb", True)]
+
+    fake_sess_inner = types.SimpleNamespace(
+        wait_async_result=lambda timeout=0.05: types.SimpleNamespace(
+            jpegs=[ok_item, bad_item],
+            source_metas=[{"pts_us": 1000}, {"pts_us": 2000}],
+            valid_count=2,
+        ),
+        request_stop=lambda: None,
+        close=lambda timeout=5.0: None,
+    )
+    vid_sess = object.__new__(vj.JoyAIVideoSession)
+    vid_sess._pipeline = cast(
+        Any,
+        types.SimpleNamespace(
+            settings=VideoEngineSettings(video_use_nvenc=True, video_session_close_timeout_s=1.0),
+            require_modules=lambda: types.SimpleNamespace(
+                runtime=types.SimpleNamespace(output_quality=60)
+            ),
+        ),
+    )
+    vid_sess._config = VideoSessionConfig(output_codec="h264", output_quality=60)
+    vid_sess._raw_ref_image = None
+    vid_sess._ref_image = None
+    vid_sess._lock = vj.threading.Lock()
+    vid_sess._decode_lock = vj.threading.Lock()
+    vid_sess._encode_lock = vj.threading.Lock()
+    vid_sess._h264_decoder = None
+    vid_sess._h264_encoder = _StubCpuEnc()
+    vid_sess._nvenc_encoder = nv_enc
+    vid_sess._nvenc_failed = False
+    vid_sess._output_codec = VideoCodec.H264_ANNEXB
+    vid_sess._out_seq = 0
+    vid_sess._session = fake_sess_inner
+
+    emitted: list[Any] = []
+    n_emitted = vid_sess.poll_outputs_stream(emitted.append, timeout=0.01)
+    assert n_emitted == 2
+    assert len(emitted) == 2
+    assert len(fallback_items) == 1 and fallback_items[0] is bad_item
+    assert end_encode_calls == 1  # close() called on NVENC failure fallback
+
+    # 4. RGBA ref_image does not defeat in-place update_config
+    rgba_ref = PilImage.new("RGBA", (8, 8), color=(10, 20, 30, 128))
+    vid_sess._raw_ref_image = rgba_ref
+    vid_sess._ref_image = rgba_ref.convert("RGB")
+    vid_sess._config = VideoSessionConfig(prompt="p", output_codec="h264", output_quality=60)
+    vid_sess._session = types.SimpleNamespace(
+        settings=None,
+        request_stop=lambda: (_ for _ in ()).throw(AssertionError("should update in place")),
+    )
+    vid_sess.update_config(
+        VideoSessionConfig(prompt="p", output_codec="h264", output_quality=85),
+        rgba_ref,
+    )
+    assert vid_sess._config.output_quality == 85
+
+    # 5. _configure_and_seed_compile_cache drains large stderr without deadlocking
+    class _FakeHttpResp:
+        def raise_for_status(self) -> None:
+            pass
+
+        def iter_bytes(self) -> Any:
+            yield b"payload"
+
+        def __enter__(self) -> _FakeHttpResp:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            pass
+
+    class _FakeHttpClient:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def stream(self, _m: str, _u: str) -> _FakeHttpResp:
+            return _FakeHttpResp()
+
+        def __enter__(self) -> _FakeHttpClient:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            pass
+
+    class _FakeProc:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            self.args = ["tar"]
+            self.stdin = io.BytesIO()
+            self.stderr = io.BytesIO(b"warning\n" * 20000)
+
+        def poll(self) -> int:
+            return 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            return 0
+
+    monkeypatch.setattr(vj.httpx, "Client", _FakeHttpClient)
+    monkeypatch.setattr(vj.subprocess, "Popen", _FakeProc)
+    cache_dir = tmp_path / "cache"
+    assert vj._configure_and_seed_compile_cache(cache_dir, "https://example.com/c.tar.zst") is True

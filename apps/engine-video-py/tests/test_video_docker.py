@@ -66,9 +66,9 @@ def test_video_dockerfile_and_github_workflow() -> None:
     assert 'TORCH_CUDA_ARCH_LIST="12.0"' in docker_content
     assert "JOYOMNI_LOW_VRAM=1" in docker_content
     assert "NVIDIA_DRIVER_CAPABILITIES=compute,utility,video" in docker_content
-    assert "HF_HUB_ENABLE_HF_TRANSFER=1" in docker_content
+    assert "HF_XET_HIGH_PERFORMANCE=1" in docker_content
     assert "PyNvVideoCodec" in docker_content
-    assert "hf-transfer" in docker_content
+    assert "hf-xet" in docker_content
     assert "joyomni_ops-broadcast-norm.patch" in docker_content
     assert "quantize_dit_fp8.py" in docker_content
     assert 'ENTRYPOINT ["metamorph-engine-video"]' in docker_content

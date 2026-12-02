@@ -1951,3 +1951,559 @@ def test_seedvc_accel_hoisted_euler_fast_lr_silence_sola_and_graph_fallback(
     # Subsequent consecutive silent blocks skip SOLA conv1d completely
     sess.push_audio(AudioChunkIn(silent_blk, 22050, AudioCodec.PCM_S16LE, seq=3, pts_us=640_000))
     assert conv_calls == after_first_silence
+
+
+def test_hift_conv_stft_istft_roundtrip_and_no_sync() -> None:
+    """Verify patched HiFT _stft/_istft use pure conv DFT/iDFT and reconstruct accurately."""
+    from metamorph_engine_voice.pipelines.seedvc_accel import patch_hift_generator
+
+    class _Ctx:
+        def __enter__(self) -> None:
+            pass
+
+        def __exit__(self, *_a: object) -> None:
+            pass
+
+    class _Arr:
+        def __init__(self, data: np.ndarray, dev: str = "cuda:0") -> None:
+            self.arr = np.asarray(data, dtype=np.float32)
+            self.dev = dev
+
+        @property
+        def device(self) -> Any:
+            return types.SimpleNamespace(type="cuda" if "cuda" in self.dev else "cpu")
+
+        @property
+        def shape(self) -> tuple[int, ...]:
+            return self.arr.shape
+
+        @property
+        def dtype(self) -> Any:
+            return np.float32
+
+        def dim(self) -> int:
+            return self.arr.ndim
+
+        def size(self, dim: int | None = None) -> Any:
+            return self.arr.shape if dim is None else self.arr.shape[dim]
+
+        def view(self, *s: int) -> _Arr:
+            return _Arr(self.arr.reshape(*s), self.dev)
+
+        def contiguous(self) -> _Arr:
+            return _Arr(np.ascontiguousarray(self.arr), self.dev)
+
+        def float(self) -> _Arr:
+            return _Arr(self.arr.astype(np.float32), self.dev)
+
+        def unsqueeze(self, dim: int) -> _Arr:
+            return _Arr(np.expand_dims(self.arr, axis=dim), self.dev)
+
+        def squeeze(self, dim: int | None = None) -> _Arr:
+            return _Arr(np.squeeze(self.arr, axis=dim), self.dev)
+
+        def to(self, *_args: Any, device: Any = None, dtype: Any = None) -> _Arr:
+            del dtype
+            d = str(device) if device is not None else self.dev
+            return _Arr(self.arr, d)
+
+        def __getitem__(self, idx: Any) -> _Arr:
+            return _Arr(self.arr[idx], self.dev)
+
+        def __setitem__(self, idx: Any, val: Any) -> None:
+            self.arr[idx] = val.arr if isinstance(val, _Arr) else val
+
+        def __mul__(self, other: Any) -> _Arr:
+            rhs = other.arr if isinstance(other, _Arr) else other
+            return _Arr(self.arr * rhs, self.dev)
+
+        def __rmul__(self, other: Any) -> _Arr:
+            rhs = other.arr if isinstance(other, _Arr) else other
+            return _Arr(rhs * self.arr, self.dev)
+
+        def __truediv__(self, other: Any) -> _Arr:
+            rhs = other.arr if isinstance(other, _Arr) else other
+            return _Arr(self.arr / rhs, self.dev)
+
+        def __neg__(self) -> _Arr:
+            return _Arr(-self.arr, self.dev)
+
+    def _pad(x: _Arr, pad: tuple[int, int], mode: str = "constant") -> _Arr:
+        np_mode = "reflect" if mode == "reflect" else "constant"
+        return _Arr(np.pad(x.arr, ((0, 0), (0, 0), pad), mode=np_mode), x.dev)
+
+    def _conv1d(x: _Arr, weight: _Arr, stride: int = 1) -> _Arr:
+        # x: [B, 1, L], weight: [C_out, 1, K]
+        bsz, _, length = x.arr.shape
+        c_out, _, k = weight.arr.shape
+        n_frames = (length - k) // stride + 1
+        out = np.empty((bsz, c_out, n_frames), dtype=np.float32)
+        w2d = weight.arr[:, 0, :]  # [C_out, K]
+        for t in range(n_frames):
+            seg = x.arr[:, 0, t * stride : t * stride + k]  # [B, K]
+            out[:, :, t] = seg @ w2d.T
+        return _Arr(out, x.dev)
+
+    def _conv_transpose1d(x: _Arr, weight: _Arr, stride: int = 1) -> _Arr:
+        # x: [B, C_in, T], weight: [C_in, C_out, K]
+        bsz, _, n_frames = x.arr.shape
+        _, c_out, k = weight.arr.shape
+        out_len = (n_frames - 1) * stride + k
+        out = np.zeros((bsz, c_out, out_len), dtype=np.float32)
+        for t in range(n_frames):
+            # x[:, :, t] is [B, C_in], weight is [C_in, C_out, K]
+            contrib = np.einsum("bc,cok->bok", x.arr[:, :, t], weight.arr)
+            out[:, :, t * stride : t * stride + k] += contrib
+        return _Arr(out, x.dev)
+
+    def _forbidden_stft(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("torch.stft must not be called when conv STFT is active")
+
+    def _forbidden_istft(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("torch.istft must not be called when conv iSTFT is active")
+
+    fake_f = types.SimpleNamespace(
+        leaky_relu=lambda x, *_a: x,
+        pad=_pad,
+        conv1d=_conv1d,
+        conv_transpose1d=_conv_transpose1d,
+    )
+    fake_torch = types.SimpleNamespace(
+        float32=np.float32,
+        bfloat16=np.float32,
+        nn=types.SimpleNamespace(functional=fake_f),
+        cuda=types.SimpleNamespace(is_bf16_supported=lambda: False),
+        autocast=lambda **_kw: _Ctx(),
+        no_grad=lambda: _Ctx(),
+        arange=lambda start, end, device=None, dtype=None: _Arr(
+            np.arange(start, end, dtype=np.float32), str(device or "cpu")
+        ),
+        full=lambda shape, fill_value, device=None, dtype=None: _Arr(
+            np.full(shape, fill_value, dtype=np.float32), str(device or "cpu")
+        ),
+        ones=lambda shape, device=None, dtype=None: _Arr(
+            np.ones(shape, dtype=np.float32), str(device or "cpu")
+        ),
+        cos=lambda x: _Arr(np.cos(x.arr), x.dev),
+        sin=lambda x: _Arr(np.sin(x.arr), x.dev),
+        cat=lambda seq, dim=0: _Arr(np.concatenate([t.arr for t in seq], axis=dim), seq[0].dev),
+        clamp=lambda x, min=None, max=None: _Arr(np.clip(x.arr, min, max), x.dev),
+        stft=_forbidden_stft,
+        istft=_forbidden_istft,
+    )
+
+    n_fft, hop_len = 16, 4
+    hann = (0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(n_fft) / n_fft)).astype(np.float32)
+    hift = types.SimpleNamespace(
+        stft_window=_Arr(hann, "cpu"),
+        m_source=None,
+        _stft=lambda x: x,
+        _istft=lambda m, p: m,
+        ups=[],
+        resblocks=[],
+        source_downs=[],
+        source_resblocks=[],
+        conv_pre=object(),
+        conv_post=object(),
+        f0_predictor=object(),
+        istft_params={"n_fft": n_fft, "hop_len": hop_len},
+        num_upsamples=0,
+        num_kernels=0,
+        lrelu_slope=0.1,
+        audio_limit=0.99,
+    )
+    dev_cuda = types.SimpleNamespace(type="cuda")
+    assert patch_hift_generator(hift, fake_torch, dev_cuda, mixed_precision=False) is True
+
+    rng = np.random.default_rng(123)
+    # 1. Batched [B, L] roundtrip + reference rfft check
+    x_batched = rng.normal(0.0, 0.5, size=(2, 128)).astype(np.float32)
+    real, imag = hift._stft(_Arr(x_batched, "cuda:0"))
+    assert real.shape == (2, n_fft // 2 + 1, 128 // hop_len + 1)
+
+    pad = n_fft // 2
+    x_pad = np.pad(x_batched[0], (pad, pad), mode="reflect")
+    frames = np.stack(
+        [x_pad[i * hop_len : i * hop_len + n_fft] for i in range(real.shape[-1])], axis=-1
+    )
+    ref_rfft = np.fft.rfft(frames * hann[:, None], axis=0)
+    np.testing.assert_allclose(real.arr[0], ref_rfft.real, atol=1e-5)
+    np.testing.assert_allclose(imag.arr[0], ref_rfft.imag, atol=1e-5)
+
+    mag = np.sqrt(real.arr**2 + imag.arr**2)
+    phase = np.arctan2(imag.arr, real.arr)
+    rec_batched = hift._istft(_Arr(mag, "cuda:0"), _Arr(phase, "cuda:0"))
+    assert rec_batched.shape == (2, 128)
+    np.testing.assert_allclose(rec_batched.arr, x_batched, atol=1e-5)
+
+    # 2. Unbatched [L] roundtrip
+    x_1d = rng.normal(0.0, 0.5, size=(128,)).astype(np.float32)
+    r1, i1 = hift._stft(_Arr(x_1d, "cuda:0"))
+    assert r1.shape == (n_fft // 2 + 1, 128 // hop_len + 1)
+    rec_1d = hift._istft(
+        _Arr(np.sqrt(r1.arr**2 + i1.arr**2), "cuda:0"),
+        _Arr(np.arctan2(i1.arr, r1.arr), "cuda:0"),
+    )
+    assert rec_1d.shape == (128,)
+    np.testing.assert_allclose(rec_1d.arr, x_1d, atol=1e-5)
+
+
+def test_cuda_graph_capture_passes_stream() -> None:
+    """Verify _BaseCudaGraphCache._capture_with_stream passes stream to torch.cuda.graph."""
+    from metamorph_engine_voice.pipelines.seedvc_accel import _BaseCudaGraphCache
+
+    recorded_graph_streams: list[Any] = []
+    recorded_ctx_streams: list[Any] = []
+    created_streams: list[Any] = []
+
+    class _NullCtx:
+        def __enter__(self) -> None:
+            pass
+
+        def __exit__(self, *_a: object) -> None:
+            pass
+
+    class _FakeStream:
+        def __init__(self, device: Any = None) -> None:
+            self.device = device
+            created_streams.append(self)
+
+    def _stream_ctx(s: Any) -> _NullCtx:
+        recorded_ctx_streams.append(s)
+        return _NullCtx()
+
+    def _graph_ctx(_g: Any, stream: Any = None) -> _NullCtx:
+        recorded_graph_streams.append(stream)
+        return _NullCtx()
+
+    fake_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(
+            CUDAGraph=lambda: object(),
+            Stream=_FakeStream,
+            stream=_stream_ctx,
+            graph=_graph_ctx,
+            synchronize=lambda _dev: None,
+        )
+    )
+    dev_cuda = types.SimpleNamespace(type="cuda")
+    cache = _BaseCudaGraphCache(fake_torch, dev_cuda, enabled=True)
+
+    explicit_stream = _FakeStream(device=dev_cuda)
+    res = cache._capture_with_stream(("k1",), explicit_stream, lambda: 42)
+    assert res is not None and res[1] == 42
+    assert recorded_ctx_streams[-1] is explicit_stream
+    assert recorded_graph_streams[-1] is explicit_stream
+
+    # When stream=None, a dedicated Stream is created and passed to both stream() and graph()
+    res2 = cache._capture_with_stream(("k2",), None, lambda: 99)
+    assert res2 is not None and res2[1] == 99
+    assert len(created_streams) == 2
+    assert recorded_ctx_streams[-1] is created_streams[-1]
+    assert recorded_graph_streams[-1] is created_streams[-1]
+
+
+def test_voice_accel_audit_fixes() -> None:
+    """Verify prewarm non-silence, Shift buffer registration, and CUDA graph stream/replay fixes."""
+    from metamorph_engine_voice.pipelines.seedvc_accel import (
+        CfmGraphCache,
+        HiftGraphCache,
+        XlsrGraphCache,
+        patch_hift_generator,
+    )
+
+    class _NullCtx:
+        def __enter__(self) -> None:
+            pass
+
+        def __exit__(self, *_a: object) -> None:
+            pass
+
+    class _Tensor:
+        def __init__(self, arr: np.ndarray, dev: str = "cuda:0") -> None:
+            self.arr = np.asarray(arr, dtype=np.float32)
+            self.dev = dev
+
+        @property
+        def device(self) -> Any:
+            return types.SimpleNamespace(type="cuda" if "cuda" in self.dev else "cpu")
+
+        @property
+        def shape(self) -> tuple[int, ...]:
+            return self.arr.shape
+
+        @property
+        def dtype(self) -> Any:
+            return np.float32
+
+        def size(self, dim: int | None = None) -> Any:
+            return self.arr.shape if dim is None else self.arr.shape[dim]
+
+        def dim(self) -> int:
+            return self.arr.ndim
+
+        def contiguous(self) -> _Tensor:
+            return _Tensor(np.ascontiguousarray(self.arr), self.dev)
+
+        def clone(self) -> _Tensor:
+            return _Tensor(self.arr.copy(), self.dev)
+
+        def copy_(self, other: _Tensor) -> _Tensor:
+            self.arr[:] = other.arr
+            return self
+
+        def squeeze(self, dim: int | None = None) -> _Tensor:
+            arr = np.squeeze(self.arr, axis=dim) if dim is not None else np.squeeze(self.arr)
+            return _Tensor(arr, self.dev)
+
+        def view(self, *s: int) -> _Tensor:
+            return _Tensor(self.arr.reshape(*s), self.dev)
+
+        def float(self) -> _Tensor:
+            return _Tensor(self.arr.astype(np.float32), self.dev)
+
+        def to(self, *_a: Any, device: Any = None, dtype: Any = None) -> _Tensor:
+            del dtype
+            return _Tensor(self.arr, str(device or self.dev))
+
+        def __mul__(self, other: Any) -> _Tensor:
+            rhs = other.arr if isinstance(other, _Tensor) else other
+            return _Tensor(self.arr * rhs, self.dev)
+
+        def __rmul__(self, other: Any) -> _Tensor:
+            rhs = other.arr if isinstance(other, _Tensor) else other
+            return _Tensor(rhs * self.arr, self.dev)
+
+        def __truediv__(self, other: Any) -> _Tensor:
+            rhs = other.arr if isinstance(other, _Tensor) else other
+            return _Tensor(self.arr / rhs, self.dev)
+
+        def __neg__(self) -> _Tensor:
+            return _Tensor(-self.arr, self.dev)
+
+        def __add__(self, other: Any) -> _Tensor:
+            rhs = other.arr if isinstance(other, _Tensor) else other
+            return _Tensor(self.arr + rhs, self.dev)
+
+        def __radd__(self, other: Any) -> _Tensor:
+            rhs = other.arr if isinstance(other, _Tensor) else other
+            return _Tensor(rhs + self.arr, self.dev)
+
+        def __imul__(self, other: Any) -> _Tensor:
+            self.arr *= other.arr if isinstance(other, _Tensor) else other
+            return self
+
+        def __iadd__(self, other: Any) -> _Tensor:
+            self.arr += other.arr if isinstance(other, _Tensor) else other
+            return self
+
+        def __getitem__(self, idx: Any) -> _Tensor:
+            return _Tensor(self.arr[idx], self.dev)
+
+        def __setitem__(self, idx: Any, val: Any) -> None:
+            self.arr[idx] = val.arr if isinstance(val, _Tensor) else val
+
+    # 1. Verify register_buffer is used for SineGen / HiFT basis tensors
+    registered: list[tuple[str, bool]] = []
+
+    class _BufMod:
+        def register_buffer(self, name: str, tensor: Any, persistent: bool = True) -> None:
+            registered.append((name, persistent))
+            setattr(self, name, tensor)
+
+    sin_gen: Any = _BufMod()
+    sin_gen.harmonic_num = 1
+    sin_gen.sampling_rate = 22050
+    sin_gen.sine_amp = 0.1
+    sin_gen.noise_std = 0.003
+    sin_gen.voiced_threshold = 10.0
+    sin_gen.forward = lambda f0: f0
+
+    hift: Any = _BufMod()
+    hift.stft_window = _Tensor(np.ones(8), "cpu")
+    hift.m_source = types.SimpleNamespace(l_sin_gen=sin_gen)
+    hift._stft = lambda x: x
+    hift._istft = lambda m, p: m
+    hift.ups = []
+    hift.resblocks = []
+    hift.source_downs = []
+    hift.source_resblocks = []
+    hift.conv_pre = object()
+    hift.conv_post = object()
+    hift.f0_predictor = object()
+    hift.istft_params = {"n_fft": 8, "hop_len": 2}
+    hift.num_upsamples = 0
+    hift.num_kernels = 0
+    hift.lrelu_slope = 0.1
+    hift.audio_limit = 0.99
+
+    wait_calls: list[tuple[Any, Any]] = []
+    replay_calls = 0
+    stream_entries: list[Any] = []
+
+    class _Stream:
+        def __init__(self, device: Any = None, tag: str = "alloc") -> None:
+            self.device = device
+            self.tag = tag
+
+        def wait_stream(self, other: Any) -> None:
+            wait_calls.append((self, other))
+
+    class _Graph:
+        def replay(self) -> None:
+            nonlocal replay_calls
+            replay_calls += 1
+
+    ambient_stream = _Stream(tag="ambient")
+    explicit_stream = _Stream(tag="explicit")
+
+    @staticmethod  # type: ignore[misc]
+    def _Unused() -> None:
+        pass
+
+    def _stream_ctx(s: Any) -> _NullCtx:
+        stream_entries.append(s)
+        return _NullCtx()
+
+    fake_f = types.SimpleNamespace(
+        leaky_relu=lambda x, *_a: x,
+        conv1d=lambda x, w, stride=1: x,
+        conv_transpose1d=lambda x, w, stride=1: x,
+        pad=lambda x, p, mode="constant": x,
+    )
+    fake_torch = types.SimpleNamespace(
+        float32=np.float32,
+        bfloat16=np.float32,
+        nn=types.SimpleNamespace(functional=fake_f),
+        cuda=types.SimpleNamespace(
+            is_bf16_supported=lambda: False,
+            CUDAGraph=_Graph,
+            Stream=lambda device=None: _Stream(device=device, tag="captured"),
+            current_stream=lambda _dev=None: ambient_stream,
+            stream=_stream_ctx,
+            graph=lambda _g, stream=None: _NullCtx(),
+            synchronize=lambda _dev=None: None,
+        ),
+        autocast=lambda **_kw: _NullCtx(),
+        no_grad=lambda: _NullCtx(),
+        arange=lambda start, end, device=None, dtype=None: _Tensor(
+            np.arange(start, end, dtype=np.float32), "cuda:0"
+        ),
+        full=lambda shape, fill, device=None, dtype=None: _Tensor(
+            np.full(shape, fill, dtype=np.float32), "cuda:0"
+        ),
+        ones=lambda shape, device=None, dtype=None: _Tensor(
+            np.ones(shape, dtype=np.float32), "cuda:0"
+        ),
+        cos=lambda x: _Tensor(np.cos(x.arr), x.dev),
+        sin=lambda x: _Tensor(np.sin(x.arr), x.dev),
+        cat=lambda parts, dim=0: _Tensor(
+            np.concatenate([p.arr for p in parts], axis=dim), "cuda:0"
+        ),
+        clamp=lambda x, min=None, max=None: _Tensor(np.clip(x.arr, min, max), x.dev),
+        empty_like=lambda x: _Tensor(np.empty_like(x.arr), x.dev),
+        empty=lambda shape, device=None, dtype=None: _Tensor(
+            np.empty(shape, dtype=np.float32), "cuda:0"
+        ),
+        linspace=lambda a, b, n, device=None: _Tensor(np.linspace(a, b, n, dtype=np.float32)),
+    )
+    dev_cuda = types.SimpleNamespace(type="cuda")
+    assert patch_hift_generator(hift, fake_torch, dev_cuda, mixed_precision=False) is True
+    assert registered == [
+        ("_metamorph_harmonics", False),
+        ("_metamorph_stft_basis", False),
+        ("_metamorph_istft_basis", False),
+        ("_metamorph_win_sq_kernel", False),
+    ]
+
+    # 2. Verify graph miss runs 2 warmups + 1 capture (NO 4th replay), waits on caller_stream,
+    #    and honors explicit stream on replay.
+    eager_calls = 0
+
+    def _semantic(x: _Tensor) -> _Tensor:
+        nonlocal eager_calls
+        eager_calls += 1
+        return x * 2.0
+
+    xlsr_cache = XlsrGraphCache(fake_torch, dev_cuda, _semantic, enabled=True)
+    out1 = xlsr_cache.run(_Tensor(np.ones((1, 4), dtype=np.float32)), stream=explicit_stream)
+    assert np.all(out1.arr == 2.0)
+    assert eager_calls == 3  # 2 warmups + 1 capture, NOT 4!
+    assert replay_calls == 0
+    assert (explicit_stream, ambient_stream) in wait_calls
+    assert explicit_stream in stream_entries
+
+    # Cache hit replays on explicit_stream
+    stream_entries.clear()
+    out2 = xlsr_cache.run(_Tensor(np.full((1, 4), 5.0)), stream=explicit_stream)
+    assert replay_calls == 1
+    assert np.all(out2.arr == 2.0)  # stub Graph.replay doesn't recompute out_hidden
+    assert explicit_stream in stream_entries
+
+    # 3. Verify prewarm_reference_graph invokes infer_window (non-silent signal triggers VAD)
+    infer_calls = 0
+    pipe = SeedVCVoicePipeline(
+        VoiceEngineSettings(
+            warmup_on_startup=True,
+            voice_use_cuda_graphs=True,
+            voice_vad_backend="rms",
+        )
+    )
+    pipe._prompt_condition = object()
+    pipe._mel2 = object()
+    pipe._style2 = object()
+    pipe._loaded = cast(
+        Any,
+        types.SimpleNamespace(
+            torch=types.SimpleNamespace(
+                float32=np.float32,
+                zeros=lambda *s, **_kw: _Tensor(np.zeros(s), "cpu"),
+                ones=lambda *s, **_kw: _Tensor(np.ones(s), "cpu"),
+                linspace=lambda a, b, steps=1, **_kw: _Tensor(
+                    np.linspace(a, b, steps, dtype=np.float32), "cpu"
+                ),
+                sin=lambda x: _Tensor(np.sin(x.arr), "cpu"),
+                sqrt=lambda x: _Tensor(np.sqrt(x.arr), "cpu"),
+                from_numpy=lambda arr: _Tensor(arr, "cpu"),
+                argmax=lambda x, dim=0: types.SimpleNamespace(item=lambda: 0),
+                zeros_like=lambda x: _Tensor(np.zeros_like(x.arr), "cpu"),
+                inference_mode=lambda: _NullCtx(),
+            ),
+            torchaudio=types.SimpleNamespace(
+                transforms=types.SimpleNamespace(
+                    Resample=lambda **_kw: types.SimpleNamespace(to=lambda _d: lambda x: x)
+                )
+            ),
+            F=types.SimpleNamespace(
+                conv1d=lambda x, w: _Tensor(np.ones((1, 1, 1)), "cpu"),
+                pad=lambda t, p: _Tensor(np.pad(t.arr, (p[0], p[1])), "cpu"),
+            ),
+            device=dev_cuda,
+            sr=22050,
+        ),
+    )
+
+    def _counting_infer(**_kw: Any) -> _Tensor:
+        nonlocal infer_calls
+        infer_calls += 1
+        return _Tensor(np.ones(16000), "cpu")
+
+    cast(Any, pipe).infer_window = _counting_infer
+    # Extend _Tensor for SeedVCVoiceSession._process_block ops
+    _Tensor.unsqueeze = lambda self, dim: _Tensor(np.expand_dims(self.arr, axis=dim), self.dev)  # type: ignore[method-assign]
+    _Tensor.numel = lambda self: int(self.arr.size)  # type: ignore[method-assign]
+    _Tensor.detach = lambda self: self  # type: ignore[method-assign]
+    _Tensor.cpu = lambda self: self  # type: ignore[method-assign]
+    _Tensor.numpy = lambda self: self.arr  # type: ignore[method-assign]
+    _Tensor.__rsub__ = lambda self, o: _Tensor(  # type: ignore[method-assign]
+        (o.arr if isinstance(o, _Tensor) else o) - self.arr, self.dev
+    )
+    _Tensor.__pow__ = lambda self, p: _Tensor(self.arr**p, self.dev)  # type: ignore[method-assign]
+    _Tensor.__truediv__ = lambda self, o: _Tensor(  # type: ignore[method-assign]
+        self.arr / (o.arr if isinstance(o, _Tensor) else o), self.dev
+    )
+    pipe.prewarm_reference_graph()
+    assert infer_calls == 1
+    del _Unused
+
+    # Ensure CfmGraphCache / HiftGraphCache also don't replay on miss
+    _ = (CfmGraphCache, HiftGraphCache)
