@@ -16,12 +16,16 @@ export interface VastAiConfig {
   readonly maxPricePerHrUsd?: number | undefined;
   readonly minReliability?: number | undefined;
   readonly verifiedOnly?: boolean | undefined;
-  /** Minimum host download bandwidth in Mb/s (defaults: 1000 video, 500 voice). */
+  /** Preferred minimum host download bandwidth in Mb/s (default: 1000 for video and voice; hard floor: 500). */
   readonly minInetDownMbps?: number | undefined;
+  /** Preferred minimum host upload bandwidth in Mb/s (defaults: 300 video, 200 voice; hard floors: 100 video, 50 voice). */
+  readonly minInetUpMbps?: number | undefined;
   /** Minimum PCIe bandwidth in GB/s (defaults: 12 video, unset voice). */
   readonly minPcieBwGbps?: number | undefined;
   /** Minimum host system RAM in GiB (defaults: 48 video, 16 voice). */
   readonly minCpuRamGb?: number | undefined;
+  /** Minimum CUDA compute capability * 100 (default: 800 for Ampere sm_80+, required by PyTorch cu128 and native BF16). */
+  readonly minComputeCap?: number | undefined;
   /** Optional HTTPS/WSS reverse proxy base URL if Vast instances sit behind a TLS gateway. */
   readonly tlsProxyBaseUrl?: string | undefined;
 }
@@ -149,6 +153,10 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
       disk_space: { gte: request.hardware.diskGb },
       reliability: { gte: config.minReliability ?? 0.95 },
     };
+    const minComputeCap = config.minComputeCap ?? 800;
+    if (minComputeCap > 0) {
+      baseSearchQuery["compute_cap"] = { gte: minComputeCap };
+    }
     if (request.hardware.gpuName) {
       baseSearchQuery["gpu_name"] = { eq: request.hardware.gpuName };
     }
@@ -159,16 +167,32 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
       baseSearchQuery["dph_total"] = { lte: config.maxPricePerHrUsd };
     }
 
+    const minInetDownMbps = config.minInetDownMbps ?? 1000;
+    const floorInetDownMbps = minInetDownMbps > 0 ? Math.min(minInetDownMbps, 500) : 0;
+    const defaultMinInetUpMbps = request.hardware.enableVideo ? 300 : 200;
+    const defaultFloorInetUpMbps = request.hardware.enableVideo ? 100 : 50;
+    const minInetUpMbps = config.minInetUpMbps ?? defaultMinInetUpMbps;
+    const floorInetUpMbps = minInetUpMbps > 0 ? Math.min(minInetUpMbps, defaultFloorInetUpMbps) : 0;
+    if (floorInetDownMbps > 0) {
+      baseSearchQuery["inet_down"] = { gte: floorInetDownMbps };
+    }
+    if (floorInetUpMbps > 0) {
+      baseSearchQuery["inet_up"] = { gte: floorInetUpMbps };
+    }
+
     const strictSearchQuery: Record<string, unknown> = { ...baseSearchQuery };
     const relaxedBwSearchQuery: Record<string, unknown> = { ...baseSearchQuery };
-    const minInetDownMbps = config.minInetDownMbps ?? (request.hardware.enableVideo ? 1000 : 500);
     const minPcieBwGbps = config.minPcieBwGbps ?? (request.hardware.enableVideo ? 12 : undefined);
     const minCpuRamGb = config.minCpuRamGb ?? (request.hardware.enableVideo ? 48 : 16);
 
     let hasBwFilters = false;
     let hasCpuRamFilter = false;
-    if (minInetDownMbps > 0) {
+    if (minInetDownMbps > floorInetDownMbps) {
       strictSearchQuery["inet_down"] = { gte: minInetDownMbps };
+      hasBwFilters = true;
+    }
+    if (minInetUpMbps > floorInetUpMbps) {
+      strictSearchQuery["inet_up"] = { gte: minInetUpMbps };
       hasBwFilters = true;
     }
     if (minPcieBwGbps !== undefined && minPcieBwGbps > 0) {

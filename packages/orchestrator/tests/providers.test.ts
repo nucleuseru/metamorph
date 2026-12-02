@@ -90,7 +90,9 @@ describe("GPU providers & failover", () => {
         });
 
         assert.deepEqual(searchBodies[0]?.["gpu_name"], { eq: "RTX 5090" });
+        assert.deepEqual(searchBodies[0]?.["compute_cap"], { gte: 800 });
         assert.deepEqual(searchBodies[0]?.["inet_down"], { gte: 1000 });
+        assert.deepEqual(searchBodies[0]?.["inet_up"], { gte: 300 });
         assert.deepEqual(searchBodies[0]?.["pcie_bw"], { gte: 12 });
         assert.deepEqual(searchBodies[0]?.["cpu_ram"], { gte: 48 * 1024 });
         assert.equal(provisioned.provider, "vastai");
@@ -159,11 +161,15 @@ describe("GPU providers & failover", () => {
         });
 
         assert.equal(bundleCalls, 2);
-        assert.deepEqual(searchBodies[0]?.["inet_down"], { gte: 500 });
+        assert.deepEqual(searchBodies[0]?.["compute_cap"], { gte: 800 });
+        assert.deepEqual(searchBodies[0]?.["inet_down"], { gte: 1000 });
+        assert.deepEqual(searchBodies[0]?.["inet_up"], { gte: 200 });
         assert.deepEqual(searchBodies[0]?.["cpu_ram"], { gte: 16 * 1024 });
         assert.equal("pcie_bw" in (searchBodies[0] ?? {}), false);
-        // Tier 2 drops bandwidth/PCIe while keeping cpu_ram floor intact
-        assert.equal("inet_down" in (searchBodies[1] ?? {}), false);
+        // Tier 2 relaxes bandwidth/PCIe to hard floors while keeping cpu_ram and compute_cap floors intact
+        assert.deepEqual(searchBodies[1]?.["compute_cap"], { gte: 800 });
+        assert.deepEqual(searchBodies[1]?.["inet_down"], { gte: 500 });
+        assert.deepEqual(searchBodies[1]?.["inet_up"], { gte: 50 });
         assert.equal("pcie_bw" in (searchBodies[1] ?? {}), false);
         assert.deepEqual(searchBodies[1]?.["cpu_ram"], { gte: 16 * 1024 });
         assert.equal(provisioned.providerInstanceId, "88822");
@@ -234,11 +240,71 @@ describe("GPU providers & failover", () => {
 
         assert.equal(bundleCalls, 3);
         assert.deepEqual(searchBodies[0]?.["inet_down"], { gte: 1000 });
+        assert.deepEqual(searchBodies[0]?.["inet_up"], { gte: 300 });
         assert.deepEqual(searchBodies[0]?.["cpu_ram"], { gte: 48 * 1024 });
-        assert.equal("inet_down" in (searchBodies[1] ?? {}), false);
+        assert.deepEqual(searchBodies[1]?.["inet_down"], { gte: 500 });
+        assert.deepEqual(searchBodies[1]?.["inet_up"], { gte: 100 });
         assert.deepEqual(searchBodies[1]?.["cpu_ram"], { gte: 48 * 1024 });
         assert.equal("cpu_ram" in (searchBodies[2] ?? {}), false);
+        assert.deepEqual(searchBodies[2]?.["inet_down"], { gte: 500 });
+        assert.deepEqual(searchBodies[2]?.["inet_up"], { gte: 100 });
+        assert.deepEqual(searchBodies[2]?.["compute_cap"], { gte: 800 });
         assert.equal(provisioned.providerInstanceId, "99933");
+      }).pipe(Effect.provide(clientLayer)),
+    );
+  });
+
+  test("Vast.ai honors custom minComputeCap override", async () => {
+    const searchBodies: Array<Record<string, unknown>> = [];
+    const clientLayer = makeEffectMockHttpClient(({ method, url, bodyText }) => {
+      if (method === "POST" && url.endsWith("/bundles/")) {
+        if (bodyText) {
+          searchBodies.push(JSON.parse(bodyText) as Record<string, unknown>);
+        }
+        return new Response(
+          JSON.stringify({
+            offers: [{ id: 904, gpu_name: "RTX 2080 Ti", gpu_ram: 11000, dph_total: 0.19 }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (method === "PUT" && url.endsWith("/asks/904/")) {
+        return new Response(JSON.stringify({ success: true, new_contract: 66604 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const vastai = yield* makeVastAiProvider({
+          apiKey: "vast_test",
+          minComputeCap: 750,
+          minInetDownMbps: 250,
+          minInetUpMbps: 150,
+        });
+        const registry = makeProviderRegistry([vastai]);
+        const voiceHw = resolveHardwareProfile({
+          modalities: ["voice"],
+          quality: "standard",
+          config: defaultOrchestratorConfig,
+        });
+
+        const provisioned = yield* registry.provisionWithFailover({
+          instanceId: "inst-voice-custom-cc",
+          userId: "user-voice",
+          modalities: ["voice"],
+          quality: "standard",
+          hardware: voiceHw,
+          env: {},
+        });
+
+        assert.deepEqual(searchBodies[0]?.["compute_cap"], { gte: 750 });
+        assert.deepEqual(searchBodies[0]?.["inet_down"], { gte: 250 });
+        assert.deepEqual(searchBodies[0]?.["inet_up"], { gte: 150 });
+        assert.equal(provisioned.providerInstanceId, "66604");
       }).pipe(Effect.provide(clientLayer)),
     );
   });
