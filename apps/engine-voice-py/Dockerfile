@@ -116,6 +116,7 @@ COPY packages/shared-py/src ./packages/shared-py/src
 COPY apps/engine-voice-py/src ./apps/engine-voice-py/src
 
 RUN --mount=from=uv-bin,source=/uv,target=/usr/local/bin/uv \
+    --mount=type=bind,source=pyproject.toml,target=/app/pyproject.toml \
     --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
     UV_LINK_MODE=copy uv pip install --python /app/.venv/bin/python --no-deps \
         --editable ./packages/shared-py \

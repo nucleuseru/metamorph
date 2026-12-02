@@ -119,7 +119,7 @@ else
 fi
 
 if [ "$PRUNE_XLSR" = "1" ]; then
-    prune_args=(--src "$XLSR_DIR" --dst "$XLSR_PRUNED_DIR" --layers 12)
+    prune_args=(--src "$XLSR_DIR" --dest "$XLSR_PRUNED_DIR" --layers 12)
     if [ "$REMOVE_UNPRUNED_XLSR" = "1" ]; then
         prune_args+=(--remove-src)
     fi
