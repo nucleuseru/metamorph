@@ -4,10 +4,10 @@ import { describe, test } from "node:test";
 import { Effect, Layer } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
-import { defaultOrchestratorConfig } from "./config.ts";
-import { makeProviderRegistry } from "./provider.ts";
-import { makeVastAiProvider } from "./providers/vastai.ts";
-import { resolveHardwareProfile } from "./sizing.ts";
+import { defaultOrchestratorConfig } from "../src/config.ts";
+import { makeProviderRegistry } from "../src/provider.ts";
+import { makeVastAiProvider } from "../src/providers/vastai.ts";
+import { resolveHardwareProfile } from "../src/sizing.ts";
 
 const makeEffectMockHttpClient = (
   handler: (req: {

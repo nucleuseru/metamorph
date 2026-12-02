@@ -5,13 +5,17 @@ import { Effect, Layer, Stream } from "effect";
 import { Mac, SecureRandom } from "effect/crypto";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
-import { OrchestratorConfig, defaultOrchestratorConfig } from "./config.ts";
-import { EngineClient } from "./engine-client.ts";
-import { OrchestratorEventBus } from "./events.ts";
-import { EngineOrchestrator } from "./orchestrator.ts";
-import { ProviderRegistry, type GpuProvider, type ManagedProviderInstance } from "./provider.ts";
-import { InstanceStore } from "./store.ts";
-import { signWebhookPayload } from "./webhooks.ts";
+import { OrchestratorConfig, defaultOrchestratorConfig } from "../src/config.ts";
+import { EngineClient } from "../src/engine-client.ts";
+import { OrchestratorEventBus } from "../src/events.ts";
+import { EngineOrchestrator } from "../src/orchestrator.ts";
+import {
+  ProviderRegistry,
+  type GpuProvider,
+  type ManagedProviderInstance,
+} from "../src/provider.ts";
+import { InstanceStore } from "../src/store.ts";
+import { signWebhookPayload } from "../src/webhooks.ts";
 
 describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation", () => {
   test("provisions session, watches readiness, enforces 1-active-session, verifies webhooks, and stops cleanly", async () => {

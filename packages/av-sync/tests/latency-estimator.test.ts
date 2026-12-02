@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
-import { TrackLatencyEstimator } from "./latency-estimator.ts";
+import { TrackLatencyEstimator } from "../src/latency-estimator.ts";
 
 describe("TrackLatencyEstimator", () => {
   test("tracks worst-case bursty JoyAI video chunk arrival envelope without collapsing", () => {

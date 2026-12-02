@@ -4,10 +4,10 @@ import { describe, test } from "node:test";
 import { FrameFlags, Track, VideoCodec } from "@metamorph/shared";
 import { Effect } from "effect";
 
-import { AVSyncEngine, makeAVSyncEngine, makeAVSyncEngineEffect } from "./engine.ts";
-import { InvalidSyncConfigError } from "./errors.ts";
-import { toSharedSyncTelemetry } from "./schema.ts";
-import { AVSyncService } from "./service.ts";
+import { AVSyncEngine, makeAVSyncEngine, makeAVSyncEngineEffect } from "../src/engine.ts";
+import { InvalidSyncConfigError } from "../src/errors.ts";
+import { toSharedSyncTelemetry } from "../src/schema.ts";
+import { AVSyncService } from "../src/service.ts";
 
 describe("AVSyncEngine & AVSyncService", () => {
   test("single-modality voice-only and video-only run in bypass without cross-track hold", () => {

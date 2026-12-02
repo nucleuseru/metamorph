@@ -19,12 +19,12 @@ import { FrameFlags, Track, VideoCodec, packFrame, unpackFrame } from "@metamorp
 import { Effect, Exit, Layer, Scope } from "effect";
 import { FetchHttpClient, HttpRouter } from "effect/http";
 
-import { AssetRepository, PersonaRepository, UsageRepository } from "./repositories/index.ts";
-import { AppRoutes } from "./server.ts";
-import { AudioProcessor } from "./services/audio-processor.ts";
-import { Auth, type AuthShape } from "./services/auth.ts";
-import { EngineTokenService } from "./services/engine-tokens.ts";
-import { ObjectStorage } from "./services/storage.ts";
+import { AssetRepository, PersonaRepository, UsageRepository } from "../src/repositories/index.ts";
+import { AppRoutes } from "../src/server.ts";
+import { AudioProcessor } from "../src/services/audio-processor.ts";
+import { Auth, type AuthShape } from "../src/services/auth.ts";
+import { EngineTokenService } from "../src/services/engine-tokens.ts";
+import { ObjectStorage } from "../src/services/storage.ts";
 
 interface MockEngineState {
   readonly configPatches: Array<{ readonly auth: string | undefined; readonly body: unknown }>;
@@ -945,7 +945,7 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
 
     // Configured instance with ENGINE_PREWARM_SECRET
     const { ConfigProvider } = await import("effect");
-    const { EngineCacheRoute } = await import("./routes/engine-cache.ts");
+    const { EngineCacheRoute } = await import("../src/routes/engine-cache.ts");
 
     const cacheServer = createServer();
     const cacheScope = Scope.makeUnsafe();

@@ -3,7 +3,7 @@ import { describe, test } from "node:test";
 
 import { FrameFlags, VideoCodec } from "@metamorph/shared";
 
-import { VideoFrameQueue } from "./video-queue.ts";
+import { VideoFrameQueue } from "../src/video-queue.ts";
 
 describe("VideoFrameQueue", () => {
   test("maintains PTS and seq ordering and skips stale due frames cleanly", () => {

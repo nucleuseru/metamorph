@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
-import { AudioCaptureClock, VideoCaptureClock } from "./web/capture-clock.ts";
+import { AudioCaptureClock, VideoCaptureClock } from "../src/web/capture-clock.ts";
 
 describe("AudioCaptureClock", () => {
   test("rejects 0-35ms main-thread jitter, subtracts baseLatency, and tracks crystal drift", () => {

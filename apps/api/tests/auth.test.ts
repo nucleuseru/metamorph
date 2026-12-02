@@ -16,14 +16,14 @@ import { Context, Layer } from "effect";
 import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http";
 import { Pool } from "pg";
 
-import { createAuth, createDrizzleDatabase, isCrossSiteHttps } from "./auth.ts";
-import { schema } from "./db/schema.ts";
-import { AssetRepository, PersonaRepository, UsageRepository } from "./repositories/index.ts";
-import { AppRoutes } from "./server.ts";
-import { AudioProcessor } from "./services/audio-processor.ts";
-import { Auth, makeAuthShape } from "./services/auth.ts";
-import { EngineTokenService } from "./services/engine-tokens.ts";
-import { ObjectStorage } from "./services/storage.ts";
+import { createAuth, createDrizzleDatabase, isCrossSiteHttps } from "../src/auth.ts";
+import { schema } from "../src/db/schema.ts";
+import { AssetRepository, PersonaRepository, UsageRepository } from "../src/repositories/index.ts";
+import { AppRoutes } from "../src/server.ts";
+import { AudioProcessor } from "../src/services/audio-processor.ts";
+import { Auth, makeAuthShape } from "../src/services/auth.ts";
+import { EngineTokenService } from "../src/services/engine-tokens.ts";
+import { ObjectStorage } from "../src/services/storage.ts";
 
 describe("HTTP routes", () => {
   const instance = createAuth({

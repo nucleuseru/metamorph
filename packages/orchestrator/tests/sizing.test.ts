@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
-import { defaultOrchestratorConfig } from "./config.ts";
-import { buildEngineEnv, resolveHardwareProfile } from "./sizing.ts";
+import { defaultOrchestratorConfig } from "../src/config.ts";
+import { buildEngineEnv, resolveHardwareProfile } from "../src/sizing.ts";
 
 describe("Hardware sizing and engine env generation", () => {
   test("selects :voice target, >=8GB VRAM, and no fixed GPU name for voice-only profile", () => {

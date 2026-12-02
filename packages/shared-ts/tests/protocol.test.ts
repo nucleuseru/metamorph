@@ -13,7 +13,7 @@ import {
   packFrame,
   unpackFrame,
   videoCodecFromName,
-} from "./protocol.ts";
+} from "../src/protocol.ts";
 
 describe("16-byte binary engine wire protocol (!BBHIQ)", () => {
   test("packs and unpacks video frame with exact big-endian header bytes", () => {

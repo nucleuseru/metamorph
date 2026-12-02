@@ -17,12 +17,12 @@ import {
 import { Effect, Exit, Layer, Context } from "effect";
 import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http";
 
-import { AssetRepository, PersonaRepository, UsageRepository } from "./repositories/index.ts";
-import { AppRoutes } from "./server.ts";
-import { AudioProcessingError, AudioProcessor } from "./services/audio-processor.ts";
-import { Auth, type AuthShape } from "./services/auth.ts";
-import { EngineTokenService } from "./services/engine-tokens.ts";
-import { ObjectStorage } from "./services/storage.ts";
+import { AssetRepository, PersonaRepository, UsageRepository } from "../src/repositories/index.ts";
+import { AppRoutes } from "../src/server.ts";
+import { AudioProcessingError, AudioProcessor } from "../src/services/audio-processor.ts";
+import { Auth, type AuthShape } from "../src/services/auth.ts";
+import { EngineTokenService } from "../src/services/engine-tokens.ts";
+import { ObjectStorage } from "../src/services/storage.ts";
 
 function encodePcm16Wav(
   samples: Int16Array,

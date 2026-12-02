@@ -4,7 +4,7 @@ import { describe, test } from "node:test";
 import { NodeCrypto } from "@effect/platform-node";
 import { ConfigProvider, Effect, Exit, Layer } from "effect";
 
-import { ObjectStorage } from "./services/storage.ts";
+import { ObjectStorage } from "../src/services/storage.ts";
 
 describe("ObjectStorage.layer", () => {
   test("fails when S3_BUCKET is unset", async () => {
