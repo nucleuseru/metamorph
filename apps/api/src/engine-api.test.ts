@@ -931,4 +931,75 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
     assert.equal(shutRes.status, 200);
     assert.equal(((await shutRes.json()) as { status: string }).status, "stopped");
   });
+
+  test("6. Engine prewarm cache upload-url endpoint enforces secret and returns presigned URL", async () => {
+    await setupDone;
+
+    // Main test server has ENGINE_PREWARM_SECRET unset -> 503
+    const unconfiguredRes = await fetch(apiUrl("/internal/engine/cache/upload-url"), {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer test-secret" },
+      body: JSON.stringify({ width: 840, height: 480 }),
+    });
+    assert.equal(unconfiguredRes.status, 503);
+
+    // Configured instance with ENGINE_PREWARM_SECRET
+    const { ConfigProvider } = await import("effect");
+    const { EngineCacheRoute } = await import("./routes/engine-cache.ts");
+
+    const cacheServer = createServer();
+    const cacheScope = Scope.makeUnsafe();
+    const cacheLayer = HttpRouter.serve(EngineCacheRoute).pipe(
+      Layer.provide(ObjectStorage.layerMemory().pipe(Layer.provide(NodeCrypto.layer))),
+      Layer.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({ ENGINE_PREWARM_SECRET: "prewarm-secret-123" }),
+        ),
+      ),
+      Layer.provide(NodeHttpServer.layer(() => cacheServer, { host: "127.0.0.1", port: 0 })),
+    );
+    await Effect.runPromise(Layer.buildWithScope(cacheLayer, cacheScope));
+    const cachePort = (cacheServer.address() as AddressInfo).port;
+    const cacheUrl = (path: string) => `http://127.0.0.1:${cachePort}${path}`;
+
+    try {
+      const unauthRes = await fetch(cacheUrl("/internal/engine/cache/upload-url"), {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer wrong-secret" },
+        body: JSON.stringify({ width: 840, height: 480 }),
+      });
+      assert.equal(unauthRes.status, 401);
+
+      const badBodyRes = await fetch(cacheUrl("/internal/engine/cache/upload-url"), {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer prewarm-secret-123",
+        },
+        body: JSON.stringify({ width: 10, height: 480 }),
+      });
+      assert.equal(badBodyRes.status, 400);
+
+      const okRes = await fetch(cacheUrl("/internal/engine/cache/upload-url"), {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer prewarm-secret-123",
+        },
+        body: JSON.stringify({ width: 840, height: 480 }),
+      });
+      assert.equal(okRes.status, 200);
+      const okJson = (await okRes.json()) as {
+        uploadUrl: string;
+        storageKey: string;
+        expiresInSeconds: number;
+      };
+      assert.equal(okJson.storageKey, "engine-cache/rtx5090/840x480.tar.zst");
+      assert.equal(okJson.expiresInSeconds, 1800);
+      assert.ok(okJson.uploadUrl.includes("engine-cache%2Frtx5090%2F840x480.tar.zst"));
+    } finally {
+      await Effect.runPromise(Scope.close(cacheScope, Exit.void));
+      await new Promise<void>((resolve) => cacheServer.close(() => resolve()));
+    }
+  });
 });

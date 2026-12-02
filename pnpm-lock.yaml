@@ -291,6 +291,9 @@ importers:
       '@base-ui/react':
         specifier: ^1.9.0
         version: 1.9.0(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
+      '@metamorph/av-sync':
+        specifier: workspace:*
+        version: link:../../packages/av-sync
       '@metamorph/shared':
         specifier: workspace:*
         version: link:../../packages/shared-ts
@@ -346,6 +349,19 @@ importers:
       typescript:
         specifier: ^7.0.2
         version: 7.0.2
+
+  packages/av-sync:
+    dependencies:
+      '@metamorph/shared':
+        specifier: workspace:*
+        version: link:../shared-ts
+      effect:
+        specifier: ^4.1.5
+        version: 4.1.5
+    devDependencies:
+      '@types/node':
+        specifier: ^26.6.6
+        version: 26.6.6
 
   packages/orchestrator:
     dependencies:

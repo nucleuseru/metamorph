@@ -1,6 +1,7 @@
 import {
   DeleteObjectCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   PutObjectCommand,
   S3Client,
 } from "@aws-sdk/client-s3";
@@ -34,6 +35,12 @@ interface SignedUrlInput {
   readonly expiresInSeconds?: number | undefined;
 }
 
+interface SignedUploadUrlInput {
+  readonly storageKey: string;
+  readonly contentType: string;
+  readonly expiresInSeconds?: number | undefined;
+}
+
 interface VerifyLocalSignedUrlInput {
   readonly assetId: string;
   readonly expires: number;
@@ -44,8 +51,10 @@ interface ObjectStorageShape {
   readonly backend: "s3" | "memory";
   readonly put: (input: PutObjectInput) => Effect.Effect<void, StorageError>;
   readonly get: (key: string) => Effect.Effect<StoredObject, StorageError>;
+  readonly exists: (key: string) => Effect.Effect<boolean, StorageError>;
   readonly delete: (key: string) => Effect.Effect<void, StorageError>;
   readonly getSignedDownloadUrl: (input: SignedUrlInput) => Effect.Effect<string, StorageError>;
+  readonly getSignedUploadUrl: (input: SignedUploadUrlInput) => Effect.Effect<string, StorageError>;
   readonly verifyLocalSignedUrl: (
     input: VerifyLocalSignedUrlInput,
   ) => Effect.Effect<boolean, StorageError>;
@@ -137,6 +146,7 @@ export class ObjectStorage extends Context.Service<ObjectStorage, ObjectStorageS
                 return Effect.succeed(item);
               }),
             ),
+          exists: (key) => Ref.get(store).pipe(Effect.map((map) => map.has(key))),
           delete: (key) =>
             Ref.update(store, (map) => {
               const next = new Map(map);
@@ -149,6 +159,13 @@ export class ObjectStorage extends Context.Service<ObjectStorage, ObjectStorageS
               const expires = Math.floor(nowMs / 1000) + (expiresInSeconds ?? 900);
               const sig = yield* signLocalDownload(mac, secret, assetId, expires);
               return `${baseUrl}/assets/${encodeURIComponent(assetId)}/content?expires=${expires}&sig=${sig}`;
+            }),
+          getSignedUploadUrl: ({ storageKey, expiresInSeconds }) =>
+            Effect.gen(function* () {
+              const nowMs = yield* Clock.currentTimeMillis;
+              const expires = Math.floor(nowMs / 1000) + (expiresInSeconds ?? 1800);
+              const sig = yield* signLocalDownload(mac, secret, storageKey, expires);
+              return `${baseUrl}/internal/engine/cache/upload?key=${encodeURIComponent(storageKey)}&expires=${expires}&sig=${sig}`;
             }),
           verifyLocalSignedUrl: ({ assetId, expires, sig }) =>
             verifyLocalDownload(mac, secret, assetId, expires, sig),
@@ -227,6 +244,26 @@ export class ObjectStorage extends Context.Service<ObjectStorage, ObjectStorageS
             catch: (cause) =>
               new StorageError({ message: `S3 GetObject failed for ${key}`, cause }),
           }),
+        exists: (key) =>
+          Effect.tryPromise({
+            try: async () => {
+              try {
+                await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
+                return true;
+              } catch (err) {
+                const meta = err as {
+                  readonly name?: string;
+                  readonly $metadata?: { readonly httpStatusCode?: number };
+                };
+                if (meta?.name === "NotFound" || meta?.$metadata?.httpStatusCode === 404) {
+                  return false;
+                }
+                throw err;
+              }
+            },
+            catch: (cause) =>
+              new StorageError({ message: `S3 HeadObject failed for ${key}`, cause }),
+          }),
         delete: (key) =>
           Effect.tryPromise({
             try: () =>
@@ -247,6 +284,21 @@ export class ObjectStorage extends Context.Service<ObjectStorage, ObjectStorageS
               }),
             catch: (cause) =>
               new StorageError({ message: `S3 presign failed for ${storageKey}`, cause }),
+          }),
+        getSignedUploadUrl: ({ storageKey, contentType, expiresInSeconds }) =>
+          Effect.tryPromise({
+            try: () =>
+              getSignedUrl(
+                client,
+                new PutObjectCommand({
+                  Bucket: bucket,
+                  Key: storageKey,
+                  ContentType: contentType,
+                }),
+                { expiresIn: expiresInSeconds ?? 1800 },
+              ),
+            catch: (cause) =>
+              new StorageError({ message: `S3 upload presign failed for ${storageKey}`, cause }),
           }),
         verifyLocalSignedUrl: () => Effect.succeed(false),
       });

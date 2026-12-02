@@ -16,6 +16,12 @@ export interface VastAiConfig {
   readonly maxPricePerHrUsd?: number | undefined;
   readonly minReliability?: number | undefined;
   readonly verifiedOnly?: boolean | undefined;
+  /** Minimum host download bandwidth in Mb/s (defaults: 1000 video, 500 voice). */
+  readonly minInetDownMbps?: number | undefined;
+  /** Minimum PCIe bandwidth in GB/s (defaults: 12 video, unset voice). */
+  readonly minPcieBwGbps?: number | undefined;
+  /** Minimum host system RAM in GiB (defaults: 48 video, 16 voice). */
+  readonly minCpuRamGb?: number | undefined;
   /** Optional HTTPS/WSS reverse proxy base URL if Vast instances sit behind a TLS gateway. */
   readonly tlsProxyBaseUrl?: string | undefined;
 }
@@ -130,7 +136,7 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
   const provision: GpuProvider["provision"] = Effect.fn("VastAiProvider.provision")(function* (
     request: ProvisionRequest,
   ) {
-    const searchQuery: Record<string, unknown> = {
+    const baseSearchQuery: Record<string, unknown> = {
       limit: 20,
       type: "on-demand",
       order: [["dph_total", "asc"]],
@@ -143,64 +149,95 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
       disk_space: { gte: request.hardware.diskGb },
       reliability: { gte: config.minReliability ?? 0.95 },
     };
+    if (request.hardware.gpuName) {
+      baseSearchQuery["gpu_name"] = { eq: request.hardware.gpuName };
+    }
     if (config.verifiedOnly ?? true) {
-      searchQuery["verified"] = { eq: true };
+      baseSearchQuery["verified"] = { eq: true };
     }
     if (config.maxPricePerHrUsd !== undefined) {
-      searchQuery["dph_total"] = { lte: config.maxPricePerHrUsd };
+      baseSearchQuery["dph_total"] = { lte: config.maxPricePerHrUsd };
     }
 
-    const searchResp = yield* HttpClientRequest.post("/bundles/").pipe(
-      HttpClientRequest.bodyJsonUnsafe(searchQuery),
-      client.execute,
-      Effect.mapError(
-        (cause) =>
-          new ProviderUnavailableError({
-            provider: "vastai",
-            message: `Vast.ai POST /bundles/ failed: ${cause.message}`,
-            retryable: true,
-            cause,
-          }),
-      ),
-    );
+    const strictSearchQuery: Record<string, unknown> = { ...baseSearchQuery };
+    const minInetDownMbps = config.minInetDownMbps ?? (request.hardware.enableVideo ? 1000 : 500);
+    const minPcieBwGbps = config.minPcieBwGbps ?? (request.hardware.enableVideo ? 12 : undefined);
+    const minCpuRamGb = config.minCpuRamGb ?? (request.hardware.enableVideo ? 48 : 16);
 
-    if (searchResp.status === 401 || searchResp.status === 403) {
-      return yield* new ProviderUnavailableError({
-        provider: "vastai",
-        message: `Vast.ai authentication failed with HTTP ${searchResp.status}`,
-        retryable: false,
-      });
+    let hasRelaxableFilters = false;
+    if (minInetDownMbps > 0) {
+      strictSearchQuery["inet_down"] = { gte: minInetDownMbps };
+      hasRelaxableFilters = true;
     }
-    if (searchResp.status < 200 || searchResp.status >= 300) {
-      return yield* new ProviderUnavailableError({
-        provider: "vastai",
-        message: `Vast.ai POST /bundles/ returned HTTP ${searchResp.status}`,
-        retryable: searchResp.status === 429 || searchResp.status >= 500,
-      });
+    if (minPcieBwGbps !== undefined && minPcieBwGbps > 0) {
+      strictSearchQuery["pcie_bw"] = { gte: minPcieBwGbps };
+      hasRelaxableFilters = true;
+    }
+    if (minCpuRamGb > 0) {
+      strictSearchQuery["cpu_ram"] = { gte: minCpuRamGb * 1024 };
+      hasRelaxableFilters = true;
     }
 
-    const searchJson = yield* searchResp.json.pipe(
-      Effect.mapError(
-        (cause) =>
-          new ProviderUnavailableError({
-            provider: "vastai",
-            message: `Invalid Vast.ai bundles JSON: ${cause.message}`,
-            retryable: true,
-            cause,
-          }),
-      ),
-    );
-    const searchData = yield* decodeVastSearch(searchJson).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ProviderUnavailableError({
-            provider: "vastai",
-            message: `Unexpected Vast.ai bundles schema: ${cause.message}`,
-            retryable: false,
-            cause,
-          }),
-      ),
-    );
+    const searchBundles = Effect.fn("VastAiProvider.searchBundles")(function* (
+      query: Record<string, unknown>,
+    ) {
+      const searchResp = yield* HttpClientRequest.post("/bundles/").pipe(
+        HttpClientRequest.bodyJsonUnsafe(query),
+        client.execute,
+        Effect.mapError(
+          (cause) =>
+            new ProviderUnavailableError({
+              provider: "vastai",
+              message: `Vast.ai POST /bundles/ failed: ${cause.message}`,
+              retryable: true,
+              cause,
+            }),
+        ),
+      );
+
+      if (searchResp.status === 401 || searchResp.status === 403) {
+        return yield* new ProviderUnavailableError({
+          provider: "vastai",
+          message: `Vast.ai authentication failed with HTTP ${searchResp.status}`,
+          retryable: false,
+        });
+      }
+      if (searchResp.status < 200 || searchResp.status >= 300) {
+        return yield* new ProviderUnavailableError({
+          provider: "vastai",
+          message: `Vast.ai POST /bundles/ returned HTTP ${searchResp.status}`,
+          retryable: searchResp.status === 429 || searchResp.status >= 500,
+        });
+      }
+
+      const searchJson = yield* searchResp.json.pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProviderUnavailableError({
+              provider: "vastai",
+              message: `Invalid Vast.ai bundles JSON: ${cause.message}`,
+              retryable: true,
+              cause,
+            }),
+        ),
+      );
+      return yield* decodeVastSearch(searchJson).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProviderUnavailableError({
+              provider: "vastai",
+              message: `Unexpected Vast.ai bundles schema: ${cause.message}`,
+              retryable: false,
+              cause,
+            }),
+        ),
+      );
+    });
+
+    let searchData = yield* searchBundles(strictSearchQuery);
+    if (searchData.offers.length === 0 && hasRelaxableFilters) {
+      searchData = yield* searchBundles(baseSearchQuery);
+    }
 
     if (searchData.offers.length === 0) {
       return yield* new NoCapacityError({

@@ -36,7 +36,7 @@ export interface ProvisionSessionInput {
   readonly initialRefAudioUrl?: string | null | undefined;
   readonly refImageAssetId?: string | null | undefined;
   readonly refAudioAssetId?: string | null | undefined;
-  readonly jwtPublicKeyPem: string;
+  readonly compileCacheUrl?: string | undefined;
   readonly providerOverride?: ProviderName | undefined;
   readonly gpuTypeOverride?: string | undefined;
   readonly imageOverride?: string | undefined;
@@ -390,7 +390,6 @@ export class EngineOrchestrator extends Context.Service<
           instanceId,
           userId: input.userId,
           hardware,
-          jwtPublicKeyPem: input.jwtPublicKeyPem,
           webhookUrl,
           webhookSecret,
           config,
@@ -399,6 +398,7 @@ export class EngineOrchestrator extends Context.Service<
           initialPrompt: input.initialPrompt ?? undefined,
           initialRefImageUrl: input.initialRefImageUrl ?? undefined,
           initialRefAudioUrl: input.initialRefAudioUrl ?? undefined,
+          compileCacheUrl: input.compileCacheUrl,
         });
 
         const preferredProvider = config.allowOverrides ? input.providerOverride : undefined;

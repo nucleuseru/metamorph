@@ -20,10 +20,11 @@ import type { SessionsGroup } from "../../api/sessions.ts";
 import { CurrentSession } from "../../middleware/auth.ts";
 import { PersonaRepository } from "../../repositories/index.ts";
 import { EngineTokenService } from "../../services/engine-tokens.ts";
+import { ObjectStorage } from "../../services/storage.ts";
 import type { SessionHelpers } from "./helpers.ts";
 
 export const makeSessionLifecycleHandlers = (
-  handlers: HttpApiBuilder.Handlers<never, typeof SessionsGroup.endpoints, never>,
+  handlers: HttpApiBuilder.Handlers<never, typeof SessionsGroup.endpoints>,
   helpers: SessionHelpers,
 ) =>
   Effect.gen(function* () {
@@ -31,6 +32,7 @@ export const makeSessionLifecycleHandlers = (
     const orchestrator = yield* EngineOrchestrator;
     const eventBus = yield* OrchestratorEventBus;
     const tokenService = yield* EngineTokenService;
+    const storage = yield* ObjectStorage;
     const personas = yield* PersonaRepository;
 
     const { resolveSignedAssetUrl, getOwnedSession, formatSession } = helpers;
@@ -87,18 +89,42 @@ export const makeSessionLifecycleHandlers = (
           const initialRefAudioUrl = hasVoice ? (payload.refAudioUrl ?? signedAudUrl) : null;
           const initialPrompt = hasVideo ? (payload.prompt ?? personaRecord?.prompt ?? null) : null;
 
+          const quality = payload.quality ?? "standard";
+          let compileCacheUrl: string | undefined;
+          if (hasVideo) {
+            const width = quality === "high" ? 1248 : 840;
+            const height = quality === "high" ? 720 : 480;
+            const cacheKey = `engine-cache/rtx5090/${width}x${height}.tar.zst`;
+            compileCacheUrl = yield* storage.exists(cacheKey).pipe(
+              Effect.flatMap((present) =>
+                present
+                  ? storage.getSignedDownloadUrl({
+                      assetId: cacheKey,
+                      storageKey: cacheKey,
+                      expiresInSeconds: 1800,
+                    })
+                  : Effect.undefined,
+              ),
+              Effect.catch((err) =>
+                Effect.logWarning(
+                  `Failed resolving RTX 5090 compile cache URL: ${err.message}`,
+                ).pipe(Effect.as(undefined)),
+              ),
+            );
+          }
+
           const record = yield* orchestrator
             .provisionSession({
               userId: user.id,
               modalities: resolvedModalities,
-              quality: payload.quality ?? "standard",
+              quality,
               personaId: personaRecord?.id ?? null,
               initialPrompt,
               initialRefImageUrl,
               initialRefAudioUrl,
               refImageAssetId,
               refAudioAssetId,
-              jwtPublicKeyPem: tokenService.publicKeyPem,
+              compileCacheUrl,
               providerOverride: payload.providerOverride,
               gpuTypeOverride: payload.gpuTypeOverride,
             })

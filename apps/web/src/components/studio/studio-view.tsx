@@ -46,12 +46,20 @@ import {
 import {
   RealtimeSessionClient,
   type EngineStreamPhase,
+  type RealtimeTelemetry,
   type VideoActivityState,
 } from "@/lib/media/session-engine-client";
 import { isWebCodecsH264Supported } from "@/lib/media/video-pipeline";
 
 import { StudioControls, type StudioConfigState } from "./studio-controls";
 import { StudioStage, type StudioViewLayout } from "./studio-stage";
+
+const AV_OFFSET_STORAGE_KEY = "metamorph:av-sync-offset-ms";
+
+function clampManualAvOffset(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(-250, Math.min(250, Math.round(value / 5) * 5));
+}
 
 const DEFAULT_CONFIG: StudioConfigState = {
   mode: "both",
@@ -137,6 +145,8 @@ export function StudioView() {
   const [micMuted, setMicMuted] = useState(false);
   const [camPaused, setCamPaused] = useState(false);
   const [monitorMuted, setMonitorMuted] = useState(true);
+  const [manualAvOffsetMs, setManualAvOffsetMs] = useState(0);
+  const [syncTelemetry, setSyncTelemetry] = useState<RealtimeTelemetry | null>(null);
   const [viewLayout, setViewLayout] = useState<StudioViewLayout>("pip");
   const [isRecordingOutput, setIsRecordingOutput] = useState(false);
   const [recordingDurationS, setRecordingDurationS] = useState(0);
@@ -182,6 +192,7 @@ export function StudioView() {
     micMuted,
     camPaused,
     monitorMuted,
+    manualAvOffsetMs,
     selectedMicId,
     selectedSpeakerId,
   });
@@ -189,12 +200,28 @@ export function StudioView() {
     micMuted,
     camPaused,
     monitorMuted,
+    manualAvOffsetMs,
     selectedMicId,
     selectedSpeakerId,
   };
 
   const patchConfig = useCallback((patch: Partial<StudioConfigState>) => {
     setConfig((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  // Hydrate persisted manual A/V sync offset on mount
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(AV_OFFSET_STORAGE_KEY);
+      if (raw !== null) {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed)) {
+          setManualAvOffsetMs(clampManualAvOffset(parsed));
+        }
+      }
+    } catch {
+      // ignore unavailable storage
+    }
   }, []);
 
   // Enumerate connected media devices on mount
@@ -369,12 +396,15 @@ export function StudioView() {
         setStreamPhase(phase);
         if (phase === "streaming") {
           setErrorBanner(null);
+        } else if (phase === "disconnected" || phase === "error") {
+          setSyncTelemetry(null);
         }
       },
       onVideoActivityChange: (activity, reason) => {
         setVideoActivity(activity);
         setVideoActivityReason(reason ?? null);
       },
+      onTelemetry: setSyncTelemetry,
       onInputLevel: setInputLevel,
       onOutputLevel: setOutputLevel,
       onSpeechActive: setSpeechActive,
@@ -384,6 +414,7 @@ export function StudioView() {
         ),
       onStopped: (reason) => {
         engineClientRef.current = null;
+        setSyncTelemetry(null);
         if (!reason || reason === "Session stopped") {
           setStreamPhase("disconnected");
         }
@@ -401,6 +432,7 @@ export function StudioView() {
         micMuted: m.micMuted,
         camPaused: m.camPaused,
         monitorMuted: m.monitorMuted,
+        manualAvOffsetMs: m.manualAvOffsetMs,
         preferredVideoCodec,
         initialOverrides: {
           prompt: session.modalities.includes("video") ? c.prompt.trim() || null : null,
@@ -408,6 +440,7 @@ export function StudioView() {
       });
     } catch (err) {
       engineClientRef.current = null;
+      setSyncTelemetry(null);
       setStreamPhase("error");
       setErrorBanner(
         formatFriendlyError(err, "Could not connect to your live studio. Please try again."),
@@ -423,6 +456,7 @@ export function StudioView() {
       autoConnectedSessionIdRef.current = null;
       setSessionStatus(null);
       setStreamPhase("disconnected");
+      setSyncTelemetry(null);
       setVideoActivity(null);
       setVideoActivityReason(null);
       stopOutputRecordingCleanup();
@@ -574,6 +608,7 @@ export function StudioView() {
     if (!activeSession) return;
     setErrorBanner(null);
     setNoticeBanner(null);
+    setSyncTelemetry(null);
     stopOutputRecordingCleanup();
     engineClientRef.current?.stop();
     engineClientRef.current = null;
@@ -874,6 +909,17 @@ export function StudioView() {
     }
   }
 
+  function handleManualAvOffsetChange(nextOffset: number) {
+    const clamped = clampManualAvOffset(nextOffset);
+    setManualAvOffsetMs(clamped);
+    engineClientRef.current?.setManualAvOffsetMs(clamped);
+    try {
+      window.localStorage.setItem(AV_OFFSET_STORAGE_KEY, String(clamped));
+    } catch {
+      // ignore unavailable storage
+    }
+  }
+
   function handleOpenSaveCharacter() {
     const modalities = modalitiesFromMode(config.mode);
     setCharacterDraft({
@@ -929,6 +975,8 @@ export function StudioView() {
           selectedCameraId={selectedCameraId}
           selectedMicId={selectedMicId}
           selectedSpeakerId={selectedSpeakerId}
+          syncTelemetry={syncTelemetry}
+          manualAvOffsetMs={manualAvOffsetMs}
           isStarting={createSessionMutation.isPending}
           isStopping={stopSessionMutation.isPending}
           canGoLive={canGoLive}
@@ -960,6 +1008,7 @@ export function StudioView() {
             setSelectedSpeakerId(id);
             void engineClientRef.current?.setSpeakerDevice(id);
           }}
+          onManualAvOffsetChange={handleManualAvOffsetChange}
           onStartSession={() => void handleStartSession()}
           onStopSession={() => void handleStopSession()}
         />

@@ -1,4 +1,6 @@
-import { AudioCodec, type AudioCodec as AudioCodecType } from "@metamorph/shared";
+import { makeAVSyncEngine, type AVSyncEngine } from "@metamorph/av-sync";
+import { AudioCaptureClock, SyncedAudioPlayer } from "@metamorph/av-sync/web";
+import { FrameFlags, type AudioCodec as AudioCodecType } from "@metamorph/shared";
 
 const CAPTURE_WORKLET_SOURCE = `
 class MetamorphCaptureProcessor extends AudioWorkletProcessor {
@@ -9,6 +11,7 @@ class MetamorphCaptureProcessor extends AudioWorkletProcessor {
     this.chunkSamples = opts.chunkSamples || Math.round(this.targetSampleRate * 0.04);
     this.buffer = new Float32Array(this.chunkSamples);
     this.writeIndex = 0;
+    this.capturedSamples = 0;
     this.resamplePos = 0;
     this.prevSample = 0;
     this.filtered = new Float32Array(128);
@@ -81,7 +84,9 @@ class MetamorphCaptureProcessor extends AudioWorkletProcessor {
           pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
         }
         const rms = Math.sqrt(sumSq / this.chunkSamples);
-        this.port.postMessage({ pcmBuffer: pcm.buffer, rms }, [pcm.buffer]);
+        const chunkStartSample = this.capturedSamples;
+        this.capturedSamples += this.chunkSamples;
+        this.port.postMessage({ pcmBuffer: pcm.buffer, rms, chunkStartSample }, [pcm.buffer]);
         this.writeIndex = 0;
       }
       this.resamplePos += ratio;
@@ -94,186 +99,11 @@ class MetamorphCaptureProcessor extends AudioWorkletProcessor {
 registerProcessor("metamorph-capture-processor", MetamorphCaptureProcessor);
 `;
 
-const PLAYBACK_WORKLET_SOURCE = `
-class MetamorphPlaybackProcessor extends AudioWorkletProcessor {
-  constructor(options) {
-    super();
-    const opts = options.processorOptions || {};
-    this.capacity = Math.round(sampleRate * 4);
-    this.ring = new Float32Array(this.capacity);
-    this.readPtr = 0;
-    this.writePtr = 0;
-    this.available = 0;
-    this.priming = true;
-    this.muted = false;
-    this.levelCounter = 0;
-    this.levelSum = 0;
-
-    this.trimFadeSamples = Math.max(1, Math.round(sampleRate * 0.01));
-    this.edgeFadeSamples = Math.max(1, Math.round(sampleRate * 0.005));
-    this.fadeInRemaining = 0;
-    this.underrunDecayRemaining = 0;
-    this.lastOutputSample = 0;
-
-    this.configureBuffer(opts.blockTimeS || 0.4);
-
-    this.port.onmessage = (ev) => {
-      const data = ev.data;
-      if (data.type === "mute") {
-        this.muted = Boolean(data.muted);
-        return;
-      }
-      if (data.type === "configure") {
-        this.configureBuffer(data.blockTimeS);
-        return;
-      }
-      if (data.type === "clear") {
-        this.readPtr = 0;
-        this.writePtr = 0;
-        this.available = 0;
-        this.priming = true;
-        this.fadeInRemaining = 0;
-        this.underrunDecayRemaining = 0;
-        this.lastOutputSample = 0;
-        return;
-      }
-      if (data.type === "samples" && data.samples) {
-        const samples = data.samples;
-        for (let i = 0; i < samples.length; i++) {
-          if (this.available >= this.capacity) {
-            this.readPtr = (this.readPtr + 1) % this.capacity;
-            this.available--;
-          }
-          this.ring[this.writePtr] = samples[i];
-          this.writePtr = (this.writePtr + 1) % this.capacity;
-          this.available++;
-        }
-        if (this.priming && this.available >= this.primeSamples) {
-          this.priming = false;
-          this.fadeInRemaining = this.edgeFadeSamples;
-          this.underrunDecayRemaining = 0;
-        }
-        // Adaptive drift cap sized well above block duration; crossfade on trim to avoid clicks.
-        if (this.available > this.maxBufferSamples) {
-          const drop = this.available - this.trimTargetSamples;
-          const oldReadPtr = this.readPtr;
-          const newReadPtr = (this.readPtr + drop) % this.capacity;
-          if (!this.priming) {
-            const fadeLen = Math.min(this.trimFadeSamples, this.trimTargetSamples, drop);
-            for (let i = 0; i < fadeLen; i++) {
-              const alpha = i / fadeLen;
-              const oldIdx = (oldReadPtr + i) % this.capacity;
-              const newIdx = (newReadPtr + i) % this.capacity;
-              this.ring[newIdx] = this.ring[oldIdx] * (1 - alpha) + this.ring[newIdx] * alpha;
-            }
-          }
-          this.readPtr = newReadPtr;
-          this.available -= drop;
-        }
-      }
-    };
-  }
-
-  configureBuffer(blockTimeS) {
-    const safeBlockS =
-      typeof blockTimeS === "number" && Number.isFinite(blockTimeS) && blockTimeS > 0.02
-        ? blockTimeS
-        : 0.4;
-    // Hold ~1 block of jitter cushion before un-priming (capped at 500ms for large blocks)
-    // and never trigger drift trimming until >4.5 blocks have accumulated.
-    this.primeSamples = Math.round(sampleRate * Math.min(0.5, Math.max(0.16, safeBlockS * 1.15)));
-    this.trimTargetSamples = Math.round(sampleRate * Math.max(0.32, safeBlockS * 1.5));
-    this.maxBufferSamples = Math.round(sampleRate * Math.max(1.0, safeBlockS * 4.5));
-
-    const minCapacity = Math.max(Math.round(sampleRate * 4), this.maxBufferSamples * 2);
-    if (minCapacity > this.capacity) {
-      const nextRing = new Float32Array(minCapacity);
-      for (let i = 0; i < this.available; i++) {
-        nextRing[i] = this.ring[(this.readPtr + i) % this.capacity];
-      }
-      this.ring = nextRing;
-      this.capacity = minCapacity;
-      this.readPtr = 0;
-      this.writePtr = this.available % this.capacity;
-    }
-  }
-
-  process(_inputs, outputs) {
-    const monitorOut = outputs[0];
-    const recordOut = outputs[1];
-    if (!monitorOut || !monitorOut[0]) return true;
-    const channel = monitorOut[0];
-    const recChannel = recordOut && recordOut[0] ? recordOut[0] : null;
-
-    if (this.priming) {
-      for (let i = 0; i < channel.length; i++) {
-        let sample = 0;
-        if (this.underrunDecayRemaining > 0) {
-          this.underrunDecayRemaining--;
-          sample = this.lastOutputSample * (this.underrunDecayRemaining / this.edgeFadeSamples);
-        }
-        channel[i] = this.muted ? 0 : sample;
-        if (recChannel) recChannel[i] = sample;
-      }
-      if (this.underrunDecayRemaining === 0) {
-        this.lastOutputSample = 0;
-      }
-    } else {
-      for (let i = 0; i < channel.length; i++) {
-        let sample = 0;
-        if (this.available > 0) {
-          sample = this.ring[this.readPtr];
-          this.readPtr = (this.readPtr + 1) % this.capacity;
-          this.available--;
-          if (this.fadeInRemaining > 0) {
-            const gain = 1 - this.fadeInRemaining / this.edgeFadeSamples;
-            sample *= gain;
-            this.fadeInRemaining--;
-          }
-          this.lastOutputSample = sample;
-        } else {
-          if (!this.priming) {
-            this.priming = true;
-            this.underrunDecayRemaining =
-              Math.abs(this.lastOutputSample) > 1e-5 ? this.edgeFadeSamples : 0;
-          }
-          if (this.underrunDecayRemaining > 0) {
-            this.underrunDecayRemaining--;
-            sample = this.lastOutputSample * (this.underrunDecayRemaining / this.edgeFadeSamples);
-          } else {
-            this.lastOutputSample = 0;
-          }
-        }
-        this.levelSum += sample * sample;
-        this.levelCounter++;
-        channel[i] = this.muted ? 0 : sample;
-        if (recChannel) {
-          recChannel[i] = sample;
-        }
-      }
-    }
-
-    for (let c = 1; c < monitorOut.length; c++) {
-      monitorOut[c].set(channel);
-    }
-
-    if (this.levelCounter >= 1024) {
-      const rms = Math.sqrt(this.levelSum / this.levelCounter);
-      this.port.postMessage({ type: "level", rms });
-      this.levelCounter = 0;
-      this.levelSum = 0;
-    }
-
-    return true;
-  }
-}
-registerProcessor("metamorph-playback-processor", MetamorphPlaybackProcessor);
-`;
-
 const MUTE_FLUSH_TAIL_CHUNKS = 5; // ~200ms at 40ms/chunk
 const CHUNK_DURATION_S = 0.04;
 
 export interface AudioPipelineCallbacks {
+  syncEngine?: AVSyncEngine<Uint8Array>;
   onCapturedChunk: (pcmBytes: Uint8Array, ptsUs: bigint, rms: number, isSilence: boolean) => void;
   onInputLevel?: (rms: number) => void;
   onOutputLevel?: (rms: number) => void;
@@ -281,13 +111,11 @@ export interface AudioPipelineCallbacks {
 
 export class AudioPipeline {
   private captureCtx: AudioContext | null = null;
-  private playbackCtx: AudioContext | null = null;
   private captureWorkletUrl: string | null = null;
-  private playbackWorkletUrl: string | null = null;
   private captureNode: AudioWorkletNode | null = null;
   private captureSource: MediaStreamAudioSourceNode | null = null;
-  private playbackNode: AudioWorkletNode | null = null;
-  private recordDest: MediaStreamAudioDestinationNode | null = null;
+  private captureClock: AudioCaptureClock | null = null;
+  private player: SyncedAudioPlayer | null = null;
   private micStream: MediaStream | null = null;
   private micMuted = false;
   private muteFlushRemaining = 0;
@@ -296,11 +124,12 @@ export class AudioPipeline {
   private outputSampleRate = 22050;
   private blockTimeS = 0.4;
   private chunkSamples = 882;
-  private outputResampler: StreamingResampler | null = null;
-  private callbacks: AudioPipelineCallbacks;
+  private readonly syncEngine: AVSyncEngine<Uint8Array>;
+  private readonly callbacks: AudioPipelineCallbacks;
 
   constructor(callbacks: AudioPipelineCallbacks) {
     this.callbacks = callbacks;
+    this.syncEngine = callbacks.syncEngine ?? makeAVSyncEngine<Uint8Array>();
   }
 
   async start(options: {
@@ -324,11 +153,20 @@ export class AudioPipeline {
     this.micMuted = options.micMuted ?? false;
     this.muteFlushRemaining = 0;
     this.monitorMuted = options.monitorMuted ?? true;
-    this.outputResampler = null;
+
+    this.player = new SyncedAudioPlayer({
+      syncEngine: this.syncEngine as AVSyncEngine<unknown>,
+      onOutputLevel: this.callbacks.onOutputLevel,
+    });
 
     await Promise.all([
       this.startCapture(options.micDeviceId),
-      this.startPlayback(options.speakerDeviceId),
+      this.player.start({
+        outputSampleRate: this.outputSampleRate,
+        blockTimeS: this.blockTimeS,
+        speakerDeviceId: options.speakerDeviceId,
+        monitorMuted: this.monitorMuted,
+      }),
     ]);
   }
 
@@ -352,6 +190,17 @@ export class AudioPipeline {
       await this.captureCtx.resume();
     }
 
+    const baseLatencyMs =
+      typeof this.captureCtx.baseLatency === "number" &&
+      Number.isFinite(this.captureCtx.baseLatency)
+        ? this.captureCtx.baseLatency * 1_000
+        : 0;
+    this.captureClock = new AudioCaptureClock({
+      targetSampleRate: this.inputSampleRate,
+      chunkSamples: this.chunkSamples,
+      baseLatencyMs,
+    });
+
     const blob = new Blob([CAPTURE_WORKLET_SOURCE], { type: "application/javascript" });
     this.captureWorkletUrl = URL.createObjectURL(blob);
     await this.captureCtx.audioWorklet.addModule(this.captureWorkletUrl);
@@ -364,10 +213,15 @@ export class AudioPipeline {
       },
     });
 
-    const chunkDurationMs = CHUNK_DURATION_S * 1000;
     this.captureNode.port.addEventListener("message", (ev) => {
-      const { pcmBuffer, rms } = ev.data as { pcmBuffer: ArrayBuffer; rms: number };
-      const ptsUs = BigInt(Math.max(0, Math.round((performance.now() - chunkDurationMs) * 1000)));
+      const { pcmBuffer, rms, chunkStartSample } = ev.data as {
+        pcmBuffer: ArrayBuffer;
+        rms: number;
+        chunkStartSample?: number;
+      };
+      const ptsUs =
+        this.captureClock?.nextChunkPtsUs(chunkStartSample) ??
+        BigInt(Math.max(0, Math.round(performance.now() * 1_000)));
 
       if (this.micMuted) {
         this.callbacks.onInputLevel?.(0);
@@ -388,98 +242,23 @@ export class AudioPipeline {
     this.captureSource.connect(this.captureNode);
   }
 
-  private async startPlayback(speakerDeviceId?: string): Promise<void> {
-    this.playbackCtx = new AudioContext();
-    if (this.playbackCtx.state === "suspended") {
-      await this.playbackCtx.resume();
-    }
-
-    if (
-      speakerDeviceId &&
-      "setSinkId" in this.playbackCtx &&
-      typeof (this.playbackCtx as AudioContext & { setSinkId: (id: string) => Promise<void> })
-        .setSinkId === "function"
-    ) {
-      try {
-        await (
-          this.playbackCtx as AudioContext & { setSinkId: (id: string) => Promise<void> }
-        ).setSinkId(speakerDeviceId);
-      } catch {
-        // ignore unsupported sinkId
-      }
-    }
-
-    const blob = new Blob([PLAYBACK_WORKLET_SOURCE], { type: "application/javascript" });
-    this.playbackWorkletUrl = URL.createObjectURL(blob);
-    await this.playbackCtx.audioWorklet.addModule(this.playbackWorkletUrl);
-
-    this.playbackNode = new AudioWorkletNode(this.playbackCtx, "metamorph-playback-processor", {
-      numberOfInputs: 0,
-      numberOfOutputs: 2,
-      outputChannelCount: [1, 1],
-      processorOptions: {
-        blockTimeS: this.blockTimeS,
-      },
-    });
-    this.outputResampler = new StreamingResampler(
-      this.outputSampleRate,
-      this.playbackCtx.sampleRate,
-    );
-    this.playbackNode.port.postMessage({ type: "mute", muted: this.monitorMuted }, []);
-    this.playbackNode.port.addEventListener("message", (ev) => {
-      const data = ev.data as { type: string; rms?: number };
-      if (data.type === "level" && typeof data.rms === "number") {
-        this.callbacks.onOutputLevel?.(Math.min(1, data.rms * 4));
-      }
-    });
-    this.playbackNode.port.start();
-
-    this.playbackNode.connect(this.playbackCtx.destination, 0);
-    this.recordDest = this.playbackCtx.createMediaStreamDestination();
-    this.playbackNode.connect(this.recordDest, 1);
-  }
-
-  enqueueOutput(payload: Uint8Array, codec: AudioCodecType): void {
-    if (!this.playbackNode || !this.playbackCtx || payload.byteLength === 0) return;
-
-    let floatSamples: Float32Array;
-    if (codec === AudioCodec.PCM_F32LE) {
-      const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-      const count = Math.floor(payload.byteLength / 4);
-      floatSamples = new Float32Array(count);
-      for (let i = 0; i < count; i++) {
-        floatSamples[i] = view.getFloat32(i * 4, true);
-      }
-    } else {
-      const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-      const count = Math.floor(payload.byteLength / 2);
-      floatSamples = new Float32Array(count);
-      for (let i = 0; i < count; i++) {
-        floatSamples[i] = view.getInt16(i * 2, true) / 32768;
-      }
-    }
-
-    const targetRate = this.playbackCtx.sampleRate;
-    if (
-      !this.outputResampler ||
-      this.outputResampler.fromRate !== this.outputSampleRate ||
-      this.outputResampler.toRate !== targetRate
-    ) {
-      this.outputResampler = new StreamingResampler(this.outputSampleRate, targetRate);
-    }
-    const resampled = this.outputResampler.process(floatSamples);
-    if (resampled.length === 0) return;
-    this.playbackNode.port.postMessage({ type: "samples", samples: resampled }, [resampled.buffer]);
+  enqueueOutput(
+    payload: Uint8Array,
+    codec: AudioCodecType,
+    ptsUs: bigint,
+    flags: number = FrameFlags.NONE,
+  ): void {
+    this.player?.enqueue(payload, codec, ptsUs, flags);
   }
 
   setBlockTimeS(blockTimeS: number): void {
     if (!Number.isFinite(blockTimeS) || blockTimeS <= 0.02) return;
     this.blockTimeS = blockTimeS;
-    this.playbackNode?.port.postMessage({ type: "configure", blockTimeS }, []);
+    this.player?.setBlockTimeS(blockTimeS);
   }
 
   getOutputMediaStream(): MediaStream | null {
-    return this.recordDest?.stream ?? null;
+    return this.player?.getOutputMediaStream() ?? null;
   }
 
   setMicMuted(muted: boolean): void {
@@ -493,7 +272,7 @@ export class AudioPipeline {
 
   setMonitorMuted(muted: boolean): void {
     this.monitorMuted = muted;
-    this.playbackNode?.port.postMessage({ type: "mute", muted }, []);
+    this.player?.setMonitorMuted(muted);
   }
 
   async setMicDevice(micDeviceId?: string): Promise<void> {
@@ -520,21 +299,16 @@ export class AudioPipeline {
       for (const t of this.micStream.getTracks()) t.stop();
     }
     this.micStream = nextStream;
+    this.captureClock?.reset(false);
+    if (typeof this.captureCtx.baseLatency === "number") {
+      this.captureClock?.setBaseLatencyMs(this.captureCtx.baseLatency * 1_000);
+    }
     this.captureSource = this.captureCtx.createMediaStreamSource(nextStream);
     this.captureSource.connect(this.captureNode);
   }
 
   async setSpeakerDevice(deviceId: string): Promise<void> {
-    if (
-      this.playbackCtx &&
-      "setSinkId" in this.playbackCtx &&
-      typeof (this.playbackCtx as AudioContext & { setSinkId: (id: string) => Promise<void> })
-        .setSinkId === "function"
-    ) {
-      await (
-        this.playbackCtx as AudioContext & { setSinkId: (id: string) => Promise<void> }
-      ).setSinkId(deviceId);
-    }
+    await this.player?.setSpeakerDevice(deviceId);
   }
 
   stop(): void {
@@ -546,21 +320,9 @@ export class AudioPipeline {
       this.captureNode.disconnect();
       this.captureNode = null;
     }
-    if (this.playbackNode) {
-      this.playbackNode.disconnect();
-      this.playbackNode = null;
-    }
-    if (this.recordDest) {
-      this.recordDest.disconnect();
-      this.recordDest = null;
-    }
     if (this.captureCtx) {
       void this.captureCtx.close().catch(() => {});
       this.captureCtx = null;
-    }
-    if (this.playbackCtx) {
-      void this.playbackCtx.close().catch(() => {});
-      this.playbackCtx = null;
     }
     if (this.micStream) {
       for (const t of this.micStream.getTracks()) t.stop();
@@ -570,95 +332,9 @@ export class AudioPipeline {
       URL.revokeObjectURL(this.captureWorkletUrl);
       this.captureWorkletUrl = null;
     }
-    if (this.playbackWorkletUrl) {
-      URL.revokeObjectURL(this.playbackWorkletUrl);
-      this.playbackWorkletUrl = null;
-    }
-    this.outputResampler = null;
-  }
-}
-
-/**
- * Stateful Catmull-Rom cubic streaming resampler that preserves phase and
- * boundary sample history across consecutive WebSocket audio blocks.
- */
-class StreamingResampler {
-  readonly fromRate: number;
-  readonly toRate: number;
-  private readonly ratio: number;
-  private h0 = 0;
-  private h1 = 0;
-  private h2 = 0;
-  private pos = 0;
-  private initialized = false;
-
-  constructor(fromRate: number, toRate: number) {
-    this.fromRate = fromRate;
-    this.toRate = toRate;
-    this.ratio = fromRate / toRate;
-  }
-
-  process(input: Float32Array): Float32Array {
-    const n = input.length;
-    if (n === 0) {
-      return new Float32Array(0);
-    }
-    if (this.fromRate === this.toRate) {
-      return new Float32Array(input);
-    }
-
-    if (!this.initialized) {
-      const first = input[0] ?? 0;
-      this.h0 = first;
-      this.h1 = first;
-      this.h2 = first;
-      this.pos = 3.0;
-      this.initialized = true;
-    }
-
-    const h0 = this.h0;
-    const h1 = this.h1;
-    const h2 = this.h2;
-    const ratio = this.ratio;
-    const limit = n + 1;
-
-    const estOut = Math.max(0, Math.ceil((limit - this.pos) / ratio) + 1);
-    const out = new Float32Array(estOut);
-    let outIdx = 0;
-    let pos = this.pos;
-
-    const getSample = (index: number): number => {
-      if (index <= 0) return h0;
-      if (index === 1) return h1;
-      if (index === 2) return h2;
-      return input[index - 3] ?? 0;
-    };
-
-    while (pos < limit) {
-      const idx = Math.floor(pos);
-      const t = pos - idx;
-      const y0 = getSample(idx - 1);
-      const y1 = getSample(idx);
-      const y2 = getSample(idx + 1);
-      const y3 = getSample(idx + 2);
-
-      const a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
-      const a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
-      const a2 = -0.5 * y0 + 0.5 * y2;
-      const a3 = y1;
-      const sample = ((a0 * t + a1) * t + a2) * t + a3;
-
-      if (outIdx < out.length) {
-        out[outIdx++] = sample;
-      }
-      pos += ratio;
-    }
-
-    this.h0 = getSample(n);
-    this.h1 = getSample(n + 1);
-    this.h2 = getSample(n + 2);
-    this.pos = pos - n;
-
-    return outIdx === out.length ? out : out.slice(0, outIdx);
+    this.captureClock?.reset(true);
+    this.captureClock = null;
+    this.player?.stop();
+    this.player = null;
   }
 }

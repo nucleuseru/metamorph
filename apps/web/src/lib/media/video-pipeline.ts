@@ -1,3 +1,5 @@
+import { makeAVSyncEngine, type AVSyncEngine } from "@metamorph/av-sync";
+import { SyncedVideoPresenter, VideoCaptureClock } from "@metamorph/av-sync/web";
 import { FrameFlags, VideoCodec, type VideoCodec as VideoCodecType } from "@metamorph/shared";
 
 export async function isWebCodecsH264Supported(): Promise<boolean> {
@@ -53,30 +55,10 @@ function drawVideoCover(
   ctx.drawImage(videoEl, sx, sy, sw, sh, 0, 0, targetW, targetH);
 }
 
-function isAnnexBKeyframe(payload: Uint8Array): boolean {
-  for (let i = 0; i < payload.byteLength - 4; i++) {
-    if (payload[i] === 0 && payload[i + 1] === 0) {
-      let headerIdx = -1;
-      if (payload[i + 2] === 1) {
-        headerIdx = i + 3;
-      } else if (payload[i + 2] === 0 && payload[i + 3] === 1 && i + 4 < payload.byteLength) {
-        headerIdx = i + 4;
-      }
-      if (headerIdx !== -1 && headerIdx < payload.byteLength) {
-        const nalType = (payload[headerIdx] ?? 0) & 0x1f;
-        if (nalType === 5 || nalType === 7) {
-          return true;
-        }
-      }
-    }
-  }
-  return false;
-}
-
 const VIDEO_CAPTURE_BACKPRESSURE_BYTES = 192 * 1024;
-const MAX_MJPEG_RENDER_QUEUE = 12;
 
 export interface VideoPipelineCallbacks {
+  syncEngine?: AVSyncEngine<Uint8Array>;
   onEncodedFrame: (bytes: Uint8Array, codec: VideoCodecType, ptsUs: bigint, flags: number) => void;
   onDecodedFrame?: () => void;
   getBufferedBytes?: () => number;
@@ -85,18 +67,13 @@ export interface VideoPipelineCallbacks {
 export class VideoPipeline {
   private captureTimer: number | null = null;
   private backpressureResetTimer: number | null = null;
-  private renderRafId: number | null = null;
-  private lastMjpegRenderMs = 0;
-  private mjpegRenderInFlight = false;
-  private mjpegRenderQueue: Array<{ payload: Uint8Array; ptsUs: bigint }> = [];
   private captureCanvas: HTMLCanvasElement | null = null;
   private captureCtx: CanvasRenderingContext2D | null = null;
-  private renderCanvas: HTMLCanvasElement | null = null;
-  private renderCtx: CanvasRenderingContext2D | null = null;
   private videoEl: HTMLVideoElement | null = null;
   private encoder: VideoEncoder | null = null;
-  private decoder: VideoDecoder | null = null;
-  private awaitingKeyframe = true;
+  private presenter: SyncedVideoPresenter | null = null;
+  private readonly captureClock = new VideoCaptureClock();
+  private readonly syncEngine: AVSyncEngine<Uint8Array>;
   private forceNextKeyframe = false;
   private encodingInFlight = false;
   private paused = false;
@@ -108,10 +85,11 @@ export class VideoPipeline {
   private effectiveFps = 24;
   private jpegQuality = 0.58;
   private frameCounter = 0;
-  private callbacks: VideoPipelineCallbacks;
+  private readonly callbacks: VideoPipelineCallbacks;
 
   constructor(callbacks: VideoPipelineCallbacks) {
     this.callbacks = callbacks;
+    this.syncEngine = callbacks.syncEngine ?? makeAVSyncEngine<Uint8Array>();
   }
 
   async start(options: {
@@ -126,10 +104,8 @@ export class VideoPipeline {
     paused?: boolean;
   }): Promise<void> {
     this.videoEl = options.videoEl;
-    this.renderCanvas = options.renderCanvas;
-    this.renderCanvas.width = options.width;
-    this.renderCanvas.height = options.height;
-    this.renderCtx = this.renderCanvas.getContext("2d");
+    options.renderCanvas.width = options.width;
+    options.renderCanvas.height = options.height;
 
     this.width = options.width;
     this.height = options.height;
@@ -140,25 +116,28 @@ export class VideoPipeline {
     this.jpegQuality = Math.max(0.4, Math.min(0.9, options.captureQuality ?? 0.58));
     this.paused = options.paused ?? false;
     this.frameCounter = 0;
-    this.awaitingKeyframe = true;
     this.forceNextKeyframe = false;
-    this.mjpegRenderQueue = [];
-    this.mjpegRenderInFlight = false;
-    this.lastMjpegRenderMs = 0;
 
     this.captureCanvas = document.createElement("canvas");
     this.captureCanvas.width = this.width;
     this.captureCanvas.height = this.height;
     this.captureCtx = this.captureCanvas.getContext("2d");
 
+    this.captureClock.reset(true);
+    this.captureClock.attach(options.videoEl);
+
     if (this.inputCodec === VideoCodec.H264_ANNEXB) {
       this.setupH264Encoder();
     }
-    if (this.outputCodec === VideoCodec.H264_ANNEXB) {
-      this.setupH264Decoder();
-    } else {
-      this.startRenderPacer();
-    }
+
+    this.presenter = new SyncedVideoPresenter({
+      syncEngine: this.syncEngine,
+      renderCanvas: options.renderCanvas,
+      outputCodec: this.outputCodec,
+      onDecodedFrame: this.callbacks.onDecodedFrame,
+      onKeyframeNeeded: () => this.requestKeyframe(),
+    });
+    this.presenter.start();
 
     this.restartCaptureTimer();
   }
@@ -198,38 +177,8 @@ export class VideoPipeline {
     });
   }
 
-  private setupH264Decoder(): void {
-    this.awaitingKeyframe = true;
-    this.decoder = new VideoDecoder({
-      output: (frame) => {
-        if (this.renderCtx && this.renderCanvas) {
-          this.renderCtx.drawImage(frame, 0, 0, this.renderCanvas.width, this.renderCanvas.height);
-          this.callbacks.onDecodedFrame?.();
-        }
-        frame.close();
-      },
-      error: (err) => {
-        console.error("VideoDecoder error:", err);
-        this.resetDecoder();
-      },
-    });
-    this.decoder.configure({
-      codec: "avc1.42001f",
-      optimizeForLatency: true,
-    });
-  }
-
   resetDecoder(): void {
-    if (this.outputCodec !== VideoCodec.H264_ANNEXB) return;
-    if (this.decoder) {
-      try {
-        this.decoder.close();
-      } catch {
-        // ignore
-      }
-      this.decoder = null;
-    }
-    this.setupH264Decoder();
+    this.presenter?.resetDecoder();
   }
 
   requestKeyframe(): void {
@@ -274,7 +223,7 @@ export class VideoPipeline {
 
     this.encodingInFlight = true;
     try {
-      const ptsUs = BigInt(Math.round(performance.now() * 1000));
+      const ptsUs = this.captureClock.samplePtsUs();
       drawVideoCover(this.captureCtx, this.videoEl, this.width, this.height);
 
       if (this.inputCodec === VideoCodec.H264_ANNEXB && this.encoder) {
@@ -301,78 +250,14 @@ export class VideoPipeline {
     }
   }
 
-  private startRenderPacer(): void {
-    if (this.renderRafId !== null) return;
-    const step = (nowMs: number) => {
-      this.renderRafId = window.requestAnimationFrame(step);
-      if (this.mjpegRenderInFlight || this.mjpegRenderQueue.length === 0) return;
-      const baseInterval = 1000 / Math.max(1, this.baseFps);
-      const targetInterval = this.mjpegRenderQueue.length > 6 ? baseInterval * 0.8 : baseInterval;
-      if (this.lastMjpegRenderMs > 0 && nowMs - this.lastMjpegRenderMs < targetInterval) {
-        return;
-      }
-      const next = this.mjpegRenderQueue.shift();
-      if (!next || !this.renderCtx || !this.renderCanvas) return;
-      this.lastMjpegRenderMs = nowMs;
-      this.mjpegRenderInFlight = true;
-      const blob = new Blob([next.payload as Uint8Array<ArrayBuffer>], { type: "image/jpeg" });
-      void createImageBitmap(blob)
-        .then((bitmap) => {
-          try {
-            if (this.renderCtx && this.renderCanvas) {
-              this.renderCtx.drawImage(
-                bitmap,
-                0,
-                0,
-                this.renderCanvas.width,
-                this.renderCanvas.height,
-              );
-              this.callbacks.onDecodedFrame?.();
-            }
-          } finally {
-            bitmap.close();
-          }
-        })
-        .catch(() => {})
-        .finally(() => {
-          this.mjpegRenderInFlight = false;
-        });
-    };
-    this.renderRafId = window.requestAnimationFrame(step);
-  }
-
   async renderIncomingFrame(
     payload: Uint8Array,
     codec: VideoCodecType,
     flags: number,
     ptsUs: bigint,
+    seq = 0,
   ): Promise<void> {
-    if (codec === VideoCodec.H264_ANNEXB && this.decoder) {
-      const isKey = (flags & FrameFlags.KEYFRAME) !== 0 || isAnnexBKeyframe(payload);
-      if (this.awaitingKeyframe) {
-        if (!isKey) return;
-        this.awaitingKeyframe = false;
-      }
-      const chunk = new EncodedVideoChunk({
-        type: isKey ? "key" : "delta",
-        timestamp: Number(ptsUs),
-        data: payload,
-      });
-      try {
-        this.decoder.decode(chunk);
-      } catch {
-        this.resetDecoder();
-      }
-      return;
-    }
-
-    if (!this.renderCtx || !this.renderCanvas) return;
-    const copy = new Uint8Array(payload.byteLength);
-    copy.set(payload);
-    this.mjpegRenderQueue.push({ payload: copy, ptsUs });
-    if (this.mjpegRenderQueue.length > MAX_MJPEG_RENDER_QUEUE) {
-      this.mjpegRenderQueue.splice(0, this.mjpegRenderQueue.length - MAX_MJPEG_RENDER_QUEUE);
-    }
+    this.presenter?.enqueueFrame(payload, codec, flags, ptsUs, seq);
   }
 
   setPaused(paused: boolean): void {
@@ -388,12 +273,10 @@ export class VideoPipeline {
       window.clearTimeout(this.backpressureResetTimer);
       this.backpressureResetTimer = null;
     }
-    if (this.renderRafId !== null) {
-      window.cancelAnimationFrame(this.renderRafId);
-      this.renderRafId = null;
-    }
-    this.mjpegRenderQueue = [];
-    this.mjpegRenderInFlight = false;
+    this.captureClock.detach();
+    this.captureClock.reset(true);
+    this.presenter?.stop();
+    this.presenter = null;
     if (this.encoder) {
       try {
         this.encoder.close();
@@ -402,17 +285,7 @@ export class VideoPipeline {
       }
       this.encoder = null;
     }
-    if (this.decoder) {
-      try {
-        this.decoder.close();
-      } catch {
-        // ignore
-      }
-      this.decoder = null;
-    }
     this.videoEl = null;
-    this.renderCanvas = null;
-    this.renderCtx = null;
     this.captureCanvas = null;
     this.captureCtx = null;
   }

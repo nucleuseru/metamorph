@@ -1,4 +1,10 @@
 import {
+  makeAVSyncEngine,
+  type AVSyncEngine,
+  type SyncMode,
+  type TrackState,
+} from "@metamorph/av-sync";
+import {
   AudioCodec,
   FrameFlags,
   Track,
@@ -42,12 +48,26 @@ export type VideoActivityState =
 
 export interface RealtimeTelemetry {
   readonly syncActive: boolean;
+  readonly syncMode: SyncMode;
+  readonly videoState: TrackState;
+  readonly audioState: TrackState;
   readonly videoLatencyMs: number;
   readonly audioLatencyMs: number;
+  readonly videoJitterMs: number;
+  readonly audioJitterMs: number;
   readonly targetLatencyMs: number;
   readonly offsetMs: number;
+  readonly avOffsetMs: number;
+  readonly audioDriftMs: number;
+  readonly audioPlaybackRate: number;
+  readonly audioOutputLatencyMs: number;
+  readonly manualOffsetMs: number;
   readonly audioHoldMs: number;
   readonly videoHoldMs: number;
+  readonly videoQueueLength: number;
+  readonly audioBufferedMs: number;
+  readonly droppedVideoFrames: number;
+  readonly audioUnderruns: number;
   readonly rttMs: number | null;
   readonly framesInVideo: number;
   readonly framesOutVideo: number;
@@ -73,18 +93,27 @@ export interface RealtimeSessionCallbacks {
 const INITIAL_CONNECT_BACKOFF_MS = [1_500, 2_500, 4_000, 5_000, 6_000, 6_000] as const;
 const RECONNECT_BACKOFF_MS = [1_000, 2_000, 4_000, 6_000] as const;
 const DIRECT_OPEN_TIMEOUT_MS = 6_000;
+const TELEMETRY_INTERVAL_MS = 250;
 
 export class RealtimeSessionClient {
   private ws: WebSocket | null = null;
   private audioPipeline: AudioPipeline | null = null;
   private videoPipeline: VideoPipeline | null = null;
+  private readonly syncEngine: AVSyncEngine<Uint8Array> = makeAVSyncEngine<Uint8Array>();
   private pingTimer: number | null = null;
+  private telemetryTimer: number | null = null;
   private refreshTimer: number | null = null;
   private reconnectTimer: number | null = null;
   private connectTimeoutTimer: number | null = null;
   private videoSeq = 0;
   private audioSeq = 0;
   private rttMs: number | null = null;
+  private latestFrames = {
+    inVideo: 0,
+    outVideo: 0,
+    inAudio: 0,
+    outAudio: 0,
+  };
   private session: SessionDetail;
   private callbacks: RealtimeSessionCallbacks;
   private videoEl: HTMLVideoElement | null = null;
@@ -94,6 +123,7 @@ export class RealtimeSessionClient {
   private micMuted = false;
   private camPaused = false;
   private monitorMuted = true;
+  private manualAvOffsetMs = 0;
   private preferredVideoCodec: VideoCodecName = "mjpeg";
   private initialOverrides: {
     prompt?: string | null;
@@ -124,6 +154,7 @@ export class RealtimeSessionClient {
     micMuted?: boolean;
     camPaused?: boolean;
     monitorMuted?: boolean;
+    manualAvOffsetMs?: number;
     preferredVideoCodec?: VideoCodecName;
     initialOverrides?: {
       prompt?: string | null;
@@ -140,6 +171,7 @@ export class RealtimeSessionClient {
     this.micMuted = options.micMuted ?? false;
     this.camPaused = options.camPaused ?? false;
     this.monitorMuted = options.monitorMuted ?? true;
+    this.setManualAvOffsetMs(options.manualAvOffsetMs ?? 0);
     this.preferredVideoCodec = options.preferredVideoCodec ?? "mjpeg";
     this.initialOverrides = options.initialOverrides ?? {};
 
@@ -465,39 +497,36 @@ export class RealtimeSessionClient {
       }
 
       case "sync_stats": {
-        this.callbacks.onTelemetry?.({
-          syncActive: msg.sync_active,
-          videoLatencyMs: msg.video_latency_ms,
-          audioLatencyMs: msg.audio_latency_ms,
-          targetLatencyMs: msg.target_latency_ms,
-          offsetMs: msg.offset_ms,
-          audioHoldMs: msg.audio_hold_ms,
-          videoHoldMs: msg.video_hold_ms,
-          rttMs: this.rttMs,
-          framesInVideo: msg.frames_in_video,
-          framesOutVideo: msg.frames_out_video,
-          framesInAudio: msg.frames_in_audio,
-          framesOutAudio: msg.frames_out_audio,
-        });
+        this.latestFrames = {
+          inVideo: msg.frames_in_video,
+          outVideo: msg.frames_out_video,
+          inAudio: msg.frames_in_audio,
+          outAudio: msg.frames_out_audio,
+        };
+        this.emitTelemetry();
         break;
       }
 
       case "waiting_face": {
+        this.syncEngine.setTrackPaused(Track.VIDEO, true);
         this.callbacks.onVideoActivityChange?.("waiting_face", msg.reason);
         break;
       }
 
       case "no_person": {
+        this.syncEngine.setTrackPaused(Track.VIDEO, true);
         this.callbacks.onVideoActivityChange?.("no_person", msg.reason);
         break;
       }
 
       case "editing": {
+        this.syncEngine.setTrackPaused(Track.VIDEO, this.camPaused);
         this.callbacks.onVideoActivityChange?.("editing", msg.reason);
         break;
       }
 
       case "pe_running": {
+        this.syncEngine.setTrackPaused(Track.VIDEO, true);
         this.callbacks.onVideoActivityChange?.("pe_running", msg.reason);
         break;
       }
@@ -546,10 +575,32 @@ export class RealtimeSessionClient {
   ): Promise<void> {
     this.teardownPipelines();
 
-    if (started.video_active && started.video_config && this.videoEl && this.renderCanvas) {
+    const videoEnabled =
+      started.video_active &&
+      Boolean(started.video_config) &&
+      Boolean(this.videoEl) &&
+      Boolean(this.renderCanvas);
+    const audioEnabled = started.voice_active && Boolean(started.audio_config);
+    const audioBlockTimeMs = started.audio_config ? started.audio_config.block_time_s * 1_000 : 400;
+
+    this.syncEngine.setManualOffsetMs(this.manualAvOffsetMs);
+    this.syncEngine.configureTracks({
+      videoEnabled,
+      audioEnabled,
+      audioBlockTimeMs,
+    });
+    if (this.camPaused) {
+      this.syncEngine.setTrackPaused(Track.VIDEO, true);
+    }
+    if (this.micMuted) {
+      this.syncEngine.setTrackPaused(Track.AUDIO, true);
+    }
+
+    if (videoEnabled && started.video_config && this.videoEl && this.renderCanvas) {
       const vCfg = started.video_config;
       const requestedQuality = this.initialOverrides.video?.output_quality;
       this.videoPipeline = new VideoPipeline({
+        syncEngine: this.syncEngine,
         getBufferedBytes: () => this.ws?.bufferedAmount ?? 0,
         onEncodedFrame: (bytes, codec, ptsUs, flags) => {
           if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
@@ -587,10 +638,11 @@ export class RealtimeSessionClient {
       });
     }
 
-    if (started.voice_active && started.audio_config) {
+    if (audioEnabled && started.audio_config) {
       const aCfg = started.audio_config;
       const inCodec = audioCodecFromName(aCfg.input_codec);
       this.audioPipeline = new AudioPipeline({
+        syncEngine: this.syncEngine,
         onCapturedChunk: (pcmBytes, ptsUs, rms, isSilence) => {
           this.callbacks.onInputLevel?.(rms);
           if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
@@ -622,6 +674,8 @@ export class RealtimeSessionClient {
         monitorMuted: this.monitorMuted,
       });
     }
+
+    this.startTelemetryLoop();
   }
 
   private handleBinaryMessage(bytes: Uint8Array): void {
@@ -633,15 +687,62 @@ export class RealtimeSessionClient {
           header.codec as VideoCodec,
           header.flags,
           header.ptsUs,
+          header.seq,
         );
       } else if (header.track === Track.AUDIO) {
         const speechActive = (header.flags & FrameFlags.SPEECH_ACTIVE) !== 0;
         this.callbacks.onSpeechActive?.(speechActive);
-        this.audioPipeline?.enqueueOutput(payload, header.codec as AudioCodec);
+        this.audioPipeline?.enqueueOutput(
+          payload,
+          header.codec as AudioCodec,
+          header.ptsUs,
+          header.flags,
+        );
       }
     } catch {
       // ignore malformed frame
     }
+  }
+
+  private emitTelemetry(): void {
+    const syncTel = this.syncEngine.getTelemetry();
+    this.callbacks.onTelemetry?.({
+      syncActive: syncTel.syncActive,
+      syncMode: syncTel.mode,
+      videoState: syncTel.videoState,
+      audioState: syncTel.audioState,
+      videoLatencyMs: syncTel.videoLatencyMs,
+      audioLatencyMs: syncTel.audioLatencyMs,
+      videoJitterMs: syncTel.videoJitterMs,
+      audioJitterMs: syncTel.audioJitterMs,
+      targetLatencyMs: syncTel.targetDelayMs,
+      offsetMs: syncTel.avOffsetMs,
+      avOffsetMs: syncTel.avOffsetMs,
+      audioDriftMs: syncTel.audioDriftMs,
+      audioPlaybackRate: syncTel.audioPlaybackRate,
+      audioOutputLatencyMs: syncTel.audioOutputLatencyMs,
+      manualOffsetMs: syncTel.manualOffsetMs,
+      audioHoldMs: syncTel.audioHoldMs,
+      videoHoldMs: syncTel.videoHoldMs,
+      videoQueueLength: syncTel.videoQueueLength,
+      audioBufferedMs: syncTel.audioBufferedMs,
+      droppedVideoFrames: syncTel.droppedVideoFrames,
+      audioUnderruns: syncTel.audioUnderruns,
+      rttMs: this.rttMs,
+      framesInVideo: this.latestFrames.inVideo,
+      framesOutVideo: this.latestFrames.outVideo,
+      framesInAudio: this.latestFrames.inAudio,
+      framesOutAudio: this.latestFrames.outAudio,
+    });
+  }
+
+  private startTelemetryLoop(): void {
+    if (this.telemetryTimer !== null) {
+      window.clearInterval(this.telemetryTimer);
+    }
+    this.telemetryTimer = window.setInterval(() => {
+      this.emitTelemetry();
+    }, TELEMETRY_INTERVAL_MS);
   }
 
   private startPingLoop(): void {
@@ -665,6 +766,11 @@ export class RealtimeSessionClient {
   }): void {
     if (typeof patch.audio?.block_time_s === "number") {
       this.audioPipeline?.setBlockTimeS(patch.audio.block_time_s);
+      this.syncEngine.configureTracks({
+        videoEnabled: Boolean(this.videoPipeline),
+        audioEnabled: Boolean(this.audioPipeline),
+        audioBlockTimeMs: patch.audio.block_time_s * 1_000,
+      });
     }
     this.sendJson({ type: "update_config", ...patch });
   }
@@ -672,16 +778,24 @@ export class RealtimeSessionClient {
   setMicMuted(muted: boolean): void {
     this.micMuted = muted;
     this.audioPipeline?.setMicMuted(muted);
+    this.syncEngine.setTrackPaused(Track.AUDIO, muted);
   }
 
   setCamPaused(paused: boolean): void {
     this.camPaused = paused;
     this.videoPipeline?.setPaused(paused);
+    this.syncEngine.setTrackPaused(Track.VIDEO, paused);
   }
 
   setMonitorMuted(muted: boolean): void {
     this.monitorMuted = muted;
     this.audioPipeline?.setMonitorMuted(muted);
+  }
+
+  setManualAvOffsetMs(offsetMs: number): void {
+    const clamped = Number.isFinite(offsetMs) ? Math.max(-250, Math.min(250, offsetMs)) : 0;
+    this.manualAvOffsetMs = clamped;
+    this.syncEngine.setManualOffsetMs(clamped);
   }
 
   async setMicDevice(deviceId?: string): Promise<void> {
@@ -727,6 +841,10 @@ export class RealtimeSessionClient {
       window.clearInterval(this.pingTimer);
       this.pingTimer = null;
     }
+    if (this.telemetryTimer !== null) {
+      window.clearInterval(this.telemetryTimer);
+      this.telemetryTimer = null;
+    }
     if (this.refreshTimer !== null) {
       window.clearTimeout(this.refreshTimer);
       this.refreshTimer = null;
@@ -735,5 +853,7 @@ export class RealtimeSessionClient {
     this.videoPipeline = null;
     this.audioPipeline?.stop();
     this.audioPipeline = null;
+    this.syncEngine.reset();
+    this.latestFrames = { inVideo: 0, outVideo: 0, inAudio: 0, outAudio: 0 };
   }
 }

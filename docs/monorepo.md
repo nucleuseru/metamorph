@@ -14,6 +14,7 @@ Configured in `pnpm-workspace.yaml`:
 TypeScript packages extend `tsconfig.base.json` and live under `packages/` or `apps/`. Workspace packages use the `@metamorph/*` scope:
 
 - `@metamorph/shared` (`packages/shared-ts`) — Isomorphic 16-byte `!BBHIQ` binary wire protocol and shared Effect Schemas for engine/API communication
+- `@metamorph/av-sync` (`packages/av-sync`) — Client-side adaptive A/V synchronization engine, Effect service, and WebAudio/WebCodecs/Canvas browser adapters (`@metamorph/av-sync/web`)
 - `@metamorph/orchestrator` (`packages/orchestrator`) — Effect v4 GPU instance orchestrator (`RunPod`, `Vast.ai`, `local`), hardware sizing, engine HTTP client, webhooks, and reconciler
 
 ### Python (`uv`)

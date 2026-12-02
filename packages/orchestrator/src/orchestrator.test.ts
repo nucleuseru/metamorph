@@ -98,7 +98,6 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
           userId: "user-1",
           modalities: ["voice", "video"],
           quality: "standard",
-          jwtPublicKeyPem: "-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----",
           instanceId: "inst-1",
         });
 
@@ -119,7 +118,6 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
             userId: "user-1",
             modalities: ["voice"],
             quality: "standard",
-            jwtPublicKeyPem: "PEM",
           })
           .pipe(Effect.flip);
         assert.equal(conflict._tag, "ActiveSessionConflictError");
@@ -269,7 +267,6 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
           userId: "user-fail",
           modalities: ["voice", "video"],
           quality: "standard",
-          jwtPublicKeyPem: "-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----",
           instanceId: "inst-fail",
         });
 
@@ -424,7 +421,6 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
           userId: "user-fast",
           modalities: ["voice"],
           quality: "standard",
-          jwtPublicKeyPem: "-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----",
           instanceId: "inst-fast",
         });
 

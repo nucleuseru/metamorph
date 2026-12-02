@@ -24,7 +24,8 @@ build
 # Workspaces and assets not needed for @metamorph/api
 apps/web
 apps/infra
-apps/engine-py
+apps/engine-voice-py
+apps/engine-video-py
 packages/shared-py
 pyproject.toml
 uv.lock

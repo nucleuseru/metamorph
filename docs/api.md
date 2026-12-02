@@ -76,21 +76,20 @@
 
 Copy [`apps/api/.env.example`](../apps/api/.env.example) to `apps/api/.env` (loaded by `dev`/`start` via `--env-file-if-exists`).
 
-| Variable                                                                 | Default                         | Description                                                      |
-| :----------------------------------------------------------------------- | :------------------------------ | :--------------------------------------------------------------- |
-| `PORT` / `API_PUBLIC_URL`                                                | `3001` / `BETTER_AUTH_URL`      | Listen port and public API base URL for webhooks/assets/WS relay |
-| `DATABASE_URL`                                                           | required                        | PostgreSQL connection string                                     |
-| `BETTER_AUTH_SECRET` / `BETTER_AUTH_URL` / `BETTER_AUTH_TRUSTED_ORIGINS` | required / localhost            | Auth secret, base URL, and CORS/CSRF origins                     |
-| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`                              | unset                           | Enables Google sign-in when both are set                         |
-| `JWT_ISSUER` / `JWT_AUDIENCE` / `JWT_EXPIRATION_TIME`                    | base URL / base URL / `15m`     | Claims and TTL of minted JWTs                                    |
-| `ENGINE_JWT_PRIVATE_KEY` / `ENGINE_JWT_JWKS_URL`                         | unset                           | Optional static Ed25519 PKCS#8 key and JWKS URL for engine-py    |
-| `S3_BUCKET` / `S3_REGION` / `S3_ENDPOINT` / `S3_FORCE_PATH_STYLE`        | required / `us-east-1`          | S3-compatible object storage configuration                       |
-| `AUDIO_DENOISE_ENABLED` / `FFMPEG_PATH`                                  | `true` / `ffmpeg`               | Toggle server-side `ref_audio` FFmpeg denoising and binary path  |
-| `ORCHESTRATOR_PROVIDERS` / `ORCHESTRATOR_ALLOW_OVERRIDES`                | `runpod,vastai,local` / `false` | Ordered GPU provider failover list and override toggle           |
-| `RUNPOD_API_KEY` / `RUNPOD_API_URL` / `RUNPOD_CLOUD_TYPE`                | unset / v2 / `SECURE`           | RunPod REST v2 credentials and placement options                 |
-| `VASTAI_API_KEY` / `VASTAI_API_URL` / `VASTAI_MAX_PRICE_PER_HR`          | unset / v0 / unset              | Vast.ai REST v0 credentials and price/proxy options              |
-| `LOCAL_ENGINE_URL` / `LOCAL_ENGINE_WS_URL`                               | `http://127.0.0.1:8000`         | Local/static dev `engine-py` server URL                          |
-| `ORCHESTRATOR_STARTUP_TIMEOUT_S` / `ORCHESTRATOR_MAX_SESSION_DURATION_S` | `300` / `7200`                  | Provisioning timeout and hard max session duration guardrail     |
+| Variable                                                                 | Default                     | Description                                                      |
+| :----------------------------------------------------------------------- | :-------------------------- | :--------------------------------------------------------------- |
+| `PORT` / `API_PUBLIC_URL`                                                | `3001` / `BETTER_AUTH_URL`  | Listen port and public API base URL for webhooks/assets/WS relay |
+| `DATABASE_URL`                                                           | required                    | PostgreSQL connection string                                     |
+| `BETTER_AUTH_SECRET` / `BETTER_AUTH_URL` / `BETTER_AUTH_TRUSTED_ORIGINS` | required / localhost        | Auth secret, base URL, and CORS/CSRF origins                     |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`                              | unset                       | Enables Google sign-in when both are set                         |
+| `JWT_ISSUER` / `JWT_AUDIENCE` / `JWT_EXPIRATION_TIME`                    | base URL / base URL / `15m` | Claims and TTL of minted JWTs                                    |
+| `ENGINE_JWT_PRIVATE_KEY` / `ENGINE_JWT_JWKS_URL`                         | unset                       | Optional static Ed25519 PKCS#8 key and JWKS URL for engine-py    |
+| `S3_BUCKET` / `S3_REGION` / `S3_ENDPOINT` / `S3_FORCE_PATH_STYLE`        | required / `us-east-1`      | S3-compatible object storage configuration                       |
+| `AUDIO_DENOISE_ENABLED` / `FFMPEG_PATH`                                  | `true` / `ffmpeg`           | Toggle server-side `ref_audio` FFmpeg denoising and binary path  |
+| `ORCHESTRATOR_PROVIDERS` / `ORCHESTRATOR_ALLOW_OVERRIDES`                | `vastai` / `false`          | Ordered GPU provider list and override toggle                    |
+| `VASTAI_API_KEY` / `VASTAI_API_URL` / `VASTAI_MAX_PRICE_PER_HR`          | unset / v0 / unset          | Vast.ai REST v0 credentials and price/proxy options              |
+| `ENGINE_PREWARM_SECRET`                                                  | unset                       | Shared secret for presigned RTX 5090 compile cache upload URLs   |
+| `ORCHESTRATOR_STARTUP_TIMEOUT_S` / `ORCHESTRATOR_MAX_SESSION_DURATION_S` | `300` / `7200`              | Provisioning timeout and hard max session duration guardrail     |
 
 ## Commands
 

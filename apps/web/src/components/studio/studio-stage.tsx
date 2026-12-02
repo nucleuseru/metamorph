@@ -26,10 +26,15 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
+import { Slider } from "@/components/ui/slider";
 import { Spinner } from "@/components/ui/spinner";
 import type { SessionDetail } from "@/lib/api-client";
 import type { MediaDeviceOption } from "@/lib/media/devices";
-import type { EngineStreamPhase, VideoActivityState } from "@/lib/media/session-engine-client";
+import type {
+  EngineStreamPhase,
+  RealtimeTelemetry,
+  VideoActivityState,
+} from "@/lib/media/session-engine-client";
 import { cn } from "@/lib/utils";
 
 export type StudioViewLayout = "pip" | "split";
@@ -60,6 +65,8 @@ interface StudioStageProps {
   selectedCameraId: string;
   selectedMicId: string;
   selectedSpeakerId: string;
+  syncTelemetry: RealtimeTelemetry | null;
+  manualAvOffsetMs: number;
   isStarting: boolean;
   isStopping: boolean;
   canGoLive: boolean;
@@ -73,8 +80,15 @@ interface StudioStageProps {
   onSelectCamera: (id: string) => void;
   onSelectMic: (id: string) => void;
   onSelectSpeaker: (id: string) => void;
+  onManualAvOffsetChange: (offsetMs: number) => void;
   onStartSession: () => void;
   onStopSession: () => void;
+}
+
+function formatOffsetLabel(offsetMs: number): string {
+  if (offsetMs === 0) return "0 ms";
+  if (offsetMs > 0) return `+${offsetMs} ms (delay video)`;
+  return `${offsetMs} ms (advance video)`;
 }
 
 function formatTimer(seconds: number): string {
@@ -188,6 +202,8 @@ export function StudioStage({
   selectedCameraId,
   selectedMicId,
   selectedSpeakerId,
+  syncTelemetry,
+  manualAvOffsetMs,
   isStarting,
   isStopping,
   canGoLive,
@@ -201,6 +217,7 @@ export function StudioStage({
   onSelectCamera,
   onSelectMic,
   onSelectSpeaker,
+  onManualAvOffsetChange,
   onStartSession,
   onStopSession,
 }: StudioStageProps) {
@@ -698,6 +715,65 @@ export function StudioStage({
                   </Select>
                 </div>
               </>
+            ) : null}
+
+            {hasVideo && hasVoice ? (
+              <div className="flex flex-col gap-2 border-t border-border pt-3 sm:col-span-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Label
+                      htmlFor="av-sync-offset"
+                      className="text-xs font-medium text-muted-foreground"
+                    >
+                      A/V Sync Offset
+                    </Label>
+                    <span className="font-mono text-xs text-foreground tabular-nums">
+                      {formatOffsetLabel(manualAvOffsetMs)}
+                    </span>
+                  </div>
+                  {manualAvOffsetMs !== 0 ? (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => onManualAvOffsetChange(0)}
+                    >
+                      Reset
+                    </Button>
+                  ) : null}
+                </div>
+
+                <Slider
+                  id="av-sync-offset"
+                  min={-250}
+                  max={250}
+                  step={5}
+                  value={manualAvOffsetMs}
+                  onChange={(e) => onManualAvOffsetChange(Number(e.target.value))}
+                />
+
+                <p className="text-xs text-muted-foreground">
+                  Fine-tune if camera or Bluetooth audio feels slightly off.
+                </p>
+
+                {isStreaming && syncTelemetry ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-surface px-3 py-2">
+                    <Badge variant={syncTelemetry.syncMode === "locked" ? "accent" : "secondary"}>
+                      {syncTelemetry.syncMode === "locked"
+                        ? "Synced"
+                        : syncTelemetry.syncActive
+                          ? "Syncing"
+                          : "Bypassed"}
+                    </Badge>
+                    <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                      Offset: {Math.round(syncTelemetry.avOffsetMs)}ms · Video:{" "}
+                      {Math.round(syncTelemetry.videoLatencyMs)}ms · Voice:{" "}
+                      {Math.round(syncTelemetry.audioLatencyMs)}ms · Buffer:{" "}
+                      {Math.round(syncTelemetry.targetLatencyMs)}ms
+                    </span>
+                  </div>
+                ) : null}
+              </div>
             ) : null}
           </div>
         ) : null}

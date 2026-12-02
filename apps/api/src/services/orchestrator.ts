@@ -4,9 +4,7 @@ import {
   OrchestratorConfig,
   OrchestratorEventBus,
   ProviderRegistry,
-  makeLocalProvider,
   makeProviderRegistry,
-  makeRunPodProvider,
   makeVastAiProvider,
   type GpuProvider,
 } from "@metamorph/orchestrator";
@@ -56,72 +54,35 @@ const AppProviderRegistryLayer = Layer.effect(
   ProviderRegistry,
   Effect.gen(function* () {
     const orderRaw = yield* Config.String("ORCHESTRATOR_PROVIDERS").pipe(
-      Config.withDefault("runpod,vastai,local"),
+      Config.withDefault("vastai"),
     );
-    const runpodKeyOpt = yield* Config.option(Config.Redacted("RUNPOD_API_KEY"));
-    const runpodBaseOpt = yield* Config.option(Config.String("RUNPOD_API_URL"));
-    const runpodCloud = yield* Config.String("RUNPOD_CLOUD_TYPE").pipe(
-      Config.withDefault("SECURE"),
-    );
-    const runpodDcOpt = yield* Config.option(Config.String("RUNPOD_DATA_CENTER_IDS"));
-    const runpodVolOpt = yield* Config.option(Config.String("RUNPOD_NETWORK_VOLUME_ID"));
-    const runpodGlobalVolOpt = yield* Config.option(Config.String("RUNPOD_GLOBAL_VOLUME_ID"));
 
     const vastKeyOpt = yield* Config.option(Config.Redacted("VASTAI_API_KEY"));
     const vastBaseOpt = yield* Config.option(Config.String("VASTAI_API_URL"));
     const vastMaxPriceOpt = yield* Config.option(Config.Number("VASTAI_MAX_PRICE_PER_HR"));
+    const vastMinInetDownOpt = yield* Config.option(Config.Number("VASTAI_MIN_INET_DOWN_MBPS"));
+    const vastMinPcieBwOpt = yield* Config.option(Config.Number("VASTAI_MIN_PCIE_BW_GBPS"));
+    const vastMinCpuRamOpt = yield* Config.option(Config.Number("VASTAI_MIN_CPU_RAM_GB"));
     const vastTlsProxyOpt = yield* Config.option(Config.String("VASTAI_TLS_PROXY_BASE_URL"));
-
-    const localHttpUrl = yield* Config.String("LOCAL_ENGINE_URL").pipe(
-      Config.withDefault("http://127.0.0.1:8000"),
-    );
-    const localWsUrlOpt = yield* Config.option(Config.String("LOCAL_ENGINE_WS_URL"));
-    const localVerifyHealth = yield* Config.Boolean("LOCAL_ENGINE_VERIFY_HEALTH").pipe(
-      Config.withDefault(false),
-    );
 
     const providers: Array<GpuProvider> = [];
     const seen = new Set<ProviderName>();
 
     for (const token of parseCsv(orderRaw)) {
-      if (token === "runpod" && !seen.has("runpod")) {
-        if (Option.isSome(runpodKeyOpt) && Redacted.value(runpodKeyOpt.value).trim() !== "") {
-          const dcRaw = cleanOption(runpodDcOpt);
-          const provider = yield* makeRunPodProvider({
-            apiKey: Redacted.value(runpodKeyOpt.value).trim(),
-            baseUrl: cleanOption(runpodBaseOpt),
-            cloud: runpodCloud === "COMMUNITY" ? "COMMUNITY" : "SECURE",
-            dataCenterIds: dcRaw
-              ? dcRaw
-                  .split(",")
-                  .map((s) => s.trim())
-                  .filter(Boolean)
-              : undefined,
-            networkVolumeId: cleanOption(runpodVolOpt),
-            globalVolumeId: cleanOption(runpodGlobalVolOpt),
-          });
-          providers.push(provider);
-          seen.add("runpod");
-        }
-      } else if (token === "vastai" && !seen.has("vastai")) {
+      if (token === "vastai" && !seen.has("vastai")) {
         if (Option.isSome(vastKeyOpt) && Redacted.value(vastKeyOpt.value).trim() !== "") {
           const provider = yield* makeVastAiProvider({
             apiKey: Redacted.value(vastKeyOpt.value).trim(),
             baseUrl: cleanOption(vastBaseOpt),
             maxPricePerHrUsd: Option.getOrUndefined(vastMaxPriceOpt),
+            minInetDownMbps: Option.getOrUndefined(vastMinInetDownOpt),
+            minPcieBwGbps: Option.getOrUndefined(vastMinPcieBwOpt),
+            minCpuRamGb: Option.getOrUndefined(vastMinCpuRamOpt),
             tlsProxyBaseUrl: cleanOption(vastTlsProxyOpt),
           });
           providers.push(provider);
           seen.add("vastai");
         }
-      } else if (token === "local" && !seen.has("local")) {
-        const provider = yield* makeLocalProvider({
-          httpUrl: localHttpUrl,
-          wsUrl: cleanOption(localWsUrlOpt),
-          verifyHealthOnProvision: localVerifyHealth,
-        });
-        providers.push(provider);
-        seen.add("local");
       }
     }
 

@@ -3,12 +3,12 @@ import type { Modality, QualityTier } from "@metamorph/shared";
 import type { OrchestratorConfigShape } from "./config.ts";
 
 export interface HardwareSpec {
-  readonly imageTarget: "voice" | "full" | "mock";
+  readonly imageTarget: "voice" | "full";
   readonly image: string;
   readonly minVramGb: number;
   readonly minCudaVersion: string;
   readonly diskGb: number;
-  readonly runpodGpuIds: ReadonlyArray<string>;
+  readonly gpuName?: string | undefined;
   readonly videoWidth: number;
   readonly videoHeight: number;
   readonly videoFps: number;
@@ -23,30 +23,6 @@ export interface ResolveHardwareInput {
   readonly gpuTypeOverride?: string | undefined;
   readonly imageOverride?: string | undefined;
 }
-
-const DEFAULT_VOICE_GPUS: ReadonlyArray<string> = [
-  "NVIDIA GeForce RTX 3070",
-  "NVIDIA GeForce RTX 3080",
-  "NVIDIA GeForce RTX 4070 Ti",
-  "NVIDIA RTX 2000 Ada Generation",
-  "NVIDIA RTX A4000",
-  "NVIDIA RTX 4000 Ada Generation",
-  "NVIDIA L4",
-  "NVIDIA GeForce RTX 4090",
-];
-
-const DEFAULT_VIDEO_STANDARD_GPUS: ReadonlyArray<string> = [
-  "NVIDIA GeForce RTX 5090",
-  "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
-  "NVIDIA RTX 6000 Ada Generation",
-  "NVIDIA L40S",
-];
-
-const DEFAULT_HIGH_OR_DUAL_GPUS: ReadonlyArray<string> = [
-  "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
-  "NVIDIA RTX 6000 Ada Generation",
-  "NVIDIA L40S",
-];
 
 /** Maps requested modalities and quality tier to container target, GPU requirements, and defaults. */
 export function resolveHardwareProfile(input: ResolveHardwareInput): HardwareSpec {
@@ -63,42 +39,28 @@ export function resolveHardwareProfile(input: ResolveHardwareInput): HardwareSpe
   const videoFps = 24;
 
   let imageTarget: "voice" | "full" = "full";
-  let minVramGb = 48;
-  let diskGb = 40;
-  let runpodGpuIds: ReadonlyArray<string> = DEFAULT_HIGH_OR_DUAL_GPUS;
+  let minVramGb = 32;
+  let diskGb = 60;
+  let gpuName: string | undefined = "RTX 5090";
 
   if (enableVoice && !enableVideo) {
     imageTarget = "voice";
     minVramGb = 8;
     diskGb = 15;
-    runpodGpuIds = input.config.voiceGpuIds ?? DEFAULT_VOICE_GPUS;
+    gpuName = undefined;
   } else if (enableVideo && !enableVoice) {
     imageTarget = "full";
-    if (isHigh) {
-      minVramGb = 48;
-      diskGb = 50;
-      runpodGpuIds = input.config.videoHighGpuIds ?? DEFAULT_HIGH_OR_DUAL_GPUS;
-    } else {
-      minVramGb = 32;
-      diskGb = 50;
-      runpodGpuIds = input.config.videoStandardGpuIds ?? DEFAULT_VIDEO_STANDARD_GPUS;
-    }
+    minVramGb = isHigh ? 48 : 32;
+    diskGb = 60;
   } else {
     // Dual modality: voice + video
     imageTarget = "full";
     minVramGb = 48;
     diskGb = 60;
-    runpodGpuIds = isHigh
-      ? (input.config.dualHighGpuIds ?? DEFAULT_HIGH_OR_DUAL_GPUS)
-      : (input.config.dualStandardGpuIds ?? DEFAULT_HIGH_OR_DUAL_GPUS);
-  }
-
-  if (input.config.autoDownloadModels) {
-    diskGb = Math.max(diskGb, 60);
   }
 
   if (input.gpuTypeOverride) {
-    runpodGpuIds = [input.gpuTypeOverride];
+    gpuName = input.gpuTypeOverride;
   }
 
   const tag = imageTarget === "voice" ? input.config.imageTagVoice : input.config.imageTagFull;
@@ -110,7 +72,7 @@ export function resolveHardwareProfile(input: ResolveHardwareInput): HardwareSpe
     minVramGb,
     minCudaVersion: "12.8",
     diskGb,
-    runpodGpuIds,
+    gpuName,
     videoWidth,
     videoHeight,
     videoFps,
@@ -123,7 +85,6 @@ export interface BuildEngineEnvInput {
   readonly instanceId: string;
   readonly userId: string;
   readonly hardware: HardwareSpec;
-  readonly jwtPublicKeyPem: string;
   readonly webhookUrl?: string | undefined;
   readonly webhookSecret?: string | undefined;
   readonly config: OrchestratorConfigShape;
@@ -132,22 +93,16 @@ export interface BuildEngineEnvInput {
   readonly initialPrompt?: string | undefined;
   readonly initialRefImageUrl?: string | undefined;
   readonly initialRefAudioUrl?: string | undefined;
+  readonly compileCacheUrl?: string | undefined;
 }
 
-/** Escape newlines inside PEM public keys for container env injection. */
-export const escapePemForEnv = (pem: string): string =>
-  pem.trim().replace(/\r\n/g, "\n").replace(/\n/g, "\\n");
-
-/** Builds the `ENGINE_*` environment variables required by `apps/engine-py`. */
+/** Builds the `ENGINE_*` environment variables required by Python inference engines. */
 export function buildEngineEnv(input: BuildEngineEnvInput): Record<string, string> {
   const env: Record<string, string> = {
     ENGINE_HOST: "0.0.0.0",
     ENGINE_PORT: "8000",
     ENGINE_INSTANCE_ID: input.instanceId,
     ENGINE_USER_ID: input.userId,
-    ENGINE_ENABLE_VOICE: input.hardware.enableVoice ? "true" : "false",
-    ENGINE_ENABLE_VIDEO: input.hardware.enableVideo ? "true" : "false",
-    ENGINE_JWT_PUBLIC_KEY: escapePemForEnv(input.jwtPublicKeyPem),
     ENGINE_JWT_AUDIENCE: input.instanceId,
     ENGINE_STARTUP_IDLE_TIMEOUT_S: String(input.idleTimeoutS),
     ENGINE_DISCONNECT_TIMEOUT_S: String(input.disconnectTimeoutS),
@@ -171,17 +126,14 @@ export function buildEngineEnv(input: BuildEngineEnvInput): Record<string, strin
   if (input.config.allowedAssetHosts) {
     env["ENGINE_ALLOWED_ASSET_HOSTS"] = input.config.allowedAssetHosts;
   }
-  if (input.config.autoDownloadModels) {
-    env["AUTO_DOWNLOAD_MODELS"] = "true";
-  }
-  if (input.config.modelVolumeDir) {
-    env["MODEL_VOLUME_DIR"] = input.config.modelVolumeDir;
-  }
-  if (input.config.hfToken) {
+  if (input.config.hfToken && input.hardware.enableVideo) {
     env["HF_TOKEN"] = input.config.hfToken;
   }
   if (input.config.videoCompileMode && input.hardware.enableVideo) {
     env["ENGINE_VIDEO_COMPILE_MODE"] = input.config.videoCompileMode;
+  }
+  if (input.compileCacheUrl && input.hardware.enableVideo) {
+    env["ENGINE_VIDEO_COMPILE_CACHE_URL"] = input.compileCacheUrl;
   }
   if (input.initialPrompt) {
     env["ENGINE_INITIAL_PROMPT"] = input.initialPrompt;

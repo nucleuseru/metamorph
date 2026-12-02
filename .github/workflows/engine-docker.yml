@@ -7,8 +7,8 @@ on:
     tags:
       - "engine-v*"
     paths:
-      - "apps/engine-py/**"
-      - "apps/engine-py/Dockerfile.dockerignore"
+      - "apps/engine-voice-py/**"
+      - "apps/engine-video-py/**"
       - "packages/shared-py/**"
       - "pyproject.toml"
       - "uv.lock"
@@ -18,8 +18,8 @@ on:
       - ".github/workflows/engine-docker.yml"
   pull_request:
     paths:
-      - "apps/engine-py/**"
-      - "apps/engine-py/Dockerfile.dockerignore"
+      - "apps/engine-voice-py/**"
+      - "apps/engine-video-py/**"
       - "packages/shared-py/**"
       - "pyproject.toml"
       - "uv.lock"
@@ -35,31 +35,10 @@ on:
         default: all
         options:
           - all
-          - full
           - voice
-          - mock
-      cuda_archs:
-        description: "CUDA architectures for joyomni_ops (full target; 120a = RTX 5090 / RTX PRO 6000)"
-        type: string
-        default: "120a"
-      build_fp8:
-        description: "Compile CUTLASS FP8 GEMM kernels (full target)"
-        type: boolean
-        default: true
-      install_sage_attn:
-        description: "Build SageAttention 2.2.0 for RTX 5090 / RTX PRO 6000 (full target)"
-        type: boolean
-        default: true
-      install_fa4:
-        description: "Install flash-attn-4 for B200 (full target)"
-        type: boolean
-        default: false
-      bundle_voice_weights:
-        description: "Bake pruned Seed-VC checkpoints into voice target image"
-        type: boolean
-        default: true
+          - video
       max_jobs:
-        description: "Parallel CUDA compiler jobs (full target)"
+        description: "Parallel CUDA compiler jobs (video target)"
         type: string
         default: "2"
       push:
@@ -76,7 +55,7 @@ concurrency:
 
 jobs:
   test:
-    name: Test & Lint engine-py
+    name: Test & Lint Python Engines
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
@@ -88,11 +67,18 @@ jobs:
           INPUT_TARGETS: ${{ inputs.targets }}
         run: |
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            echo 'matrix={"include":[{"target":"mock"}]}' >> "$GITHUB_OUTPUT"
+            echo 'matrix={"include":[]}' >> "$GITHUB_OUTPUT"
           elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TARGETS" ] && [ "$INPUT_TARGETS" != "all" ]; then
-            echo "matrix={\"include\":[{\"target\":\"${INPUT_TARGETS}\"}]}" >> "$GITHUB_OUTPUT"
+            case "$INPUT_TARGETS" in
+              voice)
+                echo 'matrix={"include":[{"name":"voice","dockerfile":"apps/engine-voice-py/Dockerfile","target":"gpu","tag":"voice"}]}' >> "$GITHUB_OUTPUT"
+                ;;
+              video)
+                echo 'matrix={"include":[{"name":"video","dockerfile":"apps/engine-video-py/Dockerfile","target":"gpu","tag":"video"}]}' >> "$GITHUB_OUTPUT"
+                ;;
+            esac
           else
-            echo 'matrix={"include":[{"target":"mock"},{"target":"voice"},{"target":"full"}]}' >> "$GITHUB_OUTPUT"
+            echo 'matrix={"include":[{"name":"voice","dockerfile":"apps/engine-voice-py/Dockerfile","target":"gpu","tag":"voice"},{"name":"video","dockerfile":"apps/engine-video-py/Dockerfile","target":"gpu","tag":"video"}]}' >> "$GITHUB_OUTPUT"
           fi
 
       - name: Checkout repository with submodules
@@ -121,8 +107,9 @@ jobs:
           uv run ty check
 
   build-and-deploy:
-    name: Build & Deploy (${{ matrix.target }})
+    name: Build & Deploy (${{ matrix.name }})
     needs: test
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -130,7 +117,6 @@ jobs:
 
     steps:
       - name: Maximize free runner disk space & configure swap
-        if: matrix.target != 'mock'
         run: |
           df -h
           sudo rm -rf \
@@ -150,12 +136,13 @@ jobs:
           fi
           df -h
           free -h
+
       - name: Determine build & push flags
         id: flags
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_PUSH: ${{ inputs.push }}
-          TARGET: ${{ matrix.target }}
+          NAME: ${{ matrix.name }}
           DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
           DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
           DH_IMAGE: ${{ vars.DOCKERHUB_IMAGE }}
@@ -178,21 +165,15 @@ jobs:
           image_name="${DH_IMAGE:-metamorph-engine}"
           full_repo="${repo_owner}/${image_name}"
 
-          should_load="false"
-          if [ "$should_push" != "true" ] && [ "$TARGET" = "mock" ]; then
-            should_load="true"
-          fi
-
           {
             echo "should_push=${should_push}"
-            echo "should_load=${should_load}"
             echo "image_repo=${full_repo}"
             if [ "$should_push" = "true" ]; then
-              echo "cache_from=type=registry,ref=${full_repo}:buildcache-${TARGET}"
-              echo "cache_to=type=registry,ref=${full_repo}:buildcache-${TARGET},mode=max"
+              echo "cache_from=type=registry,ref=${full_repo}:buildcache-${NAME}"
+              echo "cache_to=type=registry,ref=${full_repo}:buildcache-${NAME},mode=max"
             else
-              echo "cache_from=type=gha,scope=engine-${TARGET}"
-              echo "cache_to=type=gha,scope=engine-${TARGET},mode=max"
+              echo "cache_from=type=gha,scope=engine-${NAME}"
+              echo "cache_to=type=gha,scope=engine-${NAME},mode=max"
             fi
           } >> "$GITHUB_OUTPUT"
 
@@ -219,21 +200,20 @@ jobs:
         with:
           images: ${{ steps.flags.outputs.image_repo }}
           tags: |
-            type=raw,value=${{ matrix.target }},enable=${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/engine-v') || github.event_name == 'workflow_dispatch' }}
-            type=raw,value=latest,enable=${{ matrix.target == 'full' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/engine-v')) }}
-            type=sha,prefix=${{ matrix.target }}-,format=short
-            type=match,pattern=^engine-v(.+)$,group=1,prefix=${{ matrix.target }}-,enable=${{ startsWith(github.ref, 'refs/tags/engine-v') }}
-            type=match,pattern=^engine-v(.+)$,group=1,enable=${{ matrix.target == 'full' && startsWith(github.ref, 'refs/tags/engine-v') }}
+            type=raw,value=${{ matrix.tag }},enable=${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/engine-v') || github.event_name == 'workflow_dispatch' }}
+            type=raw,value=latest,enable=${{ matrix.name == 'video' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/engine-v')) }}
+            type=sha,prefix=${{ matrix.tag }}-,format=short
+            type=match,pattern=^engine-v(.+)$,group=1,prefix=${{ matrix.tag }}-,enable=${{ startsWith(github.ref, 'refs/tags/engine-v') }}
+            type=match,pattern=^engine-v(.+)$,group=1,enable=${{ matrix.name == 'video' && startsWith(github.ref, 'refs/tags/engine-v') }}
 
       - name: Build and deploy Docker image
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: apps/engine-py/Dockerfile
+          file: ${{ matrix.dockerfile }}
           target: ${{ matrix.target }}
           platforms: linux/amd64
           push: ${{ steps.flags.outputs.should_push == 'true' }}
-          load: ${{ steps.flags.outputs.should_load == 'true' }}
           provenance: false
           sbom: false
           tags: ${{ steps.meta.outputs.tags }}
@@ -241,24 +221,4 @@ jobs:
           cache-from: ${{ steps.flags.outputs.cache_from }}
           cache-to: ${{ steps.flags.outputs.cache_to }}
           build-args: |
-            CUDA_ARCHS=${{ inputs.cuda_archs || '120a' }}
-            BUILD_FP8=${{ github.event_name == 'workflow_dispatch' && inputs.build_fp8 == false && '0' || '1' }}
-            INSTALL_SAGE_ATTN=${{ github.event_name == 'workflow_dispatch' && inputs.install_sage_attn == false && '0' || '1' }}
-            INSTALL_FA4=${{ github.event_name == 'workflow_dispatch' && inputs.install_fa4 == true && '1' || '0' }}
-            BUNDLE_VOICE_WEIGHTS=${{ github.event_name == 'workflow_dispatch' && inputs.bundle_voice_weights == false && '0' || '1' }}
             MAX_JOBS=${{ inputs.max_jobs || '2' }}
-
-      - name: Smoke-test mock container
-        if: steps.flags.outputs.should_load == 'true'
-        run: |
-          IMAGE_TAG="$(echo "${{ steps.meta.outputs.tags }}" | head -n1)"
-          CID="$(docker run -d -p 8000:8000 -e ENGINE_BACKEND=mock "$IMAGE_TAG")"
-          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
-          for _ in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:8000/ready; then
-              exit 0
-            fi
-            sleep 1
-          done
-          docker logs "$CID"
-          exit 1

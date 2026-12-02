@@ -4,7 +4,6 @@ export interface OrchestratorConfigShape {
   readonly imageRepo: string;
   readonly imageTagFull: string;
   readonly imageTagVoice: string;
-  readonly imageTagMock: string;
   readonly startupTimeoutS: number;
   readonly readinessPollIntervalMs: number;
   readonly idleTimeoutS: number;
@@ -17,25 +16,9 @@ export interface OrchestratorConfigShape {
   readonly jwtIssuer: string | undefined;
   readonly jwtJwksUrl: string | undefined;
   readonly allowedAssetHosts: string | undefined;
-  readonly autoDownloadModels: boolean;
-  readonly modelVolumeDir: string | undefined;
   readonly hfToken: string | undefined;
   readonly videoCompileMode: string | undefined;
-  readonly voiceGpuIds: ReadonlyArray<string> | undefined;
-  readonly videoStandardGpuIds: ReadonlyArray<string> | undefined;
-  readonly videoHighGpuIds: ReadonlyArray<string> | undefined;
-  readonly dualStandardGpuIds: ReadonlyArray<string> | undefined;
-  readonly dualHighGpuIds: ReadonlyArray<string> | undefined;
 }
-
-const parseCsvOption = (opt: Option.Option<string>): ReadonlyArray<string> | undefined => {
-  if (Option.isNone(opt)) return undefined;
-  const items = opt.value
-    .split(",")
-    .map((s) => s.trim())
-    .filter((s) => s !== "");
-  return items.length > 0 ? items : undefined;
-};
 
 const cleanOpt = (opt: Option.Option<string>): string | undefined => {
   if (Option.isNone(opt)) return undefined;
@@ -47,7 +30,6 @@ export const defaultOrchestratorConfig: OrchestratorConfigShape = {
   imageRepo: "metamorph-engine",
   imageTagFull: "full",
   imageTagVoice: "voice",
-  imageTagMock: "mock",
   startupTimeoutS: 600,
   readinessPollIntervalMs: 2500,
   idleTimeoutS: 120,
@@ -60,15 +42,8 @@ export const defaultOrchestratorConfig: OrchestratorConfigShape = {
   jwtIssuer: undefined,
   jwtJwksUrl: undefined,
   allowedAssetHosts: undefined,
-  autoDownloadModels: false,
-  modelVolumeDir: undefined,
   hfToken: undefined,
   videoCompileMode: undefined,
-  voiceGpuIds: undefined,
-  videoStandardGpuIds: undefined,
-  videoHighGpuIds: undefined,
-  dualStandardGpuIds: undefined,
-  dualHighGpuIds: undefined,
 };
 
 export class OrchestratorConfig extends Context.Service<
@@ -95,9 +70,6 @@ export class OrchestratorConfig extends Context.Service<
       );
       const imageTagVoice = yield* Config.String("ENGINE_IMAGE_TAG_VOICE").pipe(
         Config.withDefault(defaultOrchestratorConfig.imageTagVoice),
-      );
-      const imageTagMock = yield* Config.String("ENGINE_IMAGE_TAG_MOCK").pipe(
-        Config.withDefault(defaultOrchestratorConfig.imageTagMock),
       );
       const startupTimeoutS = yield* Config.Int("ORCHESTRATOR_STARTUP_TIMEOUT_S").pipe(
         Config.withDefault(defaultOrchestratorConfig.startupTimeoutS),
@@ -131,25 +103,8 @@ export class OrchestratorConfig extends Context.Service<
       const allowedAssetHostsOpt = yield* Config.option(
         Config.String("ENGINE_ALLOWED_ASSET_HOSTS"),
       );
-      const autoDownloadModels = yield* Config.Boolean("ENGINE_AUTO_DOWNLOAD_MODELS").pipe(
-        Config.withDefault(defaultOrchestratorConfig.autoDownloadModels),
-      );
-      const modelVolumeDirOpt = yield* Config.option(Config.String("ENGINE_MODEL_VOLUME_DIR"));
       const hfTokenOpt = yield* Config.option(Config.Redacted("HF_TOKEN"));
       const videoCompileModeOpt = yield* Config.option(Config.String("ENGINE_VIDEO_COMPILE_MODE"));
-      const voiceGpuIdsOpt = yield* Config.option(Config.String("ORCHESTRATOR_VOICE_GPU_IDS"));
-      const videoStandardGpuIdsOpt = yield* Config.option(
-        Config.String("ORCHESTRATOR_VIDEO_STANDARD_GPU_IDS"),
-      );
-      const videoHighGpuIdsOpt = yield* Config.option(
-        Config.String("ORCHESTRATOR_VIDEO_HIGH_GPU_IDS"),
-      );
-      const dualStandardGpuIdsOpt = yield* Config.option(
-        Config.String("ORCHESTRATOR_DUAL_STANDARD_GPU_IDS"),
-      );
-      const dualHighGpuIdsOpt = yield* Config.option(
-        Config.String("ORCHESTRATOR_DUAL_HIGH_GPU_IDS"),
-      );
 
       const webhookBaseUrl = cleanOpt(webhookBaseUrlOpt)?.replace(/\/+$/, "");
 
@@ -159,7 +114,6 @@ export class OrchestratorConfig extends Context.Service<
         imageRepo,
         imageTagFull,
         imageTagVoice,
-        imageTagMock,
         startupTimeoutS,
         readinessPollIntervalMs,
         idleTimeoutS,
@@ -172,15 +126,8 @@ export class OrchestratorConfig extends Context.Service<
         jwtIssuer: cleanOpt(jwtIssuerOpt),
         jwtJwksUrl: cleanOpt(jwtJwksUrlOpt),
         allowedAssetHosts: cleanOpt(allowedAssetHostsOpt),
-        autoDownloadModels,
-        modelVolumeDir: cleanOpt(modelVolumeDirOpt),
         hfToken: hfTokenRaw === "" ? undefined : hfTokenRaw,
         videoCompileMode: cleanOpt(videoCompileModeOpt),
-        voiceGpuIds: parseCsvOption(voiceGpuIdsOpt),
-        videoStandardGpuIds: parseCsvOption(videoStandardGpuIdsOpt),
-        videoHighGpuIds: parseCsvOption(videoHighGpuIdsOpt),
-        dualStandardGpuIds: parseCsvOption(dualStandardGpuIdsOpt),
-        dualHighGpuIds: parseCsvOption(dualHighGpuIdsOpt),
       });
     }),
   );
