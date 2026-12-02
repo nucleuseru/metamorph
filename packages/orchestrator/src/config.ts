@@ -2,7 +2,7 @@ import { Config, Context, Effect, Layer, Option, Redacted } from "effect";
 
 export interface OrchestratorConfigShape {
   readonly imageRepo: string;
-  readonly imageTagFull: string;
+  readonly imageTagVideo: string;
   readonly imageTagVoice: string;
   readonly startupTimeoutS: number;
   readonly readinessPollIntervalMs: number;
@@ -28,7 +28,7 @@ const cleanOpt = (opt: Option.Option<string>): string | undefined => {
 
 export const defaultOrchestratorConfig: OrchestratorConfigShape = {
   imageRepo: "metamorph-engine",
-  imageTagFull: "full",
+  imageTagVideo: "video",
   imageTagVoice: "voice",
   startupTimeoutS: 600,
   readinessPollIntervalMs: 2500,
@@ -65,8 +65,8 @@ export class OrchestratorConfig extends Context.Service<
       const imageRepo = yield* Config.String("ENGINE_IMAGE_REPO").pipe(
         Config.withDefault(defaultOrchestratorConfig.imageRepo),
       );
-      const imageTagFull = yield* Config.String("ENGINE_IMAGE_TAG_FULL").pipe(
-        Config.withDefault(defaultOrchestratorConfig.imageTagFull),
+      const imageTagVideo = yield* Config.String("ENGINE_IMAGE_TAG_VIDEO").pipe(
+        Config.withDefault(defaultOrchestratorConfig.imageTagVideo),
       );
       const imageTagVoice = yield* Config.String("ENGINE_IMAGE_TAG_VOICE").pipe(
         Config.withDefault(defaultOrchestratorConfig.imageTagVoice),
@@ -112,7 +112,7 @@ export class OrchestratorConfig extends Context.Service<
 
       return OrchestratorConfig.of({
         imageRepo,
-        imageTagFull,
+        imageTagVideo,
         imageTagVoice,
         startupTimeoutS,
         readinessPollIntervalMs,

@@ -63,7 +63,7 @@ export function resolveHardwareProfile(input: ResolveHardwareInput): HardwareSpe
     gpuName = input.gpuTypeOverride;
   }
 
-  const tag = imageTarget === "voice" ? input.config.imageTagVoice : input.config.imageTagFull;
+  const tag = imageTarget === "voice" ? input.config.imageTagVoice : input.config.imageTagVideo;
   const image = input.imageOverride ?? `${input.config.imageRepo}:${tag}`;
 
   return {
