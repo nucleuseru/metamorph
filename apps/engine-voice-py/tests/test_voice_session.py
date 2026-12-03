@@ -102,8 +102,8 @@ def test_voice_pod_streams_and_hot_swaps_reference_audio(
             assert started["voice_active"] is True
             assert started["video_active"] is False
 
-            # Send 400ms voiced PCM chunk
-            voiced = make_pcm16_chunk(freq_hz=440.0, duration_s=0.4, sr=22050, amplitude=0.6)
+            # Send 320ms voiced PCM chunk
+            voiced = make_pcm16_chunk(freq_hz=440.0, duration_s=0.32, sr=22050, amplitude=0.6)
             ws.send_bytes(
                 pack_frame(Track.AUDIO, AudioCodec.PCM_S16LE, seq=1, pts_us=200_000, payload=voiced)
             )
@@ -115,7 +115,7 @@ def test_voice_pod_streams_and_hot_swaps_reference_audio(
             assert len(payload) == len(voiced)
 
             # Send silent chunks past 0.5s hangover -> VAD marks SILENCE
-            silent = b"\x00\x00" * 8820
+            silent = b"\x00\x00" * 7056
             ws.send_bytes(
                 pack_frame(Track.AUDIO, AudioCodec.PCM_S16LE, seq=2, pts_us=900_000, payload=silent)
             )

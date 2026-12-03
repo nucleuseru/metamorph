@@ -89,11 +89,15 @@ class MetamorphSyncedPlaybackProcessor extends AudioWorkletProcessor {
       typeof blockTimeS === "number" && Number.isFinite(blockTimeS) && blockTimeS > 0.02
         ? blockTimeS
         : 0.4;
+    const primeJitterS = Math.min(0.25, Math.max(0.12, safeBlockS * 0.6));
     this.minPrimeSamples = Math.round(
-      sampleRate * Math.min(0.45, Math.max(0.10, safeBlockS * 0.85)),
+      sampleRate * Math.min(0.75, Math.max(0.16, safeBlockS + primeJitterS)),
     );
     this.maxPrimeSamples = Math.round(
-      sampleRate * Math.min(1.5, Math.max(0.50, safeBlockS * 2.5)),
+      sampleRate * Math.min(1.5, Math.max(0.60, safeBlockS * 3.0)),
+    );
+    this.bypassTrimThresholdSamples = Math.round(
+      sampleRate * Math.min(1.4, Math.max(0.70, safeBlockS * 3.0)),
     );
     this.maxBufferSamples = Math.round(sampleRate * Math.max(3.5, safeBlockS * 7.0));
     this.ensureCapacity(this.maxBufferSamples + Math.round(sampleRate * 1.5));
@@ -185,6 +189,17 @@ class MetamorphSyncedPlaybackProcessor extends AudioWorkletProcessor {
     }
 
     this.maybeFinishPriming();
+
+    if (
+      this.desiredWorkletPtsMs === null &&
+      !this.priming &&
+      this.available > this.bypassTrimThresholdSamples
+    ) {
+      const excessMs = ((this.available - this.minPrimeSamples) / sampleRate) * 1000;
+      if (excessMs > 20) {
+        this.handleSilenceTrim(excessMs);
+      }
+    }
   }
 
   maybeFinishPriming() {

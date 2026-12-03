@@ -7,7 +7,7 @@ import builtins
 import sys
 import types
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 import pytest
@@ -610,7 +610,7 @@ def test_seedvc_warmup_exercises_infer_window_and_vocoder_runs_outside_autocast(
     # Warmup runs fast 2-step cfm.inference + HiFT outside autocast with fp32 mel, then clears ref
     assert state["cfm_calls"] == 1
     assert state["diffusion_steps"] == [2]
-    assert state["cfg_rates"] == [0.5]
+    assert state["cfg_rates"] == [0.7]
     assert state["hift_autocast_depths"] == [0]
     assert state["hift_dtypes"] == [np.float32]
     assert pipe.has_reference_audio is False
@@ -620,10 +620,10 @@ def test_seedvc_warmup_exercises_infer_window_and_vocoder_runs_outside_autocast(
     pipe.set_reference_audio(np.ones(22050, dtype=np.float32) * 0.1, 22050)
     assert pipe.has_reference_audio is True
 
-    # Silent chunk (400ms = 20 * 441 = 8820 samples) -> VAD marks SILENCE without running cfm
+    # Silent chunk (320ms = 16 * 441 = 7056 samples) -> VAD marks SILENCE without running cfm
     silent_outs = sess.push_audio(
         AudioChunkIn(
-            samples=np.zeros(8820, dtype=np.float32),
+            samples=np.zeros(7056, dtype=np.float32),
             sample_rate=22050,
             codec=AudioCodec.PCM_S16LE,
             seq=1,
@@ -634,21 +634,21 @@ def test_seedvc_warmup_exercises_infer_window_and_vocoder_runs_outside_autocast(
     assert bool(silent_outs[0].flags & FrameFlags.SILENCE) is True
     assert state["cfm_calls"] == 1
 
-    # Voiced chunk -> runs infer_window with balanced 25 steps + HiFT outside autocast
-    voiced = (0.2 * np.sin(2.0 * np.pi * 220.0 * np.arange(8820) / 22050.0)).astype(np.float32)
+    # Voiced chunk -> runs infer_window with balanced 20 steps + HiFT outside autocast
+    voiced = (0.2 * np.sin(2.0 * np.pi * 220.0 * np.arange(7056) / 22050.0)).astype(np.float32)
     voiced_outs = sess.push_audio(
         AudioChunkIn(
             samples=voiced,
             sample_rate=22050,
             codec=AudioCodec.PCM_S16LE,
             seq=2,
-            pts_us=400_000,
+            pts_us=320_000,
         )
     )
     assert len(voiced_outs) == 1
     assert bool(voiced_outs[0].flags & FrameFlags.SPEECH_ACTIVE) is True
     assert state["cfm_calls"] == 2
-    assert state["diffusion_steps"] == [2, 25]
+    assert state["diffusion_steps"] == [2, 20]
     assert state["hift_autocast_depths"] == [0, 0]
     assert state["hift_dtypes"] == [np.float32, np.float32]
 
@@ -693,22 +693,20 @@ def test_prepare_reference_audio_trims_silence_removes_dc_and_normalizes() -> No
 
 
 def test_voice_engine_defaults_favor_high_clarity() -> None:
-    """Verify balanced 25-step Seed-VC & fast startup parameters stay internally consistent."""
+    """Verify balanced 20-step Seed-VC & fast startup parameters stay internally consistent."""
     settings = VoiceEngineSettings()
-    assert settings.voice_diffusion_steps == 25
+    assert settings.voice_diffusion_steps == 20
     assert settings.voice_warmup_diffusion_steps == 2
     assert settings.voice_model_dir == "/models"
-    assert settings.voice_cfg_rate == 0.5
+    assert settings.voice_cfg_rate == 0.7
     assert settings.voice_max_prompt_length_s == 8.0
     assert settings.voice_extra_context_left_s == 3.0
     assert settings.voice_extra_dit_context_left_s == 1.5
     assert settings.voice_extra_context_right_s == 0.12
     assert settings.voice_crossfade_s == 0.08
-    assert settings.voice_block_time_s == 0.4
+    assert settings.voice_block_time_s == 0.32
     assert settings.voice_vad_hangover_s == 0.5
-    assert settings.voice_vad_threshold_db == -42.0
-    assert settings.voice_hift_mixed_precision is False
-    assert settings.voice_hift_left_context_s == 0.6
+    assert settings.voice_vad_threshold_db == -48.0
 
     session_cfg = AudioSessionConfig()
     assert session_cfg.diffusion_steps == settings.voice_diffusion_steps
@@ -1364,203 +1362,13 @@ def test_stateful_audio_resampler_preserves_continuity_and_spectrum(
     np.testing.assert_allclose(r_id.process(chunks[0]), chunks[0], atol=1e-7)
 
 
-def test_seedvc_accel_weight_norm_fold_and_hift_patch() -> None:
-    """Verify fold_all_weight_norms and patch_hift_generator behavior on fake modules."""
-    from metamorph_engine_voice.pipelines.seedvc_accel import (
-        compute_needed_hift_mel_frames,
-        fold_all_weight_norms,
-        patch_hift_generator,
-    )
+def test_seedvc_session_resets_pending_and_reanchors_pts_on_discontinuity() -> None:
+    """Verify PTS gaps (mute/unmute or dropped chunks) discard stale audio and re-anchor PTS."""
+    from contextlib import nullcontext
 
-    removed: list[str] = []
+    from metamorph_engine_voice.pipelines.voice_seedvc import SeedVCVoiceSession, _LoadedSeedVC
 
-    class _SubMod:
-        def __init__(self, name: str, params: dict[str, Any]) -> None:
-            self.name = name
-            self._parameters = params
-
-    class _ParentMod:
-        def __init__(self) -> None:
-            self.subs = [
-                _SubMod("conv1", {"weight_g": 1, "weight_v": 2}),
-                _SubMod("conv2", {"weight": 3}),
-                _SubMod("conv3", {"weight_g": 4, "weight_v": 5}),
-            ]
-
-        def modules(self) -> list[_SubMod]:
-            return self.subs
-
-    fake_torch_wn = types.SimpleNamespace(
-        nn=types.SimpleNamespace(
-            utils=types.SimpleNamespace(
-                remove_weight_norm=lambda m: removed.append(m.name),
-            )
-        )
-    )
-    assert fold_all_weight_norms(_ParentMod(), fake_torch_wn) == 2
-    assert removed == ["conv1", "conv3"]
-
-    assert (
-        compute_needed_hift_mel_frames(
-            output_len=9261, tail_len=2646, sr=22050, hop_length=256, left_context_s=0.25
-        )
-        == 71
-    )
-
-    # Verify patch_hift_generator vectorizes SineGen and runs _stft/_istft with GPU window
-    class _Vec:
-        def __init__(self, arr: np.ndarray, dev: str = "cpu") -> None:
-            self.arr = np.asarray(arr, dtype=np.float32)
-            self.dev = dev
-
-        @property
-        def device(self) -> Any:
-            return types.SimpleNamespace(type="cuda" if "cuda" in self.dev else "cpu")
-
-        @property
-        def shape(self) -> tuple[int, ...]:
-            return self.arr.shape
-
-        @property
-        def dtype(self) -> Any:
-            return np.float32
-
-        def view(self, *s: int) -> _Vec:
-            return _Vec(self.arr.reshape(*s), self.dev)
-
-        def size(self, dim: int | None = None) -> Any:
-            return self.arr.shape if dim is None else self.arr.shape[dim]
-
-        def float(self) -> _Vec:
-            return _Vec(self.arr.astype(np.float32), self.dev)
-
-        def to(self, *_args: Any, device: Any = None, dtype: Any = None) -> _Vec:
-            del dtype
-            d = str(device) if device is not None else self.dev
-            return _Vec(self.arr, d)
-
-        def uniform_(self, lo: builtins.float, hi: builtins.float) -> _Vec:
-            self.arr[:] = (lo + hi) * 0.5 + 0.25
-            return self
-
-        def __getitem__(self, idx: Any) -> _Vec:
-            return _Vec(self.arr[idx], self.dev)
-
-        def __setitem__(self, idx: Any, val: Any) -> None:
-            self.arr[idx] = val.arr if isinstance(val, _Vec) else val
-
-        def __truediv__(self, other: Any) -> _Vec:
-            rhs = other.arr if isinstance(other, _Vec) else other
-            return _Vec(self.arr / rhs, self.dev)
-
-        def __mul__(self, other: Any) -> _Vec:
-            rhs = other.arr if isinstance(other, _Vec) else other
-            return _Vec(self.arr * rhs, self.dev)
-
-        def __rmul__(self, other: Any) -> _Vec:
-            rhs = other.arr if isinstance(other, _Vec) else other
-            return _Vec(rhs * self.arr, self.dev)
-
-        def __add__(self, other: Any) -> _Vec:
-            rhs = other.arr if isinstance(other, _Vec) else other
-            return _Vec(self.arr + rhs, self.dev)
-
-        def __radd__(self, other: Any) -> _Vec:
-            rhs = other.arr if isinstance(other, _Vec) else other
-            return _Vec(rhs + self.arr, self.dev)
-
-        def __rsub__(self, other: Any) -> _Vec:
-            rhs = other.arr if isinstance(other, _Vec) else other
-            return _Vec(rhs - self.arr, self.dev)
-
-        def __gt__(self, other: Any) -> _Vec:
-            rhs = other.arr if isinstance(other, _Vec) else other
-            return _Vec((self.arr > rhs).astype(np.float32), self.dev)
-
-    class _Ctx:
-        def __enter__(self) -> None:
-            pass
-
-        def __exit__(self, *_a: object) -> None:
-            pass
-
-    fake_torch_hift = types.SimpleNamespace(
-        float32=np.float32,
-        bfloat16=np.float32,
-        nn=types.SimpleNamespace(functional=types.SimpleNamespace(leaky_relu=lambda x, *_a: x)),
-        cuda=types.SimpleNamespace(is_bf16_supported=lambda: False),
-        autocast=lambda **_kw: _Ctx(),
-        no_grad=lambda: _Ctx(),
-        arange=lambda start, end, device=None, dtype=None: _Vec(
-            np.arange(start, end, dtype=np.float32), str(device or "cpu")
-        ),
-        empty=lambda shape, device=None, dtype=None: _Vec(
-            np.empty(shape, dtype=np.float32), str(device or "cpu")
-        ),
-        cumsum=lambda x, dim=-1: _Vec(np.cumsum(x.arr, axis=dim), x.dev),
-        remainder=lambda x, y: _Vec(np.remainder(x.arr, y), x.dev),
-        sin=lambda x: _Vec(np.sin(x.arr), x.dev),
-        randn_like=lambda x: _Vec(np.zeros_like(x.arr), x.dev),
-    )
-
-    sin_gen = types.SimpleNamespace(
-        harmonic_num=2,
-        sampling_rate=22050,
-        sine_amp=0.1,
-        noise_std=0.003,
-        voiced_threshold=10.0,
-        forward=lambda f0: None,
-    )
-    hift = types.SimpleNamespace(
-        stft_window=_Vec(np.ones(16), "cpu"),
-        m_source=types.SimpleNamespace(l_sin_gen=sin_gen),
-        _stft=lambda x: x,
-        _istft=lambda m, p: m,
-        ups=[],
-        resblocks=[],
-        source_downs=[],
-        source_resblocks=[],
-        conv_pre=object(),
-        conv_post=object(),
-        f0_predictor=object(),
-        istft_params={"n_fft": 16, "hop_len": 4},
-        num_upsamples=0,
-        num_kernels=0,
-        lrelu_slope=0.1,
-        audio_limit=0.99,
-    )
-    dev_cuda = types.SimpleNamespace(type="cuda")
-    assert patch_hift_generator(hift, fake_torch_hift, dev_cuda, mixed_precision=False) is True
-    assert "cuda" in hift.stft_window.dev
-    sines, uv, noise = hift.m_source.l_sin_gen.forward(_Vec(np.full((1, 1, 8), 220.0), "cuda:0"))
-    assert sines.shape == (1, 3, 8)
-    assert np.all(uv.arr == 1.0)
-    assert np.all(noise.arr == 0.0)
-
-
-def test_seedvc_accel_hoisted_euler_fast_lr_silence_sola_and_graph_fallback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify hoisted solve_euler math, fast_length_regulate, silence SOLA skip, and fallback."""
-    from metamorph_engine_voice.pipelines.seedvc_accel import (
-        CfmGraphCache,
-        HiftGraphCache,
-        XlsrGraphCache,
-        fast_length_regulate,
-        patch_seedvc_dit_and_cfm,
-        solve_euler_fast,
-    )
-    from metamorph_engine_voice.pipelines.voice_seedvc import SeedVCVoiceSession
-
-    class _NullCtx:
-        def __enter__(self) -> None:
-            pass
-
-        def __exit__(self, *_a: object) -> None:
-            pass
-
-    # 1. Pure-NumPy tensor supporting linear, attention, transformer, and Euler ODE ops
-    class _MatTensor:
+    class _Tensor:
         def __init__(self, data: np.ndarray) -> None:
             self.arr = np.asarray(data, dtype=np.float32)
 
@@ -1568,1040 +1376,206 @@ def test_seedvc_accel_hoisted_euler_fast_lr_silence_sola_and_graph_fallback(
         def shape(self) -> tuple[int, ...]:
             return self.arr.shape
 
-        @property
-        def device(self) -> Any:
-            return types.SimpleNamespace(type="cpu")
-
-        @property
-        def T(self) -> _MatTensor:
-            return _MatTensor(self.arr.T)
-
-        def size(self, dim: int | None = None) -> Any:
-            return self.arr.shape if dim is None else self.arr.shape[dim]
-
         def numel(self) -> int:
             return int(self.arr.size)
 
-        def item(self) -> Any:
+        def item(self) -> float | int:
             return self.arr.item()
 
-        def clone(self) -> _MatTensor:
-            return _MatTensor(self.arr.copy())
-
-        def detach(self) -> _MatTensor:
+        def to(self, *args: Any, **kwargs: Any) -> _Tensor:
             return self
 
-        def cpu(self) -> _MatTensor:
+        def squeeze(self, dim: int | None = None) -> _Tensor:
+            return _Tensor(np.squeeze(self.arr))
+
+        def unsqueeze(self, dim: int) -> _Tensor:
+            return _Tensor(np.expand_dims(self.arr, axis=dim))
+
+        def detach(self) -> _Tensor:
+            return self
+
+        def cpu(self) -> _Tensor:
             return self
 
         def numpy(self) -> np.ndarray:
             return self.arr
 
-        def float(self) -> _MatTensor:
-            return _MatTensor(self.arr.astype(np.float32))
-
-        def to(self, *_a: Any, **_kw: Any) -> _MatTensor:
-            return self
-
-        def contiguous(self) -> _MatTensor:
-            return self
-
-        def transpose(self, d0: int, d1: int) -> _MatTensor:
-            return _MatTensor(np.swapaxes(self.arr, d0, d1))
-
-        def view(self, *s: int) -> _MatTensor:
-            return _MatTensor(self.arr.reshape(*s))
-
-        def unsqueeze(self, dim: int) -> _MatTensor:
-            return _MatTensor(np.expand_dims(self.arr, axis=dim))
-
-        def squeeze(self, dim: int | None = None) -> _MatTensor:
-            arr = np.squeeze(self.arr, axis=dim) if dim is not None else np.squeeze(self.arr)
-            return _MatTensor(arr)
-
-        def expand(self, *s: int) -> _MatTensor:
-            target = [self.arr.shape[i] if v == -1 else v for i, v in enumerate(s)]
-            return _MatTensor(np.broadcast_to(self.arr, tuple(target)).copy())
-
-        def split(self, sizes: list[int], dim: int = -1) -> list[_MatTensor]:
-            parts: list[_MatTensor] = []
-            off = 0
-            for sz in sizes:
-                sl = [slice(None)] * self.arr.ndim
-                sl[dim] = slice(off, off + sz)
-                parts.append(_MatTensor(self.arr[tuple(sl)].copy()))
-                off += sz
-            return parts
-
-        def chunk(self, n: int, dim: int = 0) -> list[_MatTensor]:
-            return [_MatTensor(p.copy()) for p in np.array_split(self.arr, n, axis=dim)]
-
-        def repeat_interleave(self, n: int, dim: int = 1) -> _MatTensor:
-            raise AssertionError("repeat_interleave should be skipped when n_head == n_local_heads")
-
-        def __getitem__(self, idx: Any) -> _MatTensor:
-            if isinstance(idx, _MatTensor):
-                return _MatTensor(self.arr[idx.arr.astype(np.int64)])
-            return _MatTensor(self.arr[idx])
-
-        def __setitem__(self, idx: Any, val: Any) -> None:
-            self.arr[idx] = val.arr if isinstance(val, _MatTensor) else val
-
-        def __add__(self, other: Any) -> _MatTensor:
-            return _MatTensor(self.arr + (other.arr if isinstance(other, _MatTensor) else other))
-
-        def __sub__(self, other: Any) -> _MatTensor:
-            return _MatTensor(self.arr - (other.arr if isinstance(other, _MatTensor) else other))
-
-        def __rsub__(self, other: Any) -> _MatTensor:
-            return _MatTensor((other.arr if isinstance(other, _MatTensor) else other) - self.arr)
-
-        def __mul__(self, other: Any) -> _MatTensor:
-            return _MatTensor(self.arr * (other.arr if isinstance(other, _MatTensor) else other))
-
-        def __rmul__(self, other: Any) -> _MatTensor:
-            return _MatTensor((other.arr if isinstance(other, _MatTensor) else other) * self.arr)
-
-        def __truediv__(self, other: Any) -> _MatTensor:
-            return _MatTensor(self.arr / (other.arr if isinstance(other, _MatTensor) else other))
-
-        def __pow__(self, power: Any) -> _MatTensor:
-            return _MatTensor(self.arr**power)
-
-        def __imul__(self, other: Any) -> _MatTensor:
-            self.arr *= other.arr if isinstance(other, _MatTensor) else other
-            return self
-
-        def __iadd__(self, other: Any) -> _MatTensor:
-            self.arr += other.arr if isinstance(other, _MatTensor) else other
-            return self
-
-    rng = np.random.default_rng(7)
-    dim = 4
-    n_heads = 2
-    head_dim = 2
-    in_ch = 2
-
-    def _lin(in_f: int, out_f: int) -> Any:
-        w = _MatTensor(rng.normal(scale=0.1, size=(out_f, in_f)))
-        b = _MatTensor(rng.normal(scale=0.05, size=(out_f,)))
-        mod = types.SimpleNamespace(weight=w, bias=b)
-
-        def _call(x: _MatTensor) -> _MatTensor:
-            return _MatTensor(x.arr @ w.arr.T + b.arr)
-
-        mod = types.SimpleNamespace(weight=w, bias=b, __call__=_call)
-        return mod
-
-    class _Lin:
-        def __init__(self, in_f: int, out_f: int) -> None:
-            self.weight = _MatTensor(rng.normal(scale=0.1, size=(out_f, in_f)))
-            self.bias = _MatTensor(rng.normal(scale=0.05, size=(out_f,)))
-
-        def __call__(self, x: _MatTensor) -> _MatTensor:
-            return _MatTensor(x.arr @ self.weight.arr.T + self.bias.arr)
-
-    attn_masks_seen: list[Any] = []
-
-    def _sdpa(
-        q: _MatTensor,
-        k: _MatTensor,
-        v: _MatTensor,
-        attn_mask: Any = None,
-        **_kw: Any,
-    ) -> _MatTensor:
-        del q, k
-        attn_masks_seen.append(attn_mask)
-        return v
-
-    fake_f = types.SimpleNamespace(
-        linear=lambda x, w, b=None: _MatTensor(x.arr @ w.arr.T + (b.arr if b is not None else 0.0)),
-        scaled_dot_product_attention=_sdpa,
-        interpolate=lambda x, size, mode="nearest": _MatTensor(
-            np.repeat(x.arr, max(1, size // x.arr.shape[-1] + 1), axis=-1)[..., :size]
-        ),
-    )
-
-    class _FakeAttn:
-        n_head = n_heads
-        n_local_heads = n_heads
-        head_dim = 2
-        kv_cache = None
-
-        def __init__(self) -> None:
-            self.wqkv = _Lin(dim, dim * 3)
-            self.wo = _Lin(dim, dim)
-
-        def forward(self, *_a: Any, **_kw: Any) -> _MatTensor:
-            raise AssertionError("_FakeAttn.forward should be patched")
-
-    class _FakeBlock:
-        def __init__(self) -> None:
-            self.attention = _FakeAttn()
-
-        def __call__(
-            self,
-            x: _MatTensor,
-            c: Any,
-            input_pos: Any,
-            freqs_cis: Any,
-            mask: Any,
-            *_a: Any,
-        ) -> _MatTensor:
-            del c
-            return x + self.attention.forward(x, freqs_cis, mask, input_pos)
-
-    class _FakeTransformer:
-        training = False
-        norm = staticmethod(lambda x, _c: x)
-
-        def __init__(self) -> None:
-            self.freqs_cis = _MatTensor(np.zeros((32, head_dim), dtype=np.float32))
-            self.causal_mask = _MatTensor(np.tril(np.ones((32, 32), dtype=bool)))
-            self.layers = [_FakeBlock()]
-
-        def forward(self, *_a: Any, **_kw: Any) -> _MatTensor:
-            raise AssertionError("_FakeTransformer.forward should be patched")
-
-        def __call__(self, *args: Any, **kwargs: Any) -> Any:
-            return self.forward(*args, **kwargs)
-
-    class _FakeEstimator:
-        training = False
-        is_causal = False
-        final_layer_type = "mlp"
-        in_channels = in_ch
-        transformer_style_condition = True
-        style_as_token = True
-        time_as_token = True
-        long_skip_connection = False
-        cond_projection = _Lin(dim, dim)
-        cond_x_merge_linear = _Lin(in_ch * 2 + dim, dim)
-        style_in = _Lin(3, dim)
-        t_embedder = staticmethod(
-            lambda t: _MatTensor(np.broadcast_to(t.arr[:, None], (t.arr.shape[0], dim)).copy())
-        )
-        final_mlp = _Lin(dim, in_ch)
-        input_pos = _MatTensor(np.arange(32, dtype=np.int64))
-        transformer = _FakeTransformer()
-
-    class _FakeCfm:
-        in_channels = in_ch
-        zero_prompt_speech_token = False
-        estimator = _FakeEstimator()
-
-        def solve_euler(self, *_a: Any) -> None:
-            pass
-
-    fake_torch_mat = types.SimpleNamespace(
-        zeros_like=lambda x: _MatTensor(np.zeros_like(x.arr)),
-        cat=lambda parts, dim=0: _MatTensor(np.concatenate([p.arr for p in parts], axis=dim)),
-        linspace=lambda a, b, n, device=None: _MatTensor(np.linspace(a, b, n, dtype=np.float32)),
-        zeros=lambda *s: _MatTensor(np.zeros(*s, dtype=np.float32)),
-        randn=lambda s, device=None: _MatTensor(np.zeros(s, dtype=np.float32)),
-        LongTensor=lambda vals: _MatTensor(np.asarray(vals, dtype=np.int64)),
-    )
-
-    dit_mod_name = _FakeEstimator.__module__
-    monkeypatch.setattr(
-        sys.modules[dit_mod_name], "apply_rotary_emb", lambda x, _f: x, raising=False
-    )
-
-    fake_model = types.SimpleNamespace(cfm=_FakeCfm())
-    assert patch_seedvc_dit_and_cfm(fake_model, fake_torch_mat, fake_f) is True
-
-    x0 = _MatTensor(rng.normal(size=(1, in_ch, 6)))
-    prompt0 = _MatTensor(rng.normal(size=(1, in_ch, 2)))
-    mu0 = _MatTensor(rng.normal(size=(1, 6, dim)))
-    style0 = _MatTensor(rng.normal(size=(1, 3)))
-    t_span = _MatTensor(np.linspace(0.0, 1.0, 4, dtype=np.float32))
-    out_fast = solve_euler_fast(
-        fake_model.cfm,
-        x0,
-        prompt0,
-        mu0,
-        style0,
-        t_span,
-        0.7,
-        torch_mod=fake_torch_mat,
-        torch_f=fake_f,
-    )
-    assert out_fast.shape == (1, in_ch, 6)
-    assert attn_masks_seen and all(m is None for m in attn_masks_seen)
-
-    # Verify biases on cond_projection and style_in contributed on the null CFG branch
-    # by manually checking one step with original reference math
-    est = fake_model.cfm.estimator
-    px = np.zeros_like(x0.arr)
-    px[..., :2] = prompt0.arr
-    x_ref = x0.arr.copy()
-    x_ref[..., :2] = 0.0
-    t_cur = np.float32(0.0)
-    for s_idx in range(1, 4):
-        dt = t_span.arr[s_idx] - t_span.arr[s_idx - 1]
-        t_b = np.array([t_cur, t_cur], dtype=np.float32)
-        t1 = np.broadcast_to(t_b[:, None], (2, dim)).copy()
-        s_px = np.concatenate([px, np.zeros_like(px)], axis=0).transpose(0, 2, 1)
-        mu_pair = np.concatenate([mu0.arr, np.zeros_like(mu0.arr)], axis=0)
-        st_pair = np.concatenate([style0.arr, np.zeros_like(style0.arr)], axis=0)
-        s_mu = est.cond_projection(_MatTensor(mu_pair)).arr
-        s_st = est.style_in(_MatTensor(st_pair)).arr
-        x_pair_t = np.concatenate([x_ref, x_ref], axis=0).transpose(0, 2, 1)
-        x_in = est.cond_x_merge_linear(
-            _MatTensor(np.concatenate([x_pair_t, s_px, s_mu], axis=-1))
-        ).arr
-        x_in = np.concatenate([t1[:, None, :], s_st[:, None, :], x_in], axis=1)
-        qkv = est.transformer.layers[0].attention.wqkv(_MatTensor(x_in)).arr
-        v_p = qkv.reshape(2, 8, 3, dim)[:, :, 2, :]
-        h_blk = x_in + est.transformer.layers[0].attention.wo(_MatTensor(v_p)).arr
-        out_p = est.final_mlp(_MatTensor(h_blk[:, 2:])).arr.transpose(0, 2, 1)
-        dphi = 1.7 * out_p[0:1] - 0.7 * out_p[1:2]
-        x_ref = x_ref + dt * dphi
-        x_ref[:, :, :2] = 0.0
-        t_cur += dt
-    np.testing.assert_allclose(out_fast.arr, x_ref, atol=1e-5)
-
-    # 2. Verify fast_length_regulate matches InterpolateRegulator without sequence_mask
-    class _FastReg:
-        training = False
-        is_discrete = False
-        f0_condition = False
-        interpolate = True
-        content_in_proj = _Lin(4, 4)
-        model = staticmethod(lambda z: z)
-
-        def __call__(self, *_a: Any, **_kw: Any) -> Any:
-            raise AssertionError("slow path with sequence_mask should be bypassed")
-
-    reg = _FastReg()
-    s_alt = _MatTensor(rng.normal(size=(1, 3, 4)))
-    out_lr = fast_length_regulate(reg, s_alt, 6, fake_torch_mat, fake_f)
-    expected_lr = fake_f.interpolate(reg.content_in_proj(s_alt).transpose(1, 2), size=6).transpose(
-        1, 2
-    )
-    np.testing.assert_allclose(out_lr.arr, expected_lr.arr, atol=1e-6)
-
-    # 3. Graph caches fall back cleanly on CPU
-    cpu_dev = types.SimpleNamespace(type="cpu")
-    xlsr_c = XlsrGraphCache(fake_torch_mat, cpu_dev, lambda w: w + 1.0, enabled=True)
-    np.testing.assert_allclose(xlsr_c.run(_MatTensor(np.ones((1, 4)))).arr, np.full((1, 4), 2.0))
-    hift_c = HiftGraphCache(fake_torch_mat, cpu_dev, lambda m: m * 3.0, enabled=True)
-    np.testing.assert_allclose(hift_c.run(_MatTensor(np.ones((1, 2, 4)))).arr, np.full((2, 4), 3.0))
-    cfm_c = CfmGraphCache(fake_torch_mat, fake_f, cpu_dev, np.float32, fake_model, enabled=True)
-    assert cfm_c._cuda_graph_supported() is False
-
-    # 4. Verify SeedVCVoiceSession skips SOLA conv1d on consecutive silence blocks
-    conv_calls = 0
-
-    def _counting_conv1d(x: _MatTensor, w: _MatTensor) -> _MatTensor:
-        del x, w
-        nonlocal conv_calls
-        conv_calls += 1
-        return _MatTensor(np.ones((1, 1, 1), dtype=np.float32))
-
-    sola_torch = types.SimpleNamespace(
-        float32=np.float32,
-        zeros=lambda *s, **_kw: _MatTensor(np.zeros(s, dtype=np.float32)),
-        ones=lambda *s, **_kw: _MatTensor(np.ones(s, dtype=np.float32)),
-        linspace=lambda a, b, steps=1, **_kw: _MatTensor(
-            np.linspace(a, b, steps, dtype=np.float32)
-        ),
-        sin=lambda x: _MatTensor(np.sin(x.arr)),
-        sqrt=lambda x: _MatTensor(np.sqrt(x.arr)),
-        from_numpy=lambda arr: _MatTensor(arr),
-        argmax=lambda x, dim=0: _MatTensor(np.array(0)),
-        zeros_like=lambda x: _MatTensor(np.zeros_like(x.arr)),
-        inference_mode=lambda: _NullCtx(),
-    )
-    sola_f = types.SimpleNamespace(
-        conv1d=_counting_conv1d,
-        pad=lambda t, p: _MatTensor(np.pad(t.arr, (p[0], p[1]))),
-    )
-    fake_ta = types.SimpleNamespace(
-        transforms=types.SimpleNamespace(
-            Resample=lambda **_kw: types.SimpleNamespace(to=lambda _d: lambda x: x)
-        )
-    )
-    loaded = types.SimpleNamespace(
-        torch=sola_torch,
-        torchaudio=fake_ta,
-        F=sola_f,
-        device=cpu_dev,
-        sr=22050,
-    )
-    fake_pipe = types.SimpleNamespace(
-        settings=VoiceEngineSettings(voice_vad_backend="rms", voice_vad_hangover_s=0.0),
-        infer_lock=_NullCtx(),
-        cuda_stream=None,
-        has_reference_audio=True,
-        require_loaded=lambda: loaded,
-        infer_window=lambda **_kw: _MatTensor(np.ones(16000, dtype=np.float32)),
-    )
-    sess = SeedVCVoiceSession(cast(Any, fake_pipe), AudioSessionConfig(vad_threshold_db=-20.0))
-    # Speech block sets _sola_is_silent=False (conv1d runs)
-    voiced_blk = (0.5 * np.sin(2.0 * np.pi * 220.0 * np.arange(8820) / 22050.0)).astype(np.float32)
-    sess.push_audio(AudioChunkIn(voiced_blk, 22050, AudioCodec.PCM_S16LE, seq=1, pts_us=0))
-    after_speech = conv_calls
-    assert after_speech == 2
-
-    # First silent block after speech fades out tail using conv1d
-    silent_blk = np.zeros(8820, dtype=np.float32)
-    sess.push_audio(AudioChunkIn(silent_blk, 22050, AudioCodec.PCM_S16LE, seq=2, pts_us=400_000))
-    after_first_silence = conv_calls
-    assert after_first_silence == 4
-
-    # Subsequent consecutive silent blocks skip SOLA conv1d completely
-    sess.push_audio(AudioChunkIn(silent_blk, 22050, AudioCodec.PCM_S16LE, seq=3, pts_us=640_000))
-    assert conv_calls == after_first_silence
-
-
-def test_hift_conv_stft_istft_roundtrip_and_no_sync() -> None:
-    """Verify patched HiFT _stft/_istft use pure conv DFT/iDFT and reconstruct accurately."""
-    from metamorph_engine_voice.pipelines.seedvc_accel import patch_hift_generator
-
-    class _Ctx:
-        def __enter__(self) -> None:
-            pass
-
-        def __exit__(self, *_a: object) -> None:
-            pass
-
-    class _Arr:
-        def __init__(self, data: np.ndarray, dev: str = "cuda:0") -> None:
-            self.arr = np.asarray(data, dtype=np.float32)
-            self.dev = dev
-
-        @property
-        def device(self) -> Any:
-            return types.SimpleNamespace(type="cuda" if "cuda" in self.dev else "cpu")
-
-        @property
-        def shape(self) -> tuple[int, ...]:
-            return self.arr.shape
-
-        @property
-        def dtype(self) -> Any:
-            return np.float32
-
-        def dim(self) -> int:
-            return self.arr.ndim
-
-        def size(self, dim: int | None = None) -> Any:
-            return self.arr.shape if dim is None else self.arr.shape[dim]
-
-        def view(self, *s: int) -> _Arr:
-            return _Arr(self.arr.reshape(*s), self.dev)
-
-        def contiguous(self) -> _Arr:
-            return _Arr(np.ascontiguousarray(self.arr), self.dev)
-
-        def float(self) -> _Arr:
-            return _Arr(self.arr.astype(np.float32), self.dev)
-
-        def unsqueeze(self, dim: int) -> _Arr:
-            return _Arr(np.expand_dims(self.arr, axis=dim), self.dev)
-
-        def squeeze(self, dim: int | None = None) -> _Arr:
-            return _Arr(np.squeeze(self.arr, axis=dim), self.dev)
-
-        def to(self, *_args: Any, device: Any = None, dtype: Any = None) -> _Arr:
-            del dtype
-            d = str(device) if device is not None else self.dev
-            return _Arr(self.arr, d)
-
-        def __getitem__(self, idx: Any) -> _Arr:
-            return _Arr(self.arr[idx], self.dev)
-
-        def __setitem__(self, idx: Any, val: Any) -> None:
-            self.arr[idx] = val.arr if isinstance(val, _Arr) else val
-
-        def __mul__(self, other: Any) -> _Arr:
-            rhs = other.arr if isinstance(other, _Arr) else other
-            return _Arr(self.arr * rhs, self.dev)
-
-        def __rmul__(self, other: Any) -> _Arr:
-            rhs = other.arr if isinstance(other, _Arr) else other
-            return _Arr(rhs * self.arr, self.dev)
-
-        def __truediv__(self, other: Any) -> _Arr:
-            rhs = other.arr if isinstance(other, _Arr) else other
-            return _Arr(self.arr / rhs, self.dev)
-
-        def __neg__(self) -> _Arr:
-            return _Arr(-self.arr, self.dev)
-
-    def _pad(x: _Arr, pad: tuple[int, int], mode: str = "constant") -> _Arr:
-        np_mode = "reflect" if mode == "reflect" else "constant"
-        return _Arr(np.pad(x.arr, ((0, 0), (0, 0), pad), mode=np_mode), x.dev)
-
-    def _conv1d(x: _Arr, weight: _Arr, stride: int = 1) -> _Arr:
-        # x: [B, 1, L], weight: [C_out, 1, K]
-        bsz, _, length = x.arr.shape
-        c_out, _, k = weight.arr.shape
-        n_frames = (length - k) // stride + 1
-        out = np.empty((bsz, c_out, n_frames), dtype=np.float32)
-        w2d = weight.arr[:, 0, :]  # [C_out, K]
-        for t in range(n_frames):
-            seg = x.arr[:, 0, t * stride : t * stride + k]  # [B, K]
-            out[:, :, t] = seg @ w2d.T
-        return _Arr(out, x.dev)
-
-    def _conv_transpose1d(x: _Arr, weight: _Arr, stride: int = 1) -> _Arr:
-        # x: [B, C_in, T], weight: [C_in, C_out, K]
-        bsz, _, n_frames = x.arr.shape
-        _, c_out, k = weight.arr.shape
-        out_len = (n_frames - 1) * stride + k
-        out = np.zeros((bsz, c_out, out_len), dtype=np.float32)
-        for t in range(n_frames):
-            # x[:, :, t] is [B, C_in], weight is [C_in, C_out, K]
-            contrib = np.einsum("bc,cok->bok", x.arr[:, :, t], weight.arr)
-            out[:, :, t * stride : t * stride + k] += contrib
-        return _Arr(out, x.dev)
-
-    def _forbidden_stft(*_a: Any, **_kw: Any) -> Any:
-        raise AssertionError("torch.stft must not be called when conv STFT is active")
-
-    def _forbidden_istft(*_a: Any, **_kw: Any) -> Any:
-        raise AssertionError("torch.istft must not be called when conv iSTFT is active")
-
-    fake_f = types.SimpleNamespace(
-        leaky_relu=lambda x, *_a: x,
-        pad=_pad,
-        conv1d=_conv1d,
-        conv_transpose1d=_conv_transpose1d,
-    )
-    fake_torch = types.SimpleNamespace(
-        float32=np.float32,
-        bfloat16=np.float32,
-        nn=types.SimpleNamespace(functional=fake_f),
-        cuda=types.SimpleNamespace(is_bf16_supported=lambda: False),
-        autocast=lambda **_kw: _Ctx(),
-        no_grad=lambda: _Ctx(),
-        arange=lambda start, end, device=None, dtype=None: _Arr(
-            np.arange(start, end, dtype=np.float32), str(device or "cpu")
-        ),
-        full=lambda shape, fill_value, device=None, dtype=None: _Arr(
-            np.full(shape, fill_value, dtype=np.float32), str(device or "cpu")
-        ),
-        ones=lambda shape, device=None, dtype=None: _Arr(
-            np.ones(shape, dtype=np.float32), str(device or "cpu")
-        ),
-        cos=lambda x: _Arr(np.cos(x.arr), x.dev),
-        sin=lambda x: _Arr(np.sin(x.arr), x.dev),
-        cat=lambda seq, dim=0: _Arr(np.concatenate([t.arr for t in seq], axis=dim), seq[0].dev),
-        clamp=lambda x, min=None, max=None: _Arr(np.clip(x.arr, min, max), x.dev),
-        stft=_forbidden_stft,
-        istft=_forbidden_istft,
-    )
-
-    n_fft, hop_len = 16, 4
-    hann = (0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(n_fft) / n_fft)).astype(np.float32)
-    hift = types.SimpleNamespace(
-        stft_window=_Arr(hann, "cpu"),
-        m_source=None,
-        _stft=lambda x: x,
-        _istft=lambda m, p: m,
-        ups=[],
-        resblocks=[],
-        source_downs=[],
-        source_resblocks=[],
-        conv_pre=object(),
-        conv_post=object(),
-        f0_predictor=object(),
-        istft_params={"n_fft": n_fft, "hop_len": hop_len},
-        num_upsamples=0,
-        num_kernels=0,
-        lrelu_slope=0.1,
-        audio_limit=0.99,
-    )
-    dev_cuda = types.SimpleNamespace(type="cuda")
-    assert patch_hift_generator(hift, fake_torch, dev_cuda, mixed_precision=False) is True
-
-    rng = np.random.default_rng(123)
-    # 1. Batched [B, L] roundtrip + reference rfft check
-    x_batched = rng.normal(0.0, 0.5, size=(2, 128)).astype(np.float32)
-    real, imag = hift._stft(_Arr(x_batched, "cuda:0"))
-    assert real.shape == (2, n_fft // 2 + 1, 128 // hop_len + 1)
-
-    pad = n_fft // 2
-    x_pad = np.pad(x_batched[0], (pad, pad), mode="reflect")
-    frames = np.stack(
-        [x_pad[i * hop_len : i * hop_len + n_fft] for i in range(real.shape[-1])], axis=-1
-    )
-    ref_rfft = np.fft.rfft(frames * hann[:, None], axis=0)
-    np.testing.assert_allclose(real.arr[0], ref_rfft.real, atol=1e-5)
-    np.testing.assert_allclose(imag.arr[0], ref_rfft.imag, atol=1e-5)
-
-    mag = np.sqrt(real.arr**2 + imag.arr**2)
-    phase = np.arctan2(imag.arr, real.arr)
-    rec_batched = hift._istft(_Arr(mag, "cuda:0"), _Arr(phase, "cuda:0"))
-    assert rec_batched.shape == (2, 128)
-    np.testing.assert_allclose(rec_batched.arr, x_batched, atol=1e-5)
-
-    # 2. Unbatched [L] roundtrip
-    x_1d = rng.normal(0.0, 0.5, size=(128,)).astype(np.float32)
-    r1, i1 = hift._stft(_Arr(x_1d, "cuda:0"))
-    assert r1.shape == (n_fft // 2 + 1, 128 // hop_len + 1)
-    rec_1d = hift._istft(
-        _Arr(np.sqrt(r1.arr**2 + i1.arr**2), "cuda:0"),
-        _Arr(np.arctan2(i1.arr, r1.arr), "cuda:0"),
-    )
-    assert rec_1d.shape == (128,)
-    np.testing.assert_allclose(rec_1d.arr, x_1d, atol=1e-5)
-
-
-def test_cuda_graph_capture_passes_stream() -> None:
-    """Verify _BaseCudaGraphCache._capture_with_stream passes stream to torch.cuda.graph."""
-    from metamorph_engine_voice.pipelines.seedvc_accel import _BaseCudaGraphCache
-
-    recorded_graph_streams: list[Any] = []
-    recorded_ctx_streams: list[Any] = []
-    created_streams: list[Any] = []
-
-    class _NullCtx:
-        def __enter__(self) -> None:
-            pass
-
-        def __exit__(self, *_a: object) -> None:
-            pass
-
-    class _FakeStream:
-        def __init__(self, device: Any = None) -> None:
-            self.device = device
-            created_streams.append(self)
-
-    def _stream_ctx(s: Any) -> _NullCtx:
-        recorded_ctx_streams.append(s)
-        return _NullCtx()
-
-    def _graph_ctx(_g: Any, stream: Any = None) -> _NullCtx:
-        recorded_graph_streams.append(stream)
-        return _NullCtx()
-
-    fake_torch = types.SimpleNamespace(
-        cuda=types.SimpleNamespace(
-            CUDAGraph=lambda: object(),
-            Stream=_FakeStream,
-            stream=_stream_ctx,
-            graph=_graph_ctx,
-            synchronize=lambda _dev: None,
-        )
-    )
-    dev_cuda = types.SimpleNamespace(type="cuda")
-    cache = _BaseCudaGraphCache(fake_torch, dev_cuda, enabled=True)
-
-    explicit_stream = _FakeStream(device=dev_cuda)
-    res = cache._capture_with_stream(("k1",), explicit_stream, lambda: 42)
-    assert res is not None and res[1] == 42
-    assert recorded_ctx_streams[-1] is explicit_stream
-    assert recorded_graph_streams[-1] is explicit_stream
-
-    # When stream=None, a dedicated Stream is created and passed to both stream() and graph()
-    res2 = cache._capture_with_stream(("k2",), None, lambda: 99)
-    assert res2 is not None and res2[1] == 99
-    assert len(created_streams) == 2
-    assert recorded_ctx_streams[-1] is created_streams[-1]
-    assert recorded_graph_streams[-1] is created_streams[-1]
-
-
-def test_voice_accel_audit_fixes() -> None:
-    """Verify prewarm non-silence, Shift buffer registration, and CUDA graph stream/replay fixes."""
-    from metamorph_engine_voice.pipelines.seedvc_accel import (
-        CfmGraphCache,
-        HiftGraphCache,
-        XlsrGraphCache,
-        patch_hift_generator,
-    )
-
-    class _NullCtx:
-        def __enter__(self) -> None:
-            pass
-
-        def __exit__(self, *_a: object) -> None:
-            pass
-
-    class _Tensor:
-        def __init__(self, arr: np.ndarray, dev: str = "cuda:0") -> None:
-            self.arr = np.asarray(arr, dtype=np.float32)
-            self.dev = dev
-
-        @property
-        def device(self) -> Any:
-            return types.SimpleNamespace(type="cuda" if "cuda" in self.dev else "cpu")
-
-        @property
-        def shape(self) -> tuple[int, ...]:
-            return self.arr.shape
-
-        @property
-        def dtype(self) -> Any:
-            return np.float32
-
-        def size(self, dim: int | None = None) -> Any:
-            return self.arr.shape if dim is None else self.arr.shape[dim]
-
-        def dim(self) -> int:
-            return self.arr.ndim
-
-        def contiguous(self) -> _Tensor:
-            return _Tensor(np.ascontiguousarray(self.arr), self.dev)
-
         def clone(self) -> _Tensor:
-            return _Tensor(self.arr.copy(), self.dev)
+            return _Tensor(self.arr.copy())
 
-        def copy_(self, other: _Tensor) -> _Tensor:
-            self.arr[:] = other.arr
-            return self
+        def __getitem__(self, idx: Any) -> _Tensor:
+            return _Tensor(self.arr[idx])
 
-        def squeeze(self, dim: int | None = None) -> _Tensor:
-            arr = np.squeeze(self.arr, axis=dim) if dim is not None else np.squeeze(self.arr)
-            return _Tensor(arr, self.dev)
-
-        def view(self, *s: int) -> _Tensor:
-            return _Tensor(self.arr.reshape(*s), self.dev)
-
-        def float(self) -> _Tensor:
-            return _Tensor(self.arr.astype(np.float32), self.dev)
-
-        def to(self, *_a: Any, device: Any = None, dtype: Any = None) -> _Tensor:
-            del dtype
-            return _Tensor(self.arr, str(device or self.dev))
+        def __setitem__(self, idx: Any, value: Any) -> None:
+            val = value.arr if isinstance(value, _Tensor) else value
+            self.arr[idx] = val
 
         def __mul__(self, other: Any) -> _Tensor:
             rhs = other.arr if isinstance(other, _Tensor) else other
-            return _Tensor(self.arr * rhs, self.dev)
+            return _Tensor(self.arr * rhs)
 
         def __rmul__(self, other: Any) -> _Tensor:
             rhs = other.arr if isinstance(other, _Tensor) else other
-            return _Tensor(rhs * self.arr, self.dev)
+            return _Tensor(rhs * self.arr)
 
-        def __truediv__(self, other: Any) -> _Tensor:
+        def __imul__(self, other: Any) -> _Tensor:
             rhs = other.arr if isinstance(other, _Tensor) else other
-            return _Tensor(self.arr / rhs, self.dev)
-
-        def __neg__(self) -> _Tensor:
-            return _Tensor(-self.arr, self.dev)
+            self.arr *= rhs
+            return self
 
         def __add__(self, other: Any) -> _Tensor:
             rhs = other.arr if isinstance(other, _Tensor) else other
-            return _Tensor(self.arr + rhs, self.dev)
-
-        def __radd__(self, other: Any) -> _Tensor:
-            rhs = other.arr if isinstance(other, _Tensor) else other
-            return _Tensor(rhs + self.arr, self.dev)
-
-        def __imul__(self, other: Any) -> _Tensor:
-            self.arr *= other.arr if isinstance(other, _Tensor) else other
-            return self
+            return _Tensor(self.arr + rhs)
 
         def __iadd__(self, other: Any) -> _Tensor:
-            self.arr += other.arr if isinstance(other, _Tensor) else other
+            rhs = other.arr if isinstance(other, _Tensor) else other
+            self.arr += rhs
             return self
 
-        def __getitem__(self, idx: Any) -> _Tensor:
-            return _Tensor(self.arr[idx], self.dev)
+        def __rsub__(self, other: Any) -> _Tensor:
+            lhs = other.arr if isinstance(other, _Tensor) else other
+            return _Tensor(lhs - self.arr)
 
-        def __setitem__(self, idx: Any, val: Any) -> None:
-            self.arr[idx] = val.arr if isinstance(val, _Tensor) else val
+        def __pow__(self, power: Any) -> _Tensor:
+            return _Tensor(self.arr**power)
 
-    # 1. Verify register_buffer is used for SineGen / HiFT basis tensors
-    registered: list[tuple[str, bool]] = []
+        def __truediv__(self, other: Any) -> _Tensor:
+            rhs = other.arr if isinstance(other, _Tensor) else other
+            return _Tensor(self.arr / rhs)
 
-    class _BufMod:
-        def register_buffer(self, name: str, tensor: Any, persistent: bool = True) -> None:
-            registered.append((name, persistent))
-            setattr(self, name, tensor)
+    def _conv1d(inp: _Tensor, weight: _Tensor) -> _Tensor:
+        x = inp.arr[0, 0]
+        w = weight.arr[0, 0]
+        out = np.correlate(x, w, mode="valid")
+        return _Tensor(out[None, None, :])
 
-    sin_gen: Any = _BufMod()
-    sin_gen.harmonic_num = 1
-    sin_gen.sampling_rate = 22050
-    sin_gen.sine_amp = 0.1
-    sin_gen.noise_std = 0.003
-    sin_gen.voiced_threshold = 10.0
-    sin_gen.forward = lambda f0: f0
+    def _pad(inp: _Tensor, pad: tuple[int, int]) -> _Tensor:
+        return _Tensor(np.pad(inp.arr, (pad[0], pad[1])))
 
-    hift: Any = _BufMod()
-    hift.stft_window = _Tensor(np.ones(8), "cpu")
-    hift.m_source = types.SimpleNamespace(l_sin_gen=sin_gen)
-    hift._stft = lambda x: x
-    hift._istft = lambda m, p: m
-    hift.ups = []
-    hift.resblocks = []
-    hift.source_downs = []
-    hift.source_resblocks = []
-    hift.conv_pre = object()
-    hift.conv_post = object()
-    hift.f0_predictor = object()
-    hift.istft_params = {"n_fft": 8, "hop_len": 2}
-    hift.num_upsamples = 0
-    hift.num_kernels = 0
-    hift.lrelu_slope = 0.1
-    hift.audio_limit = 0.99
-
-    wait_calls: list[tuple[Any, Any]] = []
-    replay_calls = 0
-    stream_entries: list[Any] = []
-
-    class _Stream:
-        def __init__(self, device: Any = None, tag: str = "alloc") -> None:
-            self.device = device
-            self.tag = tag
-
-        def wait_stream(self, other: Any) -> None:
-            wait_calls.append((self, other))
-
-    class _Graph:
-        def replay(self) -> None:
-            nonlocal replay_calls
-            replay_calls += 1
-
-    ambient_stream = _Stream(tag="ambient")
-    explicit_stream = _Stream(tag="explicit")
-
-    @staticmethod  # type: ignore[misc]
-    def _Unused() -> None:
-        pass
-
-    def _stream_ctx(s: Any) -> _NullCtx:
-        stream_entries.append(s)
-        return _NullCtx()
-
-    fake_f = types.SimpleNamespace(
-        leaky_relu=lambda x, *_a: x,
-        conv1d=lambda x, w, stride=1: x,
-        conv_transpose1d=lambda x, w, stride=1: x,
-        pad=lambda x, p, mode="constant": x,
-    )
     fake_torch = types.SimpleNamespace(
         float32=np.float32,
-        bfloat16=np.float32,
-        nn=types.SimpleNamespace(functional=fake_f),
-        cuda=types.SimpleNamespace(
-            is_bf16_supported=lambda: False,
-            CUDAGraph=_Graph,
-            Stream=lambda device=None: _Stream(device=device, tag="captured"),
-            current_stream=lambda _dev=None: ambient_stream,
-            stream=_stream_ctx,
-            graph=lambda _g, stream=None: _NullCtx(),
-            synchronize=lambda _dev=None: None,
-        ),
-        autocast=lambda **_kw: _NullCtx(),
-        no_grad=lambda: _NullCtx(),
-        arange=lambda start, end, device=None, dtype=None: _Tensor(
-            np.arange(start, end, dtype=np.float32), "cuda:0"
-        ),
-        full=lambda shape, fill, device=None, dtype=None: _Tensor(
-            np.full(shape, fill, dtype=np.float32), "cuda:0"
-        ),
-        ones=lambda shape, device=None, dtype=None: _Tensor(
-            np.ones(shape, dtype=np.float32), "cuda:0"
-        ),
-        cos=lambda x: _Tensor(np.cos(x.arr), x.dev),
-        sin=lambda x: _Tensor(np.sin(x.arr), x.dev),
-        cat=lambda parts, dim=0: _Tensor(
-            np.concatenate([p.arr for p in parts], axis=dim), "cuda:0"
-        ),
-        clamp=lambda x, min=None, max=None: _Tensor(np.clip(x.arr, min, max), x.dev),
-        empty_like=lambda x: _Tensor(np.empty_like(x.arr), x.dev),
-        empty=lambda shape, device=None, dtype=None: _Tensor(
-            np.empty(shape, dtype=np.float32), "cuda:0"
-        ),
-        linspace=lambda a, b, n, device=None: _Tensor(np.linspace(a, b, n, dtype=np.float32)),
+        inference_mode=lambda: nullcontext(),
+        zeros=lambda *shape, **kw: _Tensor(np.zeros(shape[0] if len(shape) == 1 else shape)),
+        ones=lambda *shape, **kw: _Tensor(np.ones(shape)),
+        zeros_like=lambda t: _Tensor(np.zeros_like(t.arr)),
+        from_numpy=lambda arr: _Tensor(arr),
+        linspace=lambda start, end, steps, **kw: _Tensor(np.linspace(start, end, steps)),
+        sin=lambda t: _Tensor(np.sin(t.arr)),
+        sqrt=lambda t: _Tensor(np.sqrt(t.arr)),
+        argmax=lambda t, dim=0: _Tensor(np.array(int(np.argmax(t.arr)))),
     )
-    dev_cuda = types.SimpleNamespace(type="cuda")
-    assert patch_hift_generator(hift, fake_torch, dev_cuda, mixed_precision=False) is True
-    assert registered == [
-        ("_metamorph_harmonics", False),
-        ("_metamorph_stft_basis", False),
-        ("_metamorph_istft_basis", False),
-        ("_metamorph_win_sq_kernel", False),
-    ]
+    fake_f = types.SimpleNamespace(conv1d=_conv1d, pad=_pad)
 
-    # 2. Verify graph miss runs 2 warmups + 1 capture (NO 4th replay), waits on caller_stream,
-    #    and honors explicit stream on replay.
-    eager_calls = 0
+    class _FakeResample:
+        def __init__(self, orig_freq: int, new_freq: int, **kw: Any) -> None:
+            self.orig_freq = orig_freq
+            self.new_freq = new_freq
 
-    def _semantic(x: _Tensor) -> _Tensor:
-        nonlocal eager_calls
-        eager_calls += 1
-        return x * 2.0
+        def to(self, *args: Any, **kwargs: Any) -> _FakeResample:
+            return self
 
-    xlsr_cache = XlsrGraphCache(fake_torch, dev_cuda, _semantic, enabled=True)
-    out1 = xlsr_cache.run(_Tensor(np.ones((1, 4), dtype=np.float32)), stream=explicit_stream)
-    assert np.all(out1.arr == 2.0)
-    assert eager_calls == 3  # 2 warmups + 1 capture, NOT 4!
-    assert replay_calls == 0
-    assert (explicit_stream, ambient_stream) in wait_calls
-    assert explicit_stream in stream_entries
+        def __call__(self, tensor: _Tensor) -> _Tensor:
+            out_len = max(1, round(tensor.arr.shape[-1] * self.new_freq / self.orig_freq))
+            return _Tensor(np.zeros((1, out_len), dtype=np.float32))
 
-    # Cache hit replays on explicit_stream
-    stream_entries.clear()
-    out2 = xlsr_cache.run(_Tensor(np.full((1, 4), 5.0)), stream=explicit_stream)
-    assert replay_calls == 1
-    assert np.all(out2.arr == 2.0)  # stub Graph.replay doesn't recompute out_hidden
-    assert explicit_stream in stream_entries
+    fake_torchaudio = types.SimpleNamespace(
+        transforms=types.SimpleNamespace(Resample=_FakeResample),
+        functional=types.SimpleNamespace(resample=lambda t, orig, new: _FakeResample(orig, new)(t)),
+    )
 
-    # 3. Verify prewarm_reference_graph invokes infer_window (non-silent signal triggers VAD)
-    infer_calls = 0
-    pipe = SeedVCVoicePipeline(
-        VoiceEngineSettings(
-            warmup_on_startup=True,
-            voice_use_cuda_graphs=True,
-            voice_vad_backend="rms",
+    settings = VoiceEngineSettings()
+    pipe = SeedVCVoicePipeline(settings)
+    pipe._loaded = _LoadedSeedVC(
+        torch_mod=fake_torch,
+        torchaudio_mod=fake_torchaudio,
+        torch_f=fake_f,
+        device="cpu",
+        dtype=np.float32,
+        sr=22050,
+        hop_length=256,
+        model=None,
+        semantic_fn=lambda x: x,
+        vocoder_fn=lambda x: x,
+        campplus_model=None,
+        to_mel=lambda x: x,
+    )
+
+    # Case 1: 40ms chunks (882 samples) with default 320ms block_time_s (7056 samples)
+    sess = pipe.create_session(AudioSessionConfig(block_time_s=0.32, passthrough=True))
+    assert isinstance(sess, SeedVCVoiceSession)
+    chunk_samples = 882  # 40ms at 22050 Hz
+    seq = 0
+
+    # Send 3 partial chunks (120ms) starting at pts_us = 1_000_000 -> buffered, nothing emitted
+    for i in range(3):
+        seq += 1
+        outs = sess.push_audio(
+            AudioChunkIn(
+                samples=np.full(chunk_samples, 0.25, dtype=np.float32),
+                sample_rate=22050,
+                codec=AudioCodec.PCM_S16LE,
+                seq=seq,
+                pts_us=1_000_000 + i * 40_000,
+            )
         )
-    )
-    pipe._prompt_condition = object()
-    pipe._mel2 = object()
-    pipe._style2 = object()
-    pipe._loaded = cast(
-        Any,
-        types.SimpleNamespace(
-            torch=types.SimpleNamespace(
-                float32=np.float32,
-                zeros=lambda *s, **_kw: _Tensor(np.zeros(s), "cpu"),
-                ones=lambda *s, **_kw: _Tensor(np.ones(s), "cpu"),
-                linspace=lambda a, b, steps=1, **_kw: _Tensor(
-                    np.linspace(a, b, steps, dtype=np.float32), "cpu"
-                ),
-                sin=lambda x: _Tensor(np.sin(x.arr), "cpu"),
-                sqrt=lambda x: _Tensor(np.sqrt(x.arr), "cpu"),
-                from_numpy=lambda arr: _Tensor(arr, "cpu"),
-                argmax=lambda x, dim=0: types.SimpleNamespace(item=lambda: 0),
-                zeros_like=lambda x: _Tensor(np.zeros_like(x.arr), "cpu"),
-                inference_mode=lambda: _NullCtx(),
-            ),
-            torchaudio=types.SimpleNamespace(
-                transforms=types.SimpleNamespace(
-                    Resample=lambda **_kw: types.SimpleNamespace(to=lambda _d: lambda x: x)
-                )
-            ),
-            F=types.SimpleNamespace(
-                conv1d=lambda x, w: _Tensor(np.ones((1, 1, 1)), "cpu"),
-                pad=lambda t, p: _Tensor(np.pad(t.arr, (p[0], p[1])), "cpu"),
-            ),
-            device=dev_cuda,
-            sr=22050,
-        ),
-    )
+        assert outs == []
 
-    def _counting_infer(**_kw: Any) -> _Tensor:
-        nonlocal infer_calls
-        infer_calls += 1
-        return _Tensor(np.ones(16000), "cpu")
+    # Simulate 10s mic mute/unmute gap; resume at pts_us = 11_000_000
+    emitted: list[Any] = []
+    for i in range(8):
+        seq += 1
+        outs = sess.push_audio(
+            AudioChunkIn(
+                samples=np.full(chunk_samples, 0.1, dtype=np.float32),
+                sample_rate=22050,
+                codec=AudioCodec.PCM_S16LE,
+                seq=seq,
+                pts_us=11_000_000 + i * 40_000,
+            )
+        )
+        if i < 7:
+            # Stale 3 chunks from before the gap must have been discarded
+            assert outs == []
+        emitted.extend(outs)
 
-    cast(Any, pipe).infer_window = _counting_infer
-    # Extend _Tensor for SeedVCVoiceSession._process_block ops
-    _Tensor.unsqueeze = lambda self, dim: _Tensor(np.expand_dims(self.arr, axis=dim), self.dev)  # type: ignore[method-assign]
-    _Tensor.numel = lambda self: int(self.arr.size)  # type: ignore[method-assign]
-    _Tensor.detach = lambda self: self  # type: ignore[method-assign]
-    _Tensor.cpu = lambda self: self  # type: ignore[method-assign]
-    _Tensor.numpy = lambda self: self.arr  # type: ignore[method-assign]
-    _Tensor.__rsub__ = lambda self, o: _Tensor(  # type: ignore[method-assign]
-        (o.arr if isinstance(o, _Tensor) else o) - self.arr, self.dev
-    )
-    _Tensor.__pow__ = lambda self, p: _Tensor(self.arr**p, self.dev)  # type: ignore[method-assign]
-    _Tensor.__truediv__ = lambda self, o: _Tensor(  # type: ignore[method-assign]
-        self.arr / (o.arr if isinstance(o, _Tensor) else o), self.dev
-    )
-    pipe.prewarm_reference_graph()
-    assert infer_calls == 1
-    del _Unused
+    assert len(emitted) == 1
+    assert emitted[0].pts_us == 11_000_000 - sess._lookahead_us
 
-    # Ensure CfmGraphCache / HiftGraphCache also don't replay on miss
-    _ = (CfmGraphCache, HiftGraphCache)
+    # Case 2: Non-block-aligned chunks (40ms chunks into 300ms block = 6615 samples)
+    sess2 = pipe.create_session(AudioSessionConfig(block_time_s=0.30, passthrough=True))
+    assert isinstance(sess2, SeedVCVoiceSession)
+    pts = 500_000
+    first_out = None
+    for i in range(8):  # 320ms > 300ms -> emits 1 block, leaves 20ms pending
+        outs = sess2.push_audio(
+            AudioChunkIn(
+                samples=np.full(chunk_samples, 0.1, dtype=np.float32),
+                sample_rate=22050,
+                codec=AudioCodec.PCM_S16LE,
+                seq=i + 1,
+                pts_us=pts,
+            )
+        )
+        pts += 40_000
+        if outs:
+            first_out = outs[0]
+    assert first_out is not None
+    assert first_out.pts_us == 500_000 - sess2._lookahead_us
 
-
-def test_cfm_graph_cache_retains_t_span_buffer_for_replay() -> None:
-    import gc
-    import weakref
-
-    import metamorph_engine_voice.pipelines.seedvc_accel as accel_mod
-    from metamorph_engine_voice.pipelines.seedvc_accel import CfmGraphCache
-
-    class _NullCtx:
-        def __enter__(self) -> None:
-            pass
-
-        def __exit__(self, *_a: object) -> None:
-            pass
-
-    class _Tensor:
-        def __init__(self, shape: tuple[int, ...]) -> None:
-            self.shape = shape
-
-        def size(self, dim: int | None = None) -> Any:
-            return self.shape if dim is None else self.shape[dim]
-
-        def copy_(self, _other: _Tensor) -> _Tensor:
-            return self
-
-        def normal_(self) -> _Tensor:
-            return self
-
-        def clone(self) -> _Tensor:
-            return _Tensor(self.shape)
-
-        def __getitem__(self, _idx: Any) -> _Tensor:
-            return _Tensor((1, 80, 4))
-
-    replay_calls = 0
-
-    class _Graph:
-        def replay(self) -> None:
-            nonlocal replay_calls
-            replay_calls += 1
-
-    t_span_refs: list[weakref.ref[_Tensor]] = []
-
-    def _linspace(_a: float, _b: float, steps: int, **_kw: Any) -> _Tensor:
-        t = _Tensor((steps,))
-        t_span_refs.append(weakref.ref(t))
-        return t
-
-    fake_torch = types.SimpleNamespace(
-        float16="fp16",
-        empty_like=lambda t: _Tensor(t.shape),
-        empty=lambda s, **_kw: _Tensor(tuple(s)),
-        linspace=_linspace,
-        autocast=lambda **_kw: _NullCtx(),
-        cuda=types.SimpleNamespace(
-            CUDAGraph=_Graph,
-            graph=lambda _g, **_kw: _NullCtx(),
-            stream=lambda _s: _NullCtx(),
-            current_stream=lambda _d: object(),
-            Stream=lambda **_kw: object(),
-            synchronize=lambda _d: None,
-        ),
-    )
-
-    est = types.SimpleNamespace(is_causal=False, final_layer_type="mlp")
-    cfm = types.SimpleNamespace(in_channels=80, estimator=est, _metamorph_patched_cfm=True)
-    model = types.SimpleNamespace(cfm=cfm)
-    dev_cuda = types.SimpleNamespace(type="cuda")
-    cache = CfmGraphCache(
-        fake_torch, types.SimpleNamespace(), dev_cuda, "fp16", model, enabled=True
-    )
-
-    orig_solve = accel_mod.solve_euler_fast
-    cast(Any, accel_mod).solve_euler_fast = lambda *_a, **_kw: _Tensor((1, 80, 12))
-    try:
-        cat_cond = _Tensor((1, 12, 384))
-        mel2 = _Tensor((1, 80, 8))
-        style2 = _Tensor((1, 192))
-
-        cache.run(cat_cond, mel2, style2, diffusion_steps=10, cfg_rate=0.5)
-        gc.collect()
-        assert len(t_span_refs) == 1
-        assert t_span_refs[0]() is not None
-        cached_entry = next(iter(cache._entries.values()))
-        assert t_span_refs[0]() in cached_entry
-        del cached_entry
-
-        cache.run(cat_cond, mel2, style2, diffusion_steps=10, cfg_rate=0.5)
-        assert replay_calls == 1
-
-        cache.clear()
-        gc.collect()
-        assert t_span_refs[0]() is None
-    finally:
-        accel_mod.solve_euler_fast = orig_solve
+    # 5s discontinuity while 20ms tail is still pending -> must re-anchor cleanly
+    pts_after_gap = pts + 5_000_000
+    post_gap_out = None
+    for i in range(8):
+        outs = sess2.push_audio(
+            AudioChunkIn(
+                samples=np.full(chunk_samples, 0.1, dtype=np.float32),
+                sample_rate=22050,
+                codec=AudioCodec.PCM_S16LE,
+                seq=20 + i,
+                pts_us=pts_after_gap + i * 40_000,
+            )
+        )
+        if outs:
+            post_gap_out = outs[0]
+    assert post_gap_out is not None
+    assert post_gap_out.pts_us == pts_after_gap - sess2._lookahead_us

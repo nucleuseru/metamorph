@@ -145,7 +145,8 @@ class MetamorphCaptureProcessor extends AudioWorkletProcessor {
 registerProcessor("metamorph-capture-processor", MetamorphCaptureProcessor);
 `;
 
-const MUTE_FLUSH_TAIL_CHUNKS = 5; // ~200ms at 40ms/chunk
+const MIN_MUTE_FLUSH_TAIL_CHUNKS = 5; // >=200ms at 40ms/chunk
+const MUTE_FLUSH_LOOKAHEAD_S = 0.24; // covers 220ms engine right-context + SOLA lookahead + margin
 const CHUNK_DURATION_S = 0.04;
 
 function buildMicConstraints(micDeviceId?: string): MediaTrackConstraints {
@@ -305,9 +306,14 @@ export class AudioPipeline {
     return this.player?.getOutputMediaStream() ?? null;
   }
 
+  private computeMuteFlushChunks(): number {
+    const flushDurationS = this.blockTimeS + MUTE_FLUSH_LOOKAHEAD_S;
+    return Math.max(MIN_MUTE_FLUSH_TAIL_CHUNKS, Math.ceil(flushDurationS / CHUNK_DURATION_S));
+  }
+
   setMicMuted(muted: boolean): void {
     if (muted && !this.micMuted) {
-      this.muteFlushRemaining = MUTE_FLUSH_TAIL_CHUNKS;
+      this.muteFlushRemaining = this.computeMuteFlushChunks();
     } else if (!muted) {
       this.muteFlushRemaining = 0;
     }

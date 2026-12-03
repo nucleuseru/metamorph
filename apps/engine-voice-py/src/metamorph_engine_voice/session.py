@@ -356,9 +356,6 @@ class VoiceSessionManager:
                 prefetched_audio,
                 self._settings.voice_sample_rate,
             )
-            prewarm_fn = getattr(self._voice_pipeline, "prewarm_reference_graph", None)
-            if callable(prewarm_fn):
-                await asyncio.to_thread(prewarm_fn)
             self._initial_ref_bootstrapped = True
 
     async def bootstrap_assets(self) -> None:
