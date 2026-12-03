@@ -16,10 +16,8 @@ export interface VastAiConfig {
   readonly maxPricePerHrUsd?: number | undefined;
   readonly minReliability?: number | undefined;
   readonly verifiedOnly?: boolean | undefined;
-  /** Preferred minimum host download bandwidth in Mb/s (default: 1000 for video and voice; hard floor: 500). */
-  readonly minInetDownMbps?: number | undefined;
-  /** Preferred minimum host upload bandwidth in Mb/s (defaults: 300 video, 200 voice; hard floors: 100 video, 50 voice). */
-  readonly minInetUpMbps?: number | undefined;
+  /** Maximum internet ingress/egress cost in USD per TB (default: 5). */
+  readonly maxInetCostPerTbUsd?: number | undefined;
   /** Minimum PCIe bandwidth in GB/s (defaults: 12 video, unset voice). */
   readonly minPcieBwGbps?: number | undefined;
   /** Minimum host system RAM in GiB (defaults: 48 video, 16 voice). */
@@ -35,7 +33,47 @@ const VastOffer = Schema.Struct({
   gpu_name: Schema.optionalKey(Schema.String),
   gpu_ram: Schema.optionalKey(Schema.Finite),
   dph_total: Schema.optionalKey(Schema.Finite),
+  inet_down_cost: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  inet_up_cost: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  inet_down: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  reliability: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
 });
+
+export interface EstimateOfferSessionCostOptions {
+  readonly enableVideo: boolean;
+  readonly expectedSessionHours?: number | undefined;
+}
+
+/** Estimates total session cost in USD including compute during image/model download and internet transfer fees. */
+export function estimateOfferSessionCostUsd(
+  offer: {
+    readonly dph_total?: number | null | undefined;
+    readonly inet_down_cost?: number | null | undefined;
+    readonly inet_up_cost?: number | null | undefined;
+    readonly inet_down?: number | null | undefined;
+  },
+  opts: EstimateOfferSessionCostOptions,
+): number {
+  const expectedSessionHours = opts.expectedSessionHours ?? 0.5;
+  const estDownloadGb = opts.enableVideo ? 40 : 4;
+  const estUploadGb = opts.enableVideo ? 3 : 0.2;
+  const dph = offer.dph_total ?? Number.POSITIVE_INFINITY;
+  if (!Number.isFinite(dph)) {
+    return Number.POSITIVE_INFINITY;
+  }
+  const downCostPerGb = Math.max(0, offer.inet_down_cost ?? 0);
+  const upCostPerGb = Math.max(0, offer.inet_up_cost ?? 0);
+  const estDownloadHours =
+    offer.inet_down != null && offer.inet_down > 0
+      ? (estDownloadGb * 8000) / offer.inet_down / 3600
+      : 0;
+
+  return (
+    dph * (expectedSessionHours + estDownloadHours) +
+    downCostPerGb * estDownloadGb +
+    upCostPerGb * estUploadGb
+  );
+}
 
 const VastSearchResponse = Schema.Struct({
   offers: Schema.Array(VastOffer),
@@ -159,6 +197,8 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
     }
     if (request.hardware.gpuName) {
       baseSearchQuery["gpu_name"] = { eq: request.hardware.gpuName };
+    } else if (request.hardware.allowedGpuNames && request.hardware.allowedGpuNames.length > 0) {
+      baseSearchQuery["gpu_name"] = { in: [...request.hardware.allowedGpuNames] };
     }
     if (config.verifiedOnly ?? true) {
       baseSearchQuery["verified"] = { eq: true };
@@ -167,49 +207,33 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
       baseSearchQuery["dph_total"] = { lte: config.maxPricePerHrUsd };
     }
 
-    const minInetDownMbps = config.minInetDownMbps ?? 1000;
-    const floorInetDownMbps = minInetDownMbps > 0 ? Math.min(minInetDownMbps, 500) : 0;
-    const defaultMinInetUpMbps = request.hardware.enableVideo ? 300 : 200;
-    const defaultFloorInetUpMbps = request.hardware.enableVideo ? 100 : 50;
-    const minInetUpMbps = config.minInetUpMbps ?? defaultMinInetUpMbps;
-    const floorInetUpMbps = minInetUpMbps > 0 ? Math.min(minInetUpMbps, defaultFloorInetUpMbps) : 0;
-    if (floorInetDownMbps > 0) {
-      baseSearchQuery["inet_down"] = { gte: floorInetDownMbps };
-    }
-    if (floorInetUpMbps > 0) {
-      baseSearchQuery["inet_up"] = { gte: floorInetUpMbps };
+    const maxInetCostPerTbUsd = config.maxInetCostPerTbUsd ?? 5;
+    if (maxInetCostPerTbUsd >= 0) {
+      const maxInetCostPerGb = maxInetCostPerTbUsd / 1000;
+      baseSearchQuery["inet_down_cost"] = { lte: maxInetCostPerGb };
+      baseSearchQuery["inet_up_cost"] = { lte: maxInetCostPerGb };
     }
 
     const strictSearchQuery: Record<string, unknown> = { ...baseSearchQuery };
-    const relaxedBwSearchQuery: Record<string, unknown> = { ...baseSearchQuery };
+    const relaxedPcieSearchQuery: Record<string, unknown> = { ...baseSearchQuery };
     const minPcieBwGbps = config.minPcieBwGbps ?? (request.hardware.enableVideo ? 12 : undefined);
     const minCpuRamGb = config.minCpuRamGb ?? (request.hardware.enableVideo ? 48 : 16);
 
-    let hasBwFilters = false;
-    let hasCpuRamFilter = false;
-    if (minInetDownMbps > floorInetDownMbps) {
-      strictSearchQuery["inet_down"] = { gte: minInetDownMbps };
-      hasBwFilters = true;
-    }
-    if (minInetUpMbps > floorInetUpMbps) {
-      strictSearchQuery["inet_up"] = { gte: minInetUpMbps };
-      hasBwFilters = true;
-    }
-    if (minPcieBwGbps !== undefined && minPcieBwGbps > 0) {
+    const hasPcieFilter = minPcieBwGbps !== undefined && minPcieBwGbps > 0;
+    const hasCpuRamFilter = minCpuRamGb > 0;
+    if (hasPcieFilter) {
       strictSearchQuery["pcie_bw"] = { gte: minPcieBwGbps };
-      hasBwFilters = true;
     }
-    if (minCpuRamGb > 0) {
+    if (hasCpuRamFilter) {
       strictSearchQuery["cpu_ram"] = { gte: minCpuRamGb * 1024 };
-      relaxedBwSearchQuery["cpu_ram"] = { gte: minCpuRamGb * 1024 };
-      hasCpuRamFilter = true;
+      relaxedPcieSearchQuery["cpu_ram"] = { gte: minCpuRamGb * 1024 };
     }
 
     const searchTiers: Array<Record<string, unknown>> = [strictSearchQuery];
-    if (hasBwFilters && hasCpuRamFilter) {
-      searchTiers.push(relaxedBwSearchQuery);
+    if (hasPcieFilter && hasCpuRamFilter) {
+      searchTiers.push(relaxedPcieSearchQuery);
     }
-    if (hasBwFilters || hasCpuRamFilter) {
+    if (hasPcieFilter || hasCpuRamFilter) {
       searchTiers.push(baseSearchQuery);
     }
 
@@ -283,7 +307,19 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
       if (searchData.offers.length > 0) {
         anyOffersSeen = true;
       }
-      const candidates = searchData.offers.filter((offer) => !triedOfferIds.has(offer.id));
+      const candidates = searchData.offers
+        .filter((offer) => !triedOfferIds.has(offer.id))
+        .sort((a, b) => {
+          const costDiff =
+            estimateOfferSessionCostUsd(a, { enableVideo: request.hardware.enableVideo }) -
+            estimateOfferSessionCostUsd(b, { enableVideo: request.hardware.enableVideo });
+          if (costDiff !== 0) return costDiff;
+          const relDiff = (b.reliability ?? 0) - (a.reliability ?? 0);
+          if (relDiff !== 0) return relDiff;
+          return (
+            (a.dph_total ?? Number.POSITIVE_INFINITY) - (b.dph_total ?? Number.POSITIVE_INFINITY)
+          );
+        });
       for (const offer of candidates.slice(0, 3)) {
         triedOfferIds.add(offer.id);
         const createResp = yield* HttpClientRequest.put(`/asks/${offer.id}/`).pipe(

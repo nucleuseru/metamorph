@@ -6,8 +6,8 @@ import { HttpClient, HttpClientResponse } from "effect/http";
 
 import { defaultOrchestratorConfig } from "../src/config.ts";
 import { makeProviderRegistry } from "../src/provider.ts";
-import { makeVastAiProvider } from "../src/providers/vastai.ts";
-import { resolveHardwareProfile } from "../src/sizing.ts";
+import { estimateOfferSessionCostUsd, makeVastAiProvider } from "../src/providers/vastai.ts";
+import { DEFAULT_VOICE_SUPPORTED_GPUS, resolveHardwareProfile } from "../src/sizing.ts";
 
 const makeEffectMockHttpClient = (
   handler: (req: {
@@ -91,8 +91,11 @@ describe("GPU providers & failover", () => {
 
         assert.deepEqual(searchBodies[0]?.["gpu_name"], { eq: "RTX 5090" });
         assert.deepEqual(searchBodies[0]?.["compute_cap"], { gte: 800 });
-        assert.deepEqual(searchBodies[0]?.["inet_down"], { gte: 1000 });
-        assert.deepEqual(searchBodies[0]?.["inet_up"], { gte: 300 });
+        assert.deepEqual(searchBodies[0]?.["disk_space"], { gte: 60 });
+        assert.deepEqual(searchBodies[0]?.["inet_down_cost"], { lte: 0.005 });
+        assert.deepEqual(searchBodies[0]?.["inet_up_cost"], { lte: 0.005 });
+        assert.equal("inet_down" in (searchBodies[0] ?? {}), false);
+        assert.equal("inet_up" in (searchBodies[0] ?? {}), false);
         assert.deepEqual(searchBodies[0]?.["pcie_bw"], { gte: 12 });
         assert.deepEqual(searchBodies[0]?.["cpu_ram"], { gte: 48 * 1024 });
         assert.equal(provisioned.provider, "vastai");
@@ -110,7 +113,7 @@ describe("GPU providers & failover", () => {
     );
   });
 
-  test("Vast.ai voice uses voice thresholds and relaxes bandwidth/CPU RAM filters once when strict search is empty", async () => {
+  test("Vast.ai voice uses supported GPU allowlist, 6GB disk, and falls back to base query when cpu_ram search is empty", async () => {
     const searchBodies: Array<Record<string, unknown>> = [];
     let bundleCalls = 0;
     const clientLayer = makeEffectMockHttpClient(({ method, url, bodyText }) => {
@@ -161,23 +164,27 @@ describe("GPU providers & failover", () => {
         });
 
         assert.equal(bundleCalls, 2);
+        assert.deepEqual(searchBodies[0]?.["gpu_name"], { in: [...DEFAULT_VOICE_SUPPORTED_GPUS] });
+        assert.deepEqual(searchBodies[0]?.["disk_space"], { gte: 6 });
+        assert.deepEqual(searchBodies[0]?.["inet_down_cost"], { lte: 0.005 });
+        assert.deepEqual(searchBodies[0]?.["inet_up_cost"], { lte: 0.005 });
         assert.deepEqual(searchBodies[0]?.["compute_cap"], { gte: 800 });
-        assert.deepEqual(searchBodies[0]?.["inet_down"], { gte: 1000 });
-        assert.deepEqual(searchBodies[0]?.["inet_up"], { gte: 200 });
+        assert.equal("inet_down" in (searchBodies[0] ?? {}), false);
+        assert.equal("inet_up" in (searchBodies[0] ?? {}), false);
         assert.deepEqual(searchBodies[0]?.["cpu_ram"], { gte: 16 * 1024 });
         assert.equal("pcie_bw" in (searchBodies[0] ?? {}), false);
-        // Tier 2 relaxes bandwidth/PCIe to hard floors while keeping cpu_ram and compute_cap floors intact
+        // Tier 2 drops soft cpu_ram filter while keeping GPU allowlist, disk, cost cap, and compute_cap floors intact
+        assert.deepEqual(searchBodies[1]?.["gpu_name"], { in: [...DEFAULT_VOICE_SUPPORTED_GPUS] });
+        assert.deepEqual(searchBodies[1]?.["disk_space"], { gte: 6 });
         assert.deepEqual(searchBodies[1]?.["compute_cap"], { gte: 800 });
-        assert.deepEqual(searchBodies[1]?.["inet_down"], { gte: 500 });
-        assert.deepEqual(searchBodies[1]?.["inet_up"], { gte: 50 });
+        assert.equal("cpu_ram" in (searchBodies[1] ?? {}), false);
         assert.equal("pcie_bw" in (searchBodies[1] ?? {}), false);
-        assert.deepEqual(searchBodies[1]?.["cpu_ram"], { gte: 16 * 1024 });
         assert.equal(provisioned.providerInstanceId, "88822");
       }).pipe(Effect.provide(clientLayer)),
     );
   });
 
-  test("Vast.ai falls through to relaxed tiers preserving cpu_ram when strict offers fail with 409", async () => {
+  test("Vast.ai falls through to relaxed tiers preserving cpu_ram before base when strict offers fail with 409", async () => {
     const searchBodies: Array<Record<string, unknown>> = [];
     let bundleCalls = 0;
     const clientLayer = makeEffectMockHttpClient(({ method, url, bodyText }) => {
@@ -239,22 +246,21 @@ describe("GPU providers & failover", () => {
         });
 
         assert.equal(bundleCalls, 3);
-        assert.deepEqual(searchBodies[0]?.["inet_down"], { gte: 1000 });
-        assert.deepEqual(searchBodies[0]?.["inet_up"], { gte: 300 });
+        assert.deepEqual(searchBodies[0]?.["pcie_bw"], { gte: 12 });
         assert.deepEqual(searchBodies[0]?.["cpu_ram"], { gte: 48 * 1024 });
-        assert.deepEqual(searchBodies[1]?.["inet_down"], { gte: 500 });
-        assert.deepEqual(searchBodies[1]?.["inet_up"], { gte: 100 });
+        assert.equal("pcie_bw" in (searchBodies[1] ?? {}), false);
         assert.deepEqual(searchBodies[1]?.["cpu_ram"], { gte: 48 * 1024 });
         assert.equal("cpu_ram" in (searchBodies[2] ?? {}), false);
-        assert.deepEqual(searchBodies[2]?.["inet_down"], { gte: 500 });
-        assert.deepEqual(searchBodies[2]?.["inet_up"], { gte: 100 });
+        assert.equal("pcie_bw" in (searchBodies[2] ?? {}), false);
+        assert.equal("inet_down" in (searchBodies[2] ?? {}), false);
+        assert.equal("inet_up" in (searchBodies[2] ?? {}), false);
         assert.deepEqual(searchBodies[2]?.["compute_cap"], { gte: 800 });
         assert.equal(provisioned.providerInstanceId, "99933");
       }).pipe(Effect.provide(clientLayer)),
     );
   });
 
-  test("Vast.ai honors custom minComputeCap override", async () => {
+  test("Vast.ai honors custom minComputeCap and maxInetCostPerTbUsd overrides", async () => {
     const searchBodies: Array<Record<string, unknown>> = [];
     const clientLayer = makeEffectMockHttpClient(({ method, url, bodyText }) => {
       if (method === "POST" && url.endsWith("/bundles/")) {
@@ -263,7 +269,7 @@ describe("GPU providers & failover", () => {
         }
         return new Response(
           JSON.stringify({
-            offers: [{ id: 904, gpu_name: "RTX 2080 Ti", gpu_ram: 11000, dph_total: 0.19 }],
+            offers: [{ id: 904, gpu_name: "RTX 3060", gpu_ram: 12000, dph_total: 0.19 }],
           }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
@@ -282,8 +288,7 @@ describe("GPU providers & failover", () => {
         const vastai = yield* makeVastAiProvider({
           apiKey: "vast_test",
           minComputeCap: 750,
-          minInetDownMbps: 250,
-          minInetUpMbps: 150,
+          maxInetCostPerTbUsd: 2.5,
         });
         const registry = makeProviderRegistry([vastai]);
         const voiceHw = resolveHardwareProfile({
@@ -302,9 +307,90 @@ describe("GPU providers & failover", () => {
         });
 
         assert.deepEqual(searchBodies[0]?.["compute_cap"], { gte: 750 });
-        assert.deepEqual(searchBodies[0]?.["inet_down"], { gte: 250 });
-        assert.deepEqual(searchBodies[0]?.["inet_up"], { gte: 150 });
+        assert.deepEqual(searchBodies[0]?.["inet_down_cost"], { lte: 0.0025 });
+        assert.deepEqual(searchBodies[0]?.["inet_up_cost"], { lte: 0.0025 });
+        assert.equal("inet_down" in (searchBodies[0] ?? {}), false);
+        assert.equal("inet_up" in (searchBodies[0] ?? {}), false);
         assert.equal(provisioned.providerInstanceId, "66604");
+      }).pipe(Effect.provide(clientLayer)),
+    );
+  });
+
+  test("Vast.ai ranks offers by effective session cost rather than raw dph_total", async () => {
+    let rentedOfferId: string | undefined;
+    const clientLayer = makeEffectMockHttpClient(({ method, url }) => {
+      if (method === "POST" && url.endsWith("/bundles/")) {
+        return new Response(
+          JSON.stringify({
+            offers: [
+              // Lower dph_total ($0.30/hr), but $5/TB inet + slow 100 Mbps download -> higher effective session cost
+              {
+                id: 910,
+                gpu_name: "RTX 5090",
+                gpu_ram: 32000,
+                dph_total: 0.3,
+                inet_down_cost: 0.005,
+                inet_up_cost: 0.005,
+                inet_down: 100,
+                reliability: 0.99,
+              },
+              // Slightly higher dph_total ($0.40/hr), but free internet + 1000 Mbps download -> lower effective session cost
+              {
+                id: 911,
+                gpu_name: "RTX 5090",
+                gpu_ram: 32000,
+                dph_total: 0.4,
+                inet_down_cost: 0,
+                inet_up_cost: 0,
+                inet_down: 1000,
+                reliability: 0.98,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (method === "PUT" && url.includes("/asks/")) {
+        rentedOfferId = url.split("/asks/")[1]?.replace(/\/$/, "");
+        return new Response(JSON.stringify({ success: true, new_contract: 55511 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const slowExpensiveNetCost = estimateOfferSessionCostUsd(
+      { dph_total: 0.3, inet_down_cost: 0.005, inet_up_cost: 0.005, inet_down: 100 },
+      { enableVideo: true },
+    );
+    const fastFreeNetCost = estimateOfferSessionCostUsd(
+      { dph_total: 0.4, inet_down_cost: 0, inet_up_cost: 0, inet_down: 1000 },
+      { enableVideo: true },
+    );
+    assert.ok(fastFreeNetCost < slowExpensiveNetCost);
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const vastai = yield* makeVastAiProvider({ apiKey: "vast_test" });
+        const registry = makeProviderRegistry([vastai]);
+        const videoHw = resolveHardwareProfile({
+          modalities: ["video"],
+          quality: "standard",
+          config: defaultOrchestratorConfig,
+        });
+
+        const provisioned = yield* registry.provisionWithFailover({
+          instanceId: "inst-effective-cost",
+          userId: "user-video",
+          modalities: ["video"],
+          quality: "standard",
+          hardware: videoHw,
+          env: {},
+        });
+
+        assert.equal(rentedOfferId, "911");
+        assert.equal(provisioned.providerInstanceId, "55511");
       }).pipe(Effect.provide(clientLayer)),
     );
   });

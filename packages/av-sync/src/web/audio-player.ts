@@ -3,14 +3,74 @@ import { AudioCodec, FrameFlags, type AudioCodec as AudioCodecType } from "@meta
 import type { AVSyncEngine } from "../engine.ts";
 import { SYNCED_PLAYBACK_WORKLET_SOURCE } from "./audio-worklet-source.ts";
 
+interface BiquadState {
+  readonly b0: number;
+  readonly b1: number;
+  readonly b2: number;
+  readonly a1: number;
+  readonly a2: number;
+  z1: number;
+  z2: number;
+}
+
+function designButter4Biquads(cutoffHz: number, sampleRate: number): ReadonlyArray<BiquadState> {
+  const nyquist = 0.5 * sampleRate;
+  const wn = Math.min(Math.max(cutoffHz / nyquist, 1e-4), 0.99);
+  const w0 = Math.PI * wn;
+  const cosW0 = Math.cos(w0);
+  const sinW0 = Math.sin(w0);
+  const qFactors = [
+    1.0 / (2.0 * Math.cos(Math.PI / 8.0)),
+    1.0 / (2.0 * Math.cos((3.0 * Math.PI) / 8.0)),
+  ];
+
+  return qFactors.map((q) => {
+    const alpha = sinW0 / (2.0 * q);
+    const a0 = 1.0 + alpha;
+    const b0 = ((1.0 - cosW0) * 0.5) / a0;
+    const b1 = (1.0 - cosW0) / a0;
+    return {
+      b0,
+      b1,
+      b2: b0,
+      a1: (-2.0 * cosW0) / a0,
+      a2: (1.0 - alpha) / a0,
+      z1: 0,
+      z2: 0,
+    };
+  });
+}
+
+function applyBiquadChain(samples: Float32Array, stages: ReadonlyArray<BiquadState>): Float32Array {
+  let current = samples;
+  for (const stage of stages) {
+    const out = new Float32Array(current.length);
+    let { z1, z2 } = stage;
+    const { b0, b1, b2, a1, a2 } = stage;
+    for (let i = 0; i < current.length; i++) {
+      const x = current[i] ?? 0;
+      const y = b0 * x + z1;
+      z1 = b1 * x - a1 * y + z2;
+      z2 = b2 * x - a2 * y;
+      out[i] = y;
+    }
+    stage.z1 = z1;
+    stage.z2 = z2;
+    current = out;
+  }
+  return current;
+}
+
 /**
- * Stateful Catmull-Rom cubic streaming resampler that preserves phase and
- * boundary sample history across consecutive WebSocket audio blocks.
+ * Stateful Catmull-Rom cubic streaming resampler with 4th-order Butterworth
+ * anti-aliasing / anti-imaging low-pass filtering across consecutive chunks.
  */
 export class StreamingResampler {
   readonly fromRate: number;
   readonly toRate: number;
   private readonly ratio: number;
+  private readonly filterPre: boolean;
+  private readonly lpfStages: ReadonlyArray<BiquadState>;
   private h0 = 0;
   private h1 = 0;
   private h2 = 0;
@@ -21,6 +81,14 @@ export class StreamingResampler {
     this.fromRate = fromRate;
     this.toRate = toRate;
     this.ratio = fromRate / toRate;
+    this.filterPre = fromRate > toRate;
+    if (fromRate !== toRate) {
+      const filterRate = this.filterPre ? fromRate : toRate;
+      const cutoffHz = 0.45 * Math.min(fromRate, toRate);
+      this.lpfStages = designButter4Biquads(cutoffHz, filterRate);
+    } else {
+      this.lpfStages = [];
+    }
   }
 
   process(input: Float32Array): Float32Array {
@@ -32,8 +100,10 @@ export class StreamingResampler {
       return new Float32Array(input);
     }
 
+    const src = this.filterPre ? applyBiquadChain(input, this.lpfStages) : input;
+
     if (!this.initialized) {
-      const first = input[0] ?? 0;
+      const first = src[0] ?? 0;
       this.h0 = first;
       this.h1 = first;
       this.h2 = first;
@@ -56,7 +126,7 @@ export class StreamingResampler {
       if (index <= 0) return h0;
       if (index === 1) return h1;
       if (index === 2) return h2;
-      return input[index - 3] ?? 0;
+      return src[index - 3] ?? 0;
     };
 
     while (pos < limit) {
@@ -84,7 +154,17 @@ export class StreamingResampler {
     this.h2 = getSample(n + 2);
     this.pos = pos - n;
 
-    return outIdx === out.length ? out : out.slice(0, outIdx);
+    const trimmed = outIdx === out.length ? out : out.slice(0, outIdx);
+    const result =
+      !this.filterPre && this.lpfStages.length > 0
+        ? applyBiquadChain(trimmed, this.lpfStages)
+        : trimmed;
+    for (let i = 0; i < result.length; i++) {
+      const s = result[i] ?? 0;
+      if (s > 1) result[i] = 1;
+      else if (s < -1) result[i] = -1;
+    }
+    return result;
   }
 }
 

@@ -347,6 +347,9 @@ class MetamorphSyncedPlaybackProcessor extends AudioWorkletProcessor {
 
     // Smoothly slew playback rate per 128-sample render quantum.
     this.currentRate += (this.targetRate - this.currentRate) * 0.12;
+    if (Math.abs(this.targetRate - this.currentRate) < 1e-5) {
+      this.currentRate = this.targetRate;
+    }
 
     if (this.priming) {
       for (let i = 0; i < channel.length; i++) {

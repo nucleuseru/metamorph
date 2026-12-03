@@ -21,8 +21,8 @@ class AudioSessionConfig:
     input_sample_rate: int = 22050
     output_sample_rate: int = 22050
     diffusion_steps: int = 25
-    cfg_rate: float = 0.7
-    block_time_s: float = 0.32
+    cfg_rate: float = 0.5
+    block_time_s: float = 0.4
     vad_threshold_db: float = -42.0
     passthrough: bool = False
 

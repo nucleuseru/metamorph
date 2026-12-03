@@ -407,12 +407,13 @@ export class AVSyncEngine<TVideoPayload = Uint8Array> {
     let silenceTrimMs = 0;
     let audioDriftMs = 0;
 
+    const crossTrackSyncActive = this.config.enabled && videoState === "active";
     const desiredWorkletPtsMs =
-      this.audioEnabled && !this.audioPaused
+      crossTrackSyncActive && this.audioEnabled && !this.audioPaused
         ? desiredPresentPtsMs + this.audioOutputLatencyMsValue
         : null;
 
-    if (audioEarPtsMs !== null && this.config.enabled) {
+    if (audioEarPtsMs !== null && crossTrackSyncActive) {
       audioDriftMs = audioEarPtsMs - desiredPresentPtsMs;
       const absDrift = Math.abs(audioDriftMs);
 
@@ -584,7 +585,9 @@ export class AVSyncEngine<TVideoPayload = Uint8Array> {
     const audioEarPtsMs = audioState === "active" ? this.computeAudioEarPtsMs(nowMs) : null;
     const desiredPresentPtsMs = nowMs - this.targetDelayMs;
     const audioDriftMs =
-      audioEarPtsMs !== null && this.config.enabled ? audioEarPtsMs - desiredPresentPtsMs : 0;
+      audioEarPtsMs !== null && this.config.enabled && videoState === "active"
+        ? audioEarPtsMs - desiredPresentPtsMs
+        : 0;
 
     const dualHealthy =
       this.config.enabled &&

@@ -60,8 +60,7 @@ const AppProviderRegistryLayer = Layer.effect(
     const vastKeyOpt = yield* Config.option(Config.Redacted("VASTAI_API_KEY"));
     const vastBaseOpt = yield* Config.option(Config.String("VASTAI_API_URL"));
     const vastMaxPriceOpt = yield* Config.option(Config.Number("VASTAI_MAX_PRICE_PER_HR"));
-    const vastMinInetDownOpt = yield* Config.option(Config.Number("VASTAI_MIN_INET_DOWN_MBPS"));
-    const vastMinInetUpOpt = yield* Config.option(Config.Number("VASTAI_MIN_INET_UP_MBPS"));
+    const vastMaxInetCostOpt = yield* Config.option(Config.Number("VASTAI_MAX_INET_COST_PER_TB"));
     const vastMinPcieBwOpt = yield* Config.option(Config.Number("VASTAI_MIN_PCIE_BW_GBPS"));
     const vastMinCpuRamOpt = yield* Config.option(Config.Number("VASTAI_MIN_CPU_RAM_GB"));
     const vastMinComputeCapOpt = yield* Config.option(Config.Number("VASTAI_MIN_COMPUTE_CAP"));
@@ -77,8 +76,7 @@ const AppProviderRegistryLayer = Layer.effect(
             apiKey: Redacted.value(vastKeyOpt.value).trim(),
             baseUrl: cleanOption(vastBaseOpt),
             maxPricePerHrUsd: Option.getOrUndefined(vastMaxPriceOpt),
-            minInetDownMbps: Option.getOrUndefined(vastMinInetDownOpt),
-            minInetUpMbps: Option.getOrUndefined(vastMinInetUpOpt),
+            maxInetCostPerTbUsd: Option.getOrUndefined(vastMaxInetCostOpt),
             minPcieBwGbps: Option.getOrUndefined(vastMinPcieBwOpt),
             minCpuRamGb: Option.getOrUndefined(vastMinCpuRamOpt),
             minComputeCap: Option.getOrUndefined(vastMinComputeCapOpt),

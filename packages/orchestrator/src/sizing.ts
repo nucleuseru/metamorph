@@ -2,6 +2,27 @@ import type { Modality, QualityTier } from "@metamorph/shared";
 
 import type { OrchestratorConfigShape } from "./config.ts";
 
+export const DEFAULT_VOICE_SUPPORTED_GPUS: ReadonlyArray<string> = [
+  "RTX 3060",
+  "RTX 3060 Ti",
+  "RTX 3070",
+  "RTX 3080",
+  "RTX 3090",
+  "RTX 4060",
+  "RTX 4060 Ti",
+  "RTX 4070",
+  "RTX 4070 SUPER",
+  "RTX 4070 Ti",
+  "RTX 4080",
+  "RTX 4080 SUPER",
+  "RTX 4090",
+  "RTX 5070",
+  "RTX 5080",
+  "RTX 5090",
+  "L4",
+  "A10",
+];
+
 export interface HardwareSpec {
   readonly imageTarget: "voice" | "full";
   readonly image: string;
@@ -9,6 +30,7 @@ export interface HardwareSpec {
   readonly minCudaVersion: string;
   readonly diskGb: number;
   readonly gpuName?: string | undefined;
+  readonly allowedGpuNames?: ReadonlyArray<string> | undefined;
   readonly videoWidth: number;
   readonly videoHeight: number;
   readonly videoFps: number;
@@ -42,25 +64,28 @@ export function resolveHardwareProfile(input: ResolveHardwareInput): HardwareSpe
   let minVramGb = 32;
   let diskGb = 60;
   let gpuName: string | undefined = "RTX 5090";
+  let allowedGpuNames: ReadonlyArray<string> | undefined = undefined;
 
   if (enableVoice && !enableVideo) {
     imageTarget = "voice";
     minVramGb = 8;
-    diskGb = 15;
+    diskGb = 6;
     gpuName = undefined;
+    allowedGpuNames = DEFAULT_VOICE_SUPPORTED_GPUS;
   } else if (enableVideo && !enableVoice) {
     imageTarget = "full";
-    minVramGb = isHigh ? 48 : 32;
+    minVramGb = 32;
     diskGb = 60;
   } else {
     // Dual modality: voice + video
     imageTarget = "full";
-    minVramGb = 48;
+    minVramGb = 32;
     diskGb = 60;
   }
 
   if (input.gpuTypeOverride) {
     gpuName = input.gpuTypeOverride;
+    allowedGpuNames = undefined;
   }
 
   const tag = imageTarget === "voice" ? input.config.imageTagVoice : input.config.imageTagVideo;
@@ -73,6 +98,7 @@ export function resolveHardwareProfile(input: ResolveHardwareInput): HardwareSpe
     minCudaVersion: "12.8",
     diskGb,
     gpuName,
+    allowedGpuNames,
     videoWidth,
     videoHeight,
     videoFps,

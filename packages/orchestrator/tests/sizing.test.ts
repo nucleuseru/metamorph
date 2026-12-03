@@ -2,10 +2,14 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
 import { defaultOrchestratorConfig } from "../src/config.ts";
-import { buildEngineEnv, resolveHardwareProfile } from "../src/sizing.ts";
+import {
+  DEFAULT_VOICE_SUPPORTED_GPUS,
+  buildEngineEnv,
+  resolveHardwareProfile,
+} from "../src/sizing.ts";
 
 describe("Hardware sizing and engine env generation", () => {
-  test("selects :voice target, >=8GB VRAM, and no fixed GPU name for voice-only profile", () => {
+  test("selects :voice target, >=8GB VRAM, 6GB disk, and supported GPU allowlist for voice-only profile", () => {
     const hw = resolveHardwareProfile({
       modalities: ["voice"],
       quality: "standard",
@@ -14,14 +18,24 @@ describe("Hardware sizing and engine env generation", () => {
     assert.equal(hw.imageTarget, "voice");
     assert.equal(hw.image, "metamorph-engine:voice");
     assert.equal(hw.minVramGb, 8);
-    assert.equal(hw.diskGb, 15);
+    assert.equal(hw.diskGb, 6);
     assert.equal(hw.minCudaVersion, "12.8");
     assert.equal(hw.enableVoice, true);
     assert.equal(hw.enableVideo, false);
     assert.equal(hw.gpuName, undefined);
+    assert.deepEqual(hw.allowedGpuNames, DEFAULT_VOICE_SUPPORTED_GPUS);
+
+    const overridden = resolveHardwareProfile({
+      modalities: ["voice"],
+      quality: "standard",
+      config: defaultOrchestratorConfig,
+      gpuTypeOverride: "RTX 4090",
+    });
+    assert.equal(overridden.gpuName, "RTX 4090");
+    assert.equal(overridden.allowedGpuNames, undefined);
   });
 
-  test("selects :full target, RTX 5090, and >=60GB disk for video and dual-modality profiles", () => {
+  test("selects :full target, RTX 5090, 32GB min VRAM, and 60GB disk for video and dual-modality profiles", () => {
     const videoStd = resolveHardwareProfile({
       modalities: ["video"],
       quality: "standard",
@@ -31,6 +45,7 @@ describe("Hardware sizing and engine env generation", () => {
     assert.equal(videoStd.minVramGb, 32);
     assert.equal(videoStd.diskGb, 60);
     assert.equal(videoStd.gpuName, "RTX 5090");
+    assert.equal(videoStd.allowedGpuNames, undefined);
     assert.equal(videoStd.videoWidth, 840);
     assert.equal(videoStd.videoHeight, 480);
 
@@ -39,9 +54,10 @@ describe("Hardware sizing and engine env generation", () => {
       quality: "high",
       config: defaultOrchestratorConfig,
     });
-    assert.equal(videoHigh.minVramGb, 48);
+    assert.equal(videoHigh.minVramGb, 32);
     assert.equal(videoHigh.diskGb, 60);
     assert.equal(videoHigh.gpuName, "RTX 5090");
+    assert.equal(videoHigh.allowedGpuNames, undefined);
     assert.equal(videoHigh.videoWidth, 1248);
     assert.equal(videoHigh.videoHeight, 720);
 
@@ -51,8 +67,10 @@ describe("Hardware sizing and engine env generation", () => {
       config: defaultOrchestratorConfig,
     });
     assert.equal(dualStd.imageTarget, "full");
-    assert.equal(dualStd.minVramGb, 48);
+    assert.equal(dualStd.minVramGb, 32);
     assert.equal(dualStd.diskGb, 60);
+    assert.equal(dualStd.gpuName, "RTX 5090");
+    assert.equal(dualStd.allowedGpuNames, undefined);
     assert.equal(dualStd.enableVoice, true);
     assert.equal(dualStd.enableVideo, true);
   });

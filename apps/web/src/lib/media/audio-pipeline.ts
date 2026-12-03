@@ -12,26 +12,37 @@ class MetamorphCaptureProcessor extends AudioWorkletProcessor {
     this.buffer = new Float32Array(this.chunkSamples);
     this.writeIndex = 0;
     this.capturedSamples = 0;
-    this.resamplePos = 0;
-    this.prevSample = 0;
+    this.resamplePos = 3.0;
+    this.h0 = 0;
+    this.h1 = 0;
+    this.h2 = 0;
+    this.started = false;
     this.filtered = new Float32Array(128);
 
-    // 2nd-order Butterworth low-pass anti-aliasing filter when downsampling
+    // 4th-order Butterworth (2 cascaded biquads) anti-aliasing filter when downsampling
     this.useLpf = sampleRate > this.targetSampleRate * 1.01;
-    this.z1 = 0;
-    this.z2 = 0;
+    this.stages = [];
     if (this.useLpf) {
       const fc = Math.min(this.targetSampleRate * 0.45, sampleRate * 0.45);
       const w0 = (2 * Math.PI * fc) / sampleRate;
       const cosW0 = Math.cos(w0);
       const sinW0 = Math.sin(w0);
-      const alpha = sinW0 / Math.SQRT2;
-      const a0 = 1 + alpha;
-      this.b0 = ((1 - cosW0) * 0.5) / a0;
-      this.b1 = (1 - cosW0) / a0;
-      this.b2 = ((1 - cosW0) * 0.5) / a0;
-      this.a1 = (-2 * cosW0) / a0;
-      this.a2 = (1 - alpha) / a0;
+      const qFactors = [1 / (2 * Math.cos(Math.PI / 8)), 1 / (2 * Math.cos((3 * Math.PI) / 8))];
+      for (let k = 0; k < qFactors.length; k++) {
+        const alpha = sinW0 / (2 * qFactors[k]);
+        const a0 = 1 + alpha;
+        const b0 = ((1 - cosW0) * 0.5) / a0;
+        const b1 = (1 - cosW0) / a0;
+        this.stages.push({
+          b0,
+          b1,
+          b2: b0,
+          a1: (-2 * cosW0) / a0,
+          a2: (1 - alpha) / a0,
+          z1: 0,
+          z2: 0,
+        });
+      }
     }
   }
 
@@ -47,32 +58,55 @@ class MetamorphCaptureProcessor extends AudioWorkletProcessor {
     }
 
     if (this.useLpf) {
-      let z1 = this.z1;
-      let z2 = this.z2;
-      const b0 = this.b0;
-      const b1 = this.b1;
-      const b2 = this.b2;
-      const a1 = this.a1;
-      const a2 = this.a2;
-      for (let i = 0; i < len; i++) {
-        const x = channel[i];
-        const y = b0 * x + z1;
-        z1 = b1 * x - a1 * y + z2;
-        z2 = b2 * x - a2 * y;
-        this.filtered[i] = y;
+      this.filtered.set(channel);
+      for (let s = 0; s < this.stages.length; s++) {
+        const st = this.stages[s];
+        let z1 = st.z1;
+        let z2 = st.z2;
+        const b0 = st.b0;
+        const b1 = st.b1;
+        const b2 = st.b2;
+        const a1 = st.a1;
+        const a2 = st.a2;
+        for (let i = 0; i < len; i++) {
+          const x = this.filtered[i];
+          const y = b0 * x + z1;
+          z1 = b1 * x - a1 * y + z2;
+          z2 = b2 * x - a2 * y;
+          this.filtered[i] = y;
+        }
+        st.z1 = z1;
+        st.z2 = z2;
       }
-      this.z1 = z1;
-      this.z2 = z2;
     } else {
       this.filtered.set(channel);
     }
 
-    while (this.resamplePos < len - 1) {
+    if (!this.started) {
+      const first = this.filtered[0];
+      this.h0 = first;
+      this.h1 = first;
+      this.h2 = first;
+      this.resamplePos = 3.0;
+      this.started = true;
+    }
+
+    const limit = len + 1;
+    while (this.resamplePos < limit) {
       const idx = Math.floor(this.resamplePos);
-      const frac = this.resamplePos - idx;
-      const s0 = idx < 0 ? this.prevSample : this.filtered[idx];
-      const s1 = this.filtered[idx + 1];
-      const sample = s0 + (s1 - s0) * frac;
+      const u = this.resamplePos - idx;
+      const p0 = idx - 1 === 0 ? this.h0 : idx - 1 === 1 ? this.h1 : idx - 1 === 2 ? this.h2 : this.filtered[idx - 4];
+      const p1 = idx === 0 ? this.h0 : idx === 1 ? this.h1 : idx === 2 ? this.h2 : this.filtered[idx - 3];
+      const p2 = idx + 1 === 1 ? this.h1 : idx + 1 === 2 ? this.h2 : this.filtered[idx - 2];
+      const p3 = idx + 2 === 2 ? this.h2 : this.filtered[idx - 1];
+      const u2 = u * u;
+      const u3 = u2 * u;
+      const sample = 0.5 * (
+        (2 * p1) +
+        (-p0 + p2) * u +
+        (2 * p0 - 5 * p1 + 4 * p2 - p3) * u2 +
+        (-p0 + 3 * p1 - 3 * p2 + p3) * u3
+      );
 
       this.buffer[this.writeIndex++] = sample;
       if (this.writeIndex >= this.chunkSamples) {
@@ -91,7 +125,19 @@ class MetamorphCaptureProcessor extends AudioWorkletProcessor {
       }
       this.resamplePos += ratio;
     }
-    this.prevSample = this.filtered[len - 1];
+    if (len >= 3) {
+      this.h0 = this.filtered[len - 3];
+      this.h1 = this.filtered[len - 2];
+      this.h2 = this.filtered[len - 1];
+    } else if (len === 2) {
+      this.h0 = this.h2;
+      this.h1 = this.filtered[0];
+      this.h2 = this.filtered[1];
+    } else {
+      this.h0 = this.h1;
+      this.h1 = this.h2;
+      this.h2 = this.filtered[0];
+    }
     this.resamplePos -= len;
     return true;
   }
@@ -101,6 +147,15 @@ registerProcessor("metamorph-capture-processor", MetamorphCaptureProcessor);
 
 const MUTE_FLUSH_TAIL_CHUNKS = 5; // ~200ms at 40ms/chunk
 const CHUNK_DURATION_S = 0.04;
+
+function buildMicConstraints(micDeviceId?: string): MediaTrackConstraints {
+  const base: MediaTrackConstraints = {
+    echoCancellation: false,
+    noiseSuppression: false,
+    autoGainControl: false,
+  };
+  return micDeviceId ? { ...base, deviceId: { exact: micDeviceId } } : base;
+}
 
 export interface AudioPipelineCallbacks {
   syncEngine?: AVSyncEngine<Uint8Array>;
@@ -171,20 +226,9 @@ export class AudioPipeline {
   }
 
   private async startCapture(micDeviceId?: string): Promise<void> {
-    const audioConstraint: MediaTrackConstraints | boolean = micDeviceId
-      ? {
-          deviceId: { exact: micDeviceId },
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        }
-      : {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        };
-
-    this.micStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
+    this.micStream = await navigator.mediaDevices.getUserMedia({
+      audio: buildMicConstraints(micDeviceId),
+    });
     this.captureCtx = new AudioContext();
     if (this.captureCtx.state === "suspended") {
       await this.captureCtx.resume();
@@ -277,20 +321,9 @@ export class AudioPipeline {
 
   async setMicDevice(micDeviceId?: string): Promise<void> {
     if (!this.captureCtx || !this.captureNode) return;
-    const audioConstraint: MediaTrackConstraints | boolean = micDeviceId
-      ? {
-          deviceId: { exact: micDeviceId },
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        }
-      : {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        };
-
-    const nextStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
+    const nextStream = await navigator.mediaDevices.getUserMedia({
+      audio: buildMicConstraints(micDeviceId),
+    });
     if (this.captureSource) {
       this.captureSource.disconnect();
       this.captureSource = null;

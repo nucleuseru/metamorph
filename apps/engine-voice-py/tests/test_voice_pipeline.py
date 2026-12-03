@@ -610,7 +610,7 @@ def test_seedvc_warmup_exercises_infer_window_and_vocoder_runs_outside_autocast(
     # Warmup runs fast 2-step cfm.inference + HiFT outside autocast with fp32 mel, then clears ref
     assert state["cfm_calls"] == 1
     assert state["diffusion_steps"] == [2]
-    assert state["cfg_rates"] == [0.7]
+    assert state["cfg_rates"] == [0.5]
     assert state["hift_autocast_depths"] == [0]
     assert state["hift_dtypes"] == [np.float32]
     assert pipe.has_reference_audio is False
@@ -620,10 +620,10 @@ def test_seedvc_warmup_exercises_infer_window_and_vocoder_runs_outside_autocast(
     pipe.set_reference_audio(np.ones(22050, dtype=np.float32) * 0.1, 22050)
     assert pipe.has_reference_audio is True
 
-    # Silent chunk (320ms = 16 * 441 = 7056 samples) -> VAD marks SILENCE without running cfm
+    # Silent chunk (400ms = 20 * 441 = 8820 samples) -> VAD marks SILENCE without running cfm
     silent_outs = sess.push_audio(
         AudioChunkIn(
-            samples=np.zeros(7056, dtype=np.float32),
+            samples=np.zeros(8820, dtype=np.float32),
             sample_rate=22050,
             codec=AudioCodec.PCM_S16LE,
             seq=1,
@@ -634,15 +634,15 @@ def test_seedvc_warmup_exercises_infer_window_and_vocoder_runs_outside_autocast(
     assert bool(silent_outs[0].flags & FrameFlags.SILENCE) is True
     assert state["cfm_calls"] == 1
 
-    # Voiced chunk -> runs infer_window with balanced 20 steps + HiFT outside autocast
-    voiced = (0.2 * np.sin(2.0 * np.pi * 220.0 * np.arange(7056) / 22050.0)).astype(np.float32)
+    # Voiced chunk -> runs infer_window with balanced 25 steps + HiFT outside autocast
+    voiced = (0.2 * np.sin(2.0 * np.pi * 220.0 * np.arange(8820) / 22050.0)).astype(np.float32)
     voiced_outs = sess.push_audio(
         AudioChunkIn(
             samples=voiced,
             sample_rate=22050,
             codec=AudioCodec.PCM_S16LE,
             seq=2,
-            pts_us=320_000,
+            pts_us=400_000,
         )
     )
     assert len(voiced_outs) == 1
@@ -698,13 +698,13 @@ def test_voice_engine_defaults_favor_high_clarity() -> None:
     assert settings.voice_diffusion_steps == 25
     assert settings.voice_warmup_diffusion_steps == 2
     assert settings.voice_model_dir == "/models"
-    assert settings.voice_cfg_rate == 0.7
+    assert settings.voice_cfg_rate == 0.5
     assert settings.voice_max_prompt_length_s == 8.0
     assert settings.voice_extra_context_left_s == 3.0
     assert settings.voice_extra_dit_context_left_s == 1.5
     assert settings.voice_extra_context_right_s == 0.12
     assert settings.voice_crossfade_s == 0.08
-    assert settings.voice_block_time_s == 0.32
+    assert settings.voice_block_time_s == 0.4
     assert settings.voice_vad_hangover_s == 0.5
     assert settings.voice_vad_threshold_db == -42.0
     assert settings.voice_hift_mixed_precision is False
@@ -1939,14 +1939,14 @@ def test_seedvc_accel_hoisted_euler_fast_lr_silence_sola_and_graph_fallback(
     )
     sess = SeedVCVoiceSession(cast(Any, fake_pipe), AudioSessionConfig(vad_threshold_db=-20.0))
     # Speech block sets _sola_is_silent=False (conv1d runs)
-    voiced_blk = (0.5 * np.sin(2.0 * np.pi * 220.0 * np.arange(7056) / 22050.0)).astype(np.float32)
+    voiced_blk = (0.5 * np.sin(2.0 * np.pi * 220.0 * np.arange(8820) / 22050.0)).astype(np.float32)
     sess.push_audio(AudioChunkIn(voiced_blk, 22050, AudioCodec.PCM_S16LE, seq=1, pts_us=0))
     after_speech = conv_calls
     assert after_speech == 2
 
     # First silent block after speech fades out tail using conv1d
-    silent_blk = np.zeros(7056, dtype=np.float32)
-    sess.push_audio(AudioChunkIn(silent_blk, 22050, AudioCodec.PCM_S16LE, seq=2, pts_us=320_000))
+    silent_blk = np.zeros(8820, dtype=np.float32)
+    sess.push_audio(AudioChunkIn(silent_blk, 22050, AudioCodec.PCM_S16LE, seq=2, pts_us=400_000))
     after_first_silence = conv_calls
     assert after_first_silence == 4
 

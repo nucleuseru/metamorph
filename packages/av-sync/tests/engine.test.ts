@@ -529,4 +529,38 @@ describe("AVSyncEngine & AVSyncService", () => {
     assert.equal(tel.videoQueueLength, 1);
     assert.equal(tel.videoLatencyMs, 500);
   });
+
+  test("voice-only bypass never slews playbackRate or triggers hard resyncs on audio drift", () => {
+    let nowMs = 10_000;
+    const engine = makeAVSyncEngine(
+      { safetyMarginMs: 40, hardResyncThresholdMs: 280 },
+      () => nowMs,
+    );
+    engine.configureTracks({ videoEnabled: false, audioEnabled: true, audioBlockTimeMs: 400 });
+
+    engine.noteAudioArrival({
+      ptsUs: 9_600_000n,
+      durationMs: 400,
+      flags: FrameFlags.SILENCE,
+      arrivedAtMs: 10_000,
+    });
+    // Simulate severe >500ms cursor offset that would trigger hard resync & pitch slew in dual mode
+    engine.updateAudioCursor({
+      currentPtsMs: 8_900,
+      bufferedMs: 400,
+      priming: false,
+      underruns: 0,
+      playbackRate: 1.0,
+      reportedAtMs: 10_000,
+    });
+
+    const tick = engine.tick(10_000);
+    assert.equal(tick.telemetry.mode, "bypass_audio_only");
+    assert.equal(tick.audioDirective.playbackRate, 1.0);
+    assert.equal(tick.audioDirective.resyncTargetPtsMs, null);
+    assert.equal(tick.audioDirective.silenceTrimMs, 0);
+    assert.equal(tick.audioDirective.desiredWorkletPtsMs, null);
+    assert.equal(tick.telemetry.audioDriftMs, 0);
+    assert.equal(tick.telemetry.audioHardResyncs, 0);
+  });
 });
