@@ -94,13 +94,7 @@ Engines target **Vast.ai** local NVMe storage (no mounted volumes):
 
 - **Voice (`:voice`)**: Pruned XLSR-L12 and stripped full-precision Seed-VC checkpoints are baked directly into `/models` during the Docker build, eliminating runtime HuggingFace calls.
 - **Video (`:video`)**: Targets **RTX 5090** (`sm_120a`, CUTLASS FP8 + SageAttention 2.2.0). On startup, `JoyAIVideoPipeline.warmup()` automatically downloads missing `JoyAI-Video-Edit` and `MiMo-VL-7B-RL-2508` weights into `ENGINE_VIDEO_MODEL_DIR` (default `/models/checkpoints`).
-- **RTX 5090 Compile Cache (S3)**: To avoid 10–15 minute `max-autotune-no-cudagraphs` autotuning on cold boots, run a one-off RTX 5090 prewarm job:
-
-```bash
-PREWARM_API_URL=https://api.example.com ENGINE_PREWARM_SECRET=... /app/scripts/prewarm_cache.sh --res 840x480
-```
-
-This requests a presigned S3 PUT URL from `POST /internal/engine/cache/upload-url` and uploads `engine-cache/rtx5090/{width}x{height}.tar.zst`. When `apps/api` spawns a video session and that S3 object exists, `@metamorph/orchestrator` injects a presigned GET URL via `ENGINE_VIDEO_COMPILE_CACHE_URL`, which `JoyAIVideoPipeline.warmup()` downloads and extracts into `/tmp/metamorph-cache`.
+- **RTX 5090 Compile Cache (S3)**: When `apps/api` spawns a video session and `engine-cache/rtx5090/{width}x{height}.tar.zst` exists in S3, `@metamorph/orchestrator` injects a presigned GET URL via `ENGINE_VIDEO_COMPILE_CACHE_URL`, which `JoyAIVideoPipeline.warmup()` downloads and extracts into `/tmp/metamorph-cache`. When the cache object is missing, `@metamorph/orchestrator` extends the startup timeout and passes `ENGINE_PREWARM_API_URL` and `ENGINE_PREWARM_SECRET`; `JoyAIVideoPipeline.warmup()` builds the `max-autotune-no-cudagraphs` compile cache while booting, marks the instance ready, and uploads the `.tar.zst` archive in the background via `POST /internal/engine/cache/upload-url` so subsequent instances reuse it.
 
 ### CI/CD (GitHub Actions -> Docker Hub)
 

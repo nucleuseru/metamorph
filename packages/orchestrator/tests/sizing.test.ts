@@ -131,5 +131,21 @@ describe("Hardware sizing and engine env generation", () => {
     assert.equal(voiceEnv["ENGINE_INITIAL_REF_IMAGE_URL"], undefined);
     assert.equal(voiceEnv["ENGINE_INITIAL_REF_AUDIO_URL"], "https://cdn.example.com/voice.wav");
     assert.equal(voiceEnv["HF_TOKEN"], undefined);
+
+    const coldCacheEnv = buildEngineEnv({
+      instanceId: "inst-cold",
+      userId: "user-789",
+      hardware: hw,
+      config: {
+        ...defaultOrchestratorConfig,
+        webhookBaseUrl: "https://api.example.com",
+        prewarmSecret: "prewarm-sec",
+      },
+      idleTimeoutS: 120,
+      disconnectTimeoutS: 30,
+    });
+    assert.equal(coldCacheEnv["ENGINE_VIDEO_COMPILE_CACHE_URL"], undefined);
+    assert.equal(coldCacheEnv["ENGINE_PREWARM_API_URL"], "https://api.example.com");
+    assert.equal(coldCacheEnv["ENGINE_PREWARM_SECRET"], "prewarm-sec");
   });
 });

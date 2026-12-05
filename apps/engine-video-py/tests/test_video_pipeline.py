@@ -1856,3 +1856,111 @@ def test_video_accel_audit_fixes_round2(
     monkeypatch.setattr(vj.subprocess, "Popen", _FakeProc)
     cache_dir = tmp_path / "cache"
     assert vj._configure_and_seed_compile_cache(cache_dir, "https://example.com/c.tar.zst") is True
+
+
+def test_nvenc_dlpack_adapter_forwards_positional_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    from metamorph_engine_video.pipelines import joyai_accel
+    from metamorph_engine_video.pipelines import video_joyai as vj
+
+    seen_streams: list[int | None] = []
+
+    class _KwOnlyTensor:
+        device = "cuda:0"
+
+        def __dlpack__(self, *, stream: int | None = None) -> str:
+            seen_streams.append(stream)
+            return "capsule"
+
+        def __dlpack_device__(self) -> tuple[int, int]:
+            return (2, 0)
+
+    class _PositionalDlpackEnc:
+        def Encode(self, tensor: Any) -> bytes:
+            # Simulates PyNvVideoCodec calling tensor.__dlpack__(stream) positionally
+            assert tensor.__dlpack__(42) == "capsule"
+            assert tensor.__dlpack_device__() == (2, 0)
+            return b"\x00\x00\x00\x01\x65idr"
+
+        def EndEncode(self) -> None:
+            pass
+
+    monkeypatch.setitem(
+        sys.modules,
+        "PyNvVideoCodec",
+        _make_module("PyNvVideoCodec", CreateEncoder=lambda **_kw: _PositionalDlpackEnc()),
+    )
+    monkeypatch.setitem(sys.modules, "torch", _make_module("torch"))
+    enc = vj._NvencH264Encoder(quality=60)
+    pkts = enc.encode_one(
+        joyai_accel._GpuNv12Chunk(tensor=_KwOnlyTensor(), width=8, height=4, event=None)
+    )
+    assert pkts == [(b"\x00\x00\x00\x01\x65idr", True)]
+    assert seen_streams == [42]
+
+
+def test_pack_and_upload_compile_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from metamorph_engine_video.pipelines import video_joyai as vj
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    (cache_dir / "torchinductor").mkdir()
+    assert vj._resolve_video_compile_mode("auto", cache_dir=cache_dir, build_for_upload=True) == (
+        "max-autotune-no-cudagraphs"
+    )
+
+    posts: list[tuple[str, dict[str, Any]]] = []
+    puts: list[tuple[str, bytes]] = []
+
+    class _Resp:
+        def __init__(self, payload: dict[str, Any] | None = None) -> None:
+            self._payload = payload or {}
+
+        def raise_for_status(self) -> None:
+            pass
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    class _Client:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def post(self, url: str, *, headers: dict[str, str], json: dict[str, Any]) -> _Resp:
+            assert headers["Authorization"] == "Bearer sec-1"
+            posts.append((url, json))
+            return _Resp({"uploadUrl": "https://s3.example.com/put-cache"})
+
+        def put(self, url: str, *, headers: dict[str, str], content: Any) -> _Resp:
+            assert headers["Content-Type"] == "application/zstd"
+            puts.append((url, content.read()))
+            return _Resp()
+
+        def __enter__(self) -> _Client:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            pass
+
+    def _fake_run(cmd: list[str], **_kw: Any) -> None:
+        # Write dummy archive bytes to the target path (index 3 in tar --zstd -cf <path> ...)
+        Path(cmd[3]).write_bytes(b"zstd-archive")
+
+    monkeypatch.setattr(vj.httpx, "Client", _Client)
+    monkeypatch.setattr(vj.subprocess, "run", _fake_run)
+
+    ok = vj._pack_and_upload_compile_cache(
+        cache_dir,
+        width=840,
+        height=480,
+        compile_mode="max-autotune-no-cudagraphs",
+        api_url="https://api.example.com/",
+        secret="sec-1",
+    )
+    assert ok is True
+    assert (cache_dir / ".metamorph_compile_mode").read_text(encoding="utf-8").strip() == (
+        "max-autotune-no-cudagraphs"
+    )
+    assert posts == [
+        ("https://api.example.com/internal/engine/cache/upload-url", {"width": 840, "height": 480})
+    ]
+    assert puts == [("https://s3.example.com/put-cache", b"zstd-archive")]

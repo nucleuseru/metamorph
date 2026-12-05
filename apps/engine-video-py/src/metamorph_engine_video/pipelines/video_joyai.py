@@ -11,6 +11,7 @@ import logging
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Generator, Sequence
@@ -70,11 +71,13 @@ def _resolve_video_compile_mode(
     setting: str,
     *,
     cache_dir: Path | None = None,
+    build_for_upload: bool = False,
 ) -> str:
     """Resolve effective `torch.compile` mode for xVAE.
 
     In `auto` mode, reuse `max-autotune-no-cudagraphs` or `reduce-overhead` only when a
-    pre-warmed Inductor cache was seeded on disk; otherwise use `default`.
+    pre-warmed Inductor cache was seeded on disk (or when building a fresh cache to upload);
+    otherwise use `default`.
     """
     if setting != "auto":
         return setting
@@ -83,6 +86,9 @@ def _resolve_video_compile_mode(
     inductor_dir = root / "torchinductor"
     if _dir_has_files(inductor_dir):
         return _read_compile_mode_marker(root / _CACHE_MODE_MARKER) or "max-autotune-no-cudagraphs"
+
+    if build_for_upload:
+        return "max-autotune-no-cudagraphs"
 
     return "default"
 
@@ -180,6 +186,70 @@ def _configure_and_seed_compile_cache(cache_dir: Path, cache_url: str | None) ->
                         proc.stderr.close()
 
     return _dir_has_files(inductor_dir)
+
+
+def _pack_and_upload_compile_cache(
+    cache_dir: Path,
+    *,
+    width: int,
+    height: int,
+    compile_mode: str,
+    api_url: str,
+    secret: str,
+) -> bool:
+    """Pack `cache_dir` as `.tar.zst` and upload it to S3 via an API-issued presigned PUT URL."""
+    archive_path: Path | None = None
+    try:
+        t0 = time.monotonic()
+        (cache_dir / _CACHE_MODE_MARKER).write_text(f"{compile_mode}\n", encoding="utf-8")
+
+        with tempfile.NamedTemporaryFile(
+            prefix=f"rtx5090-{width}x{height}-", suffix=".tar.zst", delete=False
+        ) as tmp:
+            archive_path = Path(tmp.name)
+
+        subprocess.run(
+            ["tar", "--zstd", "-cf", str(archive_path), "-C", str(cache_dir), "."],
+            check=True,
+            capture_output=True,
+        )
+
+        endpoint = f"{api_url.rstrip('/')}/internal/engine/cache/upload-url"
+        with httpx.Client(timeout=30.0, follow_redirects=True) as client:
+            res = client.post(
+                endpoint,
+                headers={"Authorization": f"Bearer {secret}"},
+                json={"width": width, "height": height},
+            )
+            res.raise_for_status()
+            upload_url = res.json()["uploadUrl"]
+
+        with (
+            archive_path.open("rb") as fh,
+            httpx.Client(timeout=300.0, follow_redirects=True) as upload_client,
+        ):
+            put_res = upload_client.put(
+                upload_url,
+                headers={"Content-Type": "application/zstd"},
+                content=fh,
+            )
+            put_res.raise_for_status()
+
+        logger.info(
+            "Uploaded RTX 5090 compile cache (%sx%s, %.1f MiB) to S3 in %.1fs",
+            width,
+            height,
+            archive_path.stat().st_size / (1024 * 1024),
+            time.monotonic() - t0,
+        )
+        return True
+    except Exception as exc:
+        logger.warning("Failed uploading RTX 5090 compile cache (%sx%s): %s", width, height, exc)
+        return False
+    finally:
+        if archive_path is not None:
+            with contextlib.suppress(OSError):
+                archive_path.unlink()
 
 
 def _snapshot_download_compat(
@@ -682,6 +752,22 @@ def _annexb_contains_idr(bitstream: bytes) -> bool:
     return False
 
 
+class _DlpackTensorAdapter:
+    """Adapts PyTorch keyword-only `__dlpack__` for PyNvVideoCodec's positional call."""
+
+    def __init__(self, tensor: Any) -> None:
+        self._tensor = tensor
+
+    def __dlpack__(self, stream: int | None = None) -> Any:
+        return self._tensor.__dlpack__(stream=stream)
+
+    def __dlpack_device__(self) -> Any:
+        return self._tensor.__dlpack_device__()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._tensor, name)
+
+
 class _NvencH264Encoder:
     """Zero-copy GPU-resident NVENC H.264 Annex-B encoder via PyNvVideoCodec."""
 
@@ -782,7 +868,7 @@ class _NvencH264Encoder:
                 cur_stream.wait_event(frame.event)
             else:
                 frame.event.synchronize()
-        bitstream = self._enc.Encode(frame.tensor)
+        bitstream = self._enc.Encode(_DlpackTensorAdapter(frame.tensor))
         if not bitstream:
             return []
         raw = bytes(bitstream)
@@ -1314,6 +1400,7 @@ class JoyAIVideoPipeline(VideoPipeline):
         model_dir = Path(self.settings.video_model_dir)
         _configure_compile_cache_env(cache_dir)
 
+        cache_seeded = False
         if self.settings.video_compile_cache_url:
             with ThreadPoolExecutor(max_workers=2, thread_name_prefix="video-coldstart") as pool:
                 fut_cache = pool.submit(
@@ -1328,7 +1415,7 @@ class JoyAIVideoPipeline(VideoPipeline):
                     vae_ckpt=self.settings.video_vae_ckpt,
                     text_encoder_ckpt=self.settings.video_text_encoder_ckpt,
                 )
-                fut_cache.result()
+                cache_seeded = bool(fut_cache.result())
                 dit_ckpt, vae_ckpt, text_encoder_ckpt = fut_models.result()
         else:
             dit_ckpt, vae_ckpt, text_encoder_ckpt = _ensure_video_models_downloaded(
@@ -1366,8 +1453,16 @@ class JoyAIVideoPipeline(VideoPipeline):
             snap(self.settings.video_width, 24) if callable(snap) else self.settings.video_width
         )
 
+        can_upload_cache = bool(
+            not cache_seeded
+            and self.settings.warmup_on_startup
+            and self.settings.prewarm_api_url
+            and self.settings.prewarm_secret
+        )
         effective_compile_mode = _resolve_video_compile_mode(
-            self.settings.video_compile_mode, cache_dir=cache_dir
+            self.settings.video_compile_mode,
+            cache_dir=cache_dir,
+            build_for_upload=can_upload_cache,
         )
 
         extra_load_kwargs: dict[str, Any] = {}
@@ -1411,6 +1506,26 @@ class JoyAIVideoPipeline(VideoPipeline):
             )
 
         logger.info("JoyAI runtime loaded and warmed up in %.1fs", time.monotonic() - t0)
+
+        if (
+            can_upload_cache
+            and effective_compile_mode != "none"
+            and self.settings.prewarm_api_url
+            and self.settings.prewarm_secret
+        ):
+            threading.Thread(
+                target=_pack_and_upload_compile_cache,
+                kwargs={
+                    "cache_dir": cache_dir,
+                    "width": warmup_w,
+                    "height": warmup_h,
+                    "compile_mode": effective_compile_mode,
+                    "api_url": self.settings.prewarm_api_url,
+                    "secret": self.settings.prewarm_secret,
+                },
+                daemon=True,
+                name="compile-cache-upload",
+            ).start()
 
         self._modules = _JoyAIModules(
             runtime=runtime,

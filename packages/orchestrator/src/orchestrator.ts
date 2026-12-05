@@ -276,10 +276,13 @@ export class EngineOrchestrator extends Context.Service<
         return finalRecord;
       });
 
-      const watchReadiness = (initialRecord: EngineInstanceRecord) =>
+      const watchReadiness = (
+        initialRecord: EngineInstanceRecord,
+        startupTimeoutS = config.startupTimeoutS,
+      ) =>
         Effect.gen(function* () {
           const startedMs = yield* Clock.currentTimeMillis;
-          const deadlineMs = startedMs + config.startupTimeoutS * 1000;
+          const deadlineMs = startedMs + startupTimeoutS * 1000;
           const pollInterval = Duration.millis(Math.max(50, config.readinessPollIntervalMs));
           let current = initialRecord;
           const readyFailureCounts = new Map<string, number>();
@@ -307,7 +310,7 @@ export class EngineOrchestrator extends Context.Service<
             if (nowMs >= deadlineMs) {
               yield* failAndCleanup(
                 current,
-                `Instance startup timed out after ${config.startupTimeoutS}s`,
+                `Instance startup timed out after ${startupTimeoutS}s`,
               ).pipe(Effect.ignore);
               return;
             }
@@ -486,6 +489,11 @@ export class EngineOrchestrator extends Context.Service<
         const isDualModality = uniqueModalities.length > 1;
         const preferredProvider = config.allowOverrides ? input.providerOverride : undefined;
 
+        const effectiveStartupTimeoutS =
+          uniqueModalities.includes("video") && !input.compileCacheUrl
+            ? Math.max(config.startupTimeoutS, 1200)
+            : config.startupTimeoutS;
+
         const provisionedInstances: Array<ModalityInstanceRecord> = [];
 
         const provisionOne = (modality: Modality) =>
@@ -513,7 +521,7 @@ export class EngineOrchestrator extends Context.Service<
             // heavier video engine finishes warming up.
             const effectiveIdleTimeoutS =
               isDualModality && modality === "voice"
-                ? Math.max(config.idleTimeoutS, config.startupTimeoutS)
+                ? Math.max(config.idleTimeoutS, effectiveStartupTimeoutS)
                 : config.idleTimeoutS;
 
             const env = buildEngineEnv({
@@ -603,7 +611,7 @@ export class EngineOrchestrator extends Context.Service<
           .pipe(Effect.onError(() => terminateAllInstances(instances)));
 
         yield* eventBus.publish(toStatusEvent(record));
-        yield* Effect.forkIn(watchReadiness(record), serviceScope);
+        yield* Effect.forkIn(watchReadiness(record, effectiveStartupTimeoutS), serviceScope);
 
         return record;
       });
@@ -852,9 +860,12 @@ export class EngineOrchestrator extends Context.Service<
             continue;
           }
 
+          const maxStartupTimeoutS = item.modalities.includes("video")
+            ? Math.max(config.startupTimeoutS, 1200)
+            : config.startupTimeoutS;
           if (
             (item.status === "provisioning" || item.status === "warming") &&
-            ageS > config.startupTimeoutS + 15
+            ageS > maxStartupTimeoutS + 15
           ) {
             yield* failAndCleanup(item, "startup_timeout_reconciled").pipe(Effect.ignore);
             continue;

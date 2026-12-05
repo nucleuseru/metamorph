@@ -1,41 +1,10 @@
-"""Tests for video engine prewarm script, Dockerfile, and GitHub workflow."""
+"""Tests for video engine Dockerfile and GitHub workflow."""
 
 from __future__ import annotations
 
-import os
-import subprocess
 from pathlib import Path
 
 VIDEO_DIR = Path(__file__).resolve().parents[1]
-SCRIPTS_DIR = VIDEO_DIR / "scripts"
-ALL_SHELL_SCRIPTS = [
-    SCRIPTS_DIR / "prewarm_cache.sh",
-]
-
-
-def test_video_shell_scripts_are_executable_and_valid_bash() -> None:
-    for script in ALL_SHELL_SCRIPTS:
-        assert script.is_file(), f"Missing script: {script}"
-        assert os.access(script, os.X_OK), f"Script is not executable: {script}"
-        res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
-        assert res.returncode == 0, f"bash -n failed for {script}: {res.stderr}"
-
-
-def test_prewarm_cache_dry_run_and_api_upload_contract() -> None:
-    script = SCRIPTS_DIR / "prewarm_cache.sh"
-    res = subprocess.run(
-        [str(script), "--res", "840x480", "--dry-run"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert "840x480" in res.stdout
-    assert "/internal/engine/cache/upload-url" in res.stdout
-
-    prewarm_src = script.read_text(encoding="utf-8")
-    assert "ENGINE_PREWARM_SECRET" in prewarm_src
-    assert "metamorph_engine_video" in prewarm_src
-    assert "tar --zstd" in prewarm_src
 
 
 def test_video_dockerfile_and_github_workflow() -> None:

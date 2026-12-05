@@ -37,7 +37,6 @@ import {
   type EngineStreamPhase,
   type VideoActivityState,
 } from "@/lib/media/session-engine-client";
-import { isWebCodecsH264Supported } from "@/lib/media/video-pipeline";
 
 import { StudioControls, type StudioConfigState } from "./studio-controls";
 import { StudioStage, type StudioViewLayout } from "./studio-stage";
@@ -373,7 +372,7 @@ export function StudioView() {
     engineClientRef.current = client;
 
     try {
-      const preferredVideoCodec = (await isWebCodecsH264Supported()) ? "h264" : "mjpeg";
+      const preferredVideoCodec = "mjpeg";
       if (stoppingSessionIdRef.current === session.id) {
         engineClientRef.current?.stop();
         engineClientRef.current = null;

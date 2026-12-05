@@ -18,6 +18,7 @@ export interface OrchestratorConfigShape {
   readonly allowedAssetHosts: string | undefined;
   readonly hfToken: string | undefined;
   readonly videoCompileMode: string | undefined;
+  readonly prewarmSecret: string | undefined;
 }
 
 const cleanOpt = (opt: Option.Option<string>): string | undefined => {
@@ -44,6 +45,7 @@ export const defaultOrchestratorConfig: OrchestratorConfigShape = {
   allowedAssetHosts: undefined,
   hfToken: undefined,
   videoCompileMode: undefined,
+  prewarmSecret: undefined,
 };
 
 export class OrchestratorConfig extends Context.Service<
@@ -105,10 +107,14 @@ export class OrchestratorConfig extends Context.Service<
       );
       const hfTokenOpt = yield* Config.option(Config.Redacted("HF_TOKEN"));
       const videoCompileModeOpt = yield* Config.option(Config.String("ENGINE_VIDEO_COMPILE_MODE"));
+      const prewarmSecretOpt = yield* Config.option(Config.Redacted("ENGINE_PREWARM_SECRET"));
 
       const webhookBaseUrl = cleanOpt(webhookBaseUrlOpt)?.replace(/\/+$/, "");
 
       const hfTokenRaw = Option.isSome(hfTokenOpt) ? Redacted.value(hfTokenOpt.value).trim() : "";
+      const prewarmSecretRaw = Option.isSome(prewarmSecretOpt)
+        ? Redacted.value(prewarmSecretOpt.value).trim()
+        : "";
 
       return OrchestratorConfig.of({
         imageRepo,
@@ -128,6 +134,7 @@ export class OrchestratorConfig extends Context.Service<
         allowedAssetHosts: cleanOpt(allowedAssetHostsOpt),
         hfToken: hfTokenRaw === "" ? undefined : hfTokenRaw,
         videoCompileMode: cleanOpt(videoCompileModeOpt),
+        prewarmSecret: prewarmSecretRaw === "" ? undefined : prewarmSecretRaw,
       });
     }),
   );

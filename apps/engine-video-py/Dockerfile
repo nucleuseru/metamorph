@@ -168,10 +168,9 @@ WORKDIR /app
 COPY --from=gpu-builder /opt/uv-python /opt/uv-python
 COPY --from=gpu-builder /app/.venv /app/.venv
 COPY vendor/JoyAI-Video-Edit/deploy ./vendor/JoyAI-Video-Edit/deploy
-COPY apps/engine-video-py/scripts/prewarm_cache.sh ./scripts/prewarm_cache.sh
 COPY apps/engine-video-py/scripts/quantize_dit_fp8.py ./scripts/quantize_dit_fp8.py
 
-RUN chmod +x /app/scripts/prewarm_cache.sh /app/scripts/quantize_dit_fp8.py \
+RUN chmod +x /app/scripts/quantize_dit_fp8.py \
     && mkdir -p /models/checkpoints /tmp/metamorph-cache
 
 # Hottest source layers last (editable install only adds ~20 KB metadata on top of cached .venv)

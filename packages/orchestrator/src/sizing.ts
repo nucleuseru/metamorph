@@ -128,6 +128,13 @@ export function buildEngineEnv(input: BuildEngineEnvInput): Record<string, strin
   }
   if (input.compileCacheUrl && input.hardware.enableVideo) {
     env["ENGINE_VIDEO_COMPILE_CACHE_URL"] = input.compileCacheUrl;
+  } else if (
+    input.hardware.enableVideo &&
+    input.config.webhookBaseUrl &&
+    input.config.prewarmSecret
+  ) {
+    env["ENGINE_PREWARM_API_URL"] = input.config.webhookBaseUrl;
+    env["ENGINE_PREWARM_SECRET"] = input.config.prewarmSecret;
   }
   if (input.initialPrompt && input.hardware.enableVideo) {
     env["ENGINE_INITIAL_PROMPT"] = input.initialPrompt;

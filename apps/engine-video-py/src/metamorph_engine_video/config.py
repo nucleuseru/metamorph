@@ -38,6 +38,8 @@ class VideoEngineSettings(BaseEngineSettings):
     video_model_dir: str = "/models/checkpoints"
     video_cache_dir: str = "/tmp/metamorph-cache"
     video_compile_cache_url: str | None = None
+    prewarm_api_url: str | None = None
+    prewarm_secret: str | None = None
     video_compile_mode: Literal[
         "auto",
         "default",
