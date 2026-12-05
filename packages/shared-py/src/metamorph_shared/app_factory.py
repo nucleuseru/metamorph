@@ -66,9 +66,9 @@ def create_engine_app[TSettings: BaseEngineSettings, TAssetLoader](
         async def _boot_sequence() -> None:
             t_boot = time.monotonic()
             logger.info(
-                "Starting %s boot (modalities=%s, async=%s)",
+                "Starting %s boot (modality=%s, async=%s)",
                 title,
-                ",".join(settings.enabled_modalities),
+                settings.modality,
                 settings.use_async_startup,
             )
             await session_manager.load_and_warmup()

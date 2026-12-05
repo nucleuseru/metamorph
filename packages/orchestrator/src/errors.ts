@@ -14,7 +14,7 @@ export class NoCapacityError extends Schema.TaggedError<
   NoCapacityError,
   { readonly brand: unique symbol }
 >()("NoCapacityError", {
-  modalities: Schema.Array(Schema.Literals(["voice", "video"])),
+  modality: Schema.Literals(["voice", "video"]),
   quality: Schema.Literals(["standard", "high"]),
   attemptedProviders: Schema.Array(Schema.String),
   message: Schema.String,
@@ -70,14 +70,6 @@ export class StoreError extends Schema.TaggedError<StoreError, { readonly brand:
   },
 ) {}
 
-export class ModalityNotEnabledError extends Schema.TaggedError<
-  ModalityNotEnabledError,
-  { readonly brand: unique symbol }
->()("ModalityNotEnabledError", {
-  modality: Schema.String,
-  enabledModalities: Schema.Array(Schema.Literals(["voice", "video"])),
-}) {}
-
 export type OrchestratorError =
   | ProviderUnavailableError
   | NoCapacityError
@@ -86,5 +78,4 @@ export type OrchestratorError =
   | ActiveSessionConflictError
   | EngineClientError
   | WebhookVerificationError
-  | StoreError
-  | ModalityNotEnabledError;
+  | StoreError;

@@ -4,6 +4,7 @@ import {
   OrchestratorConfig,
   OrchestratorEventBus,
   ProviderRegistry,
+  makeLocalProvider,
   makeProviderRegistry,
   makeVastAiProvider,
   type GpuProvider,
@@ -67,11 +68,27 @@ const AppProviderRegistryLayer = Layer.effect(
     const vastMinComputeCapOpt = yield* Config.option(Config.Number("VASTAI_MIN_COMPUTE_CAP"));
     const vastTlsProxyOpt = yield* Config.option(Config.String("VASTAI_TLS_PROXY_BASE_URL"));
 
+    const localUvBinOpt = yield* Config.option(Config.String("LOCAL_ENGINE_UV_BIN"));
+    const localCwdOpt = yield* Config.option(Config.String("LOCAL_ENGINE_CWD"));
+    const localHostOpt = yield* Config.option(Config.String("LOCAL_ENGINE_HOST"));
+    const localBackendOpt = yield* Config.option(Config.String("LOCAL_ENGINE_BACKEND"));
+
     const providers: Array<GpuProvider> = [];
     const seen = new Set<ProviderName>();
 
     for (const token of parseCsv(orderRaw)) {
-      if (token === "vastai" && !seen.has("vastai")) {
+      if (token === "local" && !seen.has("local")) {
+        const backendRaw = cleanOption(localBackendOpt)?.toLowerCase();
+        const backend = backendRaw === "gpu" ? "gpu" : "mock";
+        const provider = yield* makeLocalProvider({
+          uvBin: cleanOption(localUvBinOpt),
+          cwd: cleanOption(localCwdOpt),
+          host: cleanOption(localHostOpt),
+          backend,
+        });
+        providers.push(provider);
+        seen.add("local");
+      } else if (token === "vastai" && !seen.has("vastai")) {
         if (Option.isSome(vastKeyOpt) && Redacted.value(vastKeyOpt.value).trim() !== "") {
           const provider = yield* makeVastAiProvider({
             apiKey: Redacted.value(vastKeyOpt.value).trim(),

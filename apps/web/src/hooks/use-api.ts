@@ -163,6 +163,9 @@ export function useStopSession() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => stopSession(id),
+    onMutate: async () => {
+      await qc.cancelQueries({ queryKey: queryKeys.activeSession });
+    },
     onSuccess: () => {
       qc.setQueryData(queryKeys.activeSession, null);
       void qc.invalidateQueries({ queryKey: ["sessions"] });

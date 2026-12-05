@@ -1,40 +1,42 @@
 "use client";
 
-import type { EngineSessionStatusResponse, OrchestratedSessionStatus } from "@metamorph/shared";
+import type { OrchestratedSessionStatus, SessionEngineStatusResponse } from "@metamorph/shared";
 import {
-  ArrowsSplitIcon,
+  ArrowsOutIcon,
   CameraIcon,
-  EyeIcon,
-  EyeSlashIcon,
+  CaretDownIcon,
   InfoIcon,
   MicrophoneIcon,
   MicrophoneSlashIcon,
-  PictureInPictureIcon,
   PlayIcon,
   RecordIcon,
-  SlidersHorizontalIcon,
   SpeakerHighIcon,
   SpeakerSlashIcon,
   StopIcon,
   VideoCameraIcon,
   VideoCameraSlashIcon,
   WaveformIcon,
+  XIcon,
 } from "@phosphor-icons/react";
-import { useEffect, useState, type RefObject } from "react";
+import { useEffect, useState, type ReactNode, type RefObject } from "react";
 
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Label } from "@/components/ui/label";
-import { Select } from "@/components/ui/select";
-import { Slider } from "@/components/ui/slider";
+import { Button, buttonVariants } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Spinner } from "@/components/ui/spinner";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import type { SessionDetail } from "@/lib/api-client";
 import type { MediaDeviceOption } from "@/lib/media/devices";
-import type {
-  EngineStreamPhase,
-  RealtimeTelemetry,
-  VideoActivityState,
-} from "@/lib/media/session-engine-client";
+import type { EngineStreamPhase, VideoActivityState } from "@/lib/media/session-engine-client";
 import { cn } from "@/lib/utils";
 
 export type StudioViewLayout = "pip" | "split";
@@ -46,7 +48,7 @@ interface StudioStageProps {
   hasVoice: boolean;
   activeSession: SessionDetail | null;
   sessionStatus: OrchestratedSessionStatus | null;
-  engineStatus: EngineSessionStatusResponse | null;
+  engineStatus: SessionEngineStatusResponse | null;
   streamPhase: EngineStreamPhase;
   videoActivity: VideoActivityState;
   videoActivityReason: string | null;
@@ -65,8 +67,6 @@ interface StudioStageProps {
   selectedCameraId: string;
   selectedMicId: string;
   selectedSpeakerId: string;
-  syncTelemetry: RealtimeTelemetry | null;
-  manualAvOffsetMs: number;
   isStarting: boolean;
   isStopping: boolean;
   canGoLive: boolean;
@@ -74,21 +74,13 @@ interface StudioStageProps {
   onToggleMicMuted: () => void;
   onToggleCamPaused: () => void;
   onToggleMonitorMuted: () => void;
-  onToggleViewLayout: () => void;
   onToggleRecordOutput: () => void;
   onCaptureOutputSnapshot: () => void;
   onSelectCamera: (id: string) => void;
   onSelectMic: (id: string) => void;
   onSelectSpeaker: (id: string) => void;
-  onManualAvOffsetChange: (offsetMs: number) => void;
   onStartSession: () => void;
   onStopSession: () => void;
-}
-
-function formatOffsetLabel(offsetMs: number): string {
-  if (offsetMs === 0) return "0 ms";
-  if (offsetMs > 0) return `+${offsetMs} ms (delay video)`;
-  return `${offsetMs} ms (advance video)`;
 }
 
 function formatTimer(seconds: number): string {
@@ -100,49 +92,13 @@ function formatTimer(seconds: number): string {
 
 function getCoachingMessage(
   activity: VideoActivityState,
-  reason: string | null,
+  _reason: string | null,
 ): { title: string; subtitle?: string } | null {
   if (!activity || activity === "editing") return null;
-  if (activity === "pe_running") {
-    return {
-      title: "Polishing your look...",
-      subtitle: "Getting your visual style ready.",
-    };
-  }
   if (activity === "session_reset") {
     return {
       title: "Welcome back — refreshing video...",
       subtitle: "Your stream will resume in a moment.",
-    };
-  }
-  if (activity === "waiting_face") {
-    if (reason === "off_center") {
-      return {
-        title: "Center your face on camera",
-        subtitle: "Move slightly toward the middle of the frame.",
-      };
-    }
-    if (reason === "settling") {
-      return {
-        title: "Hold still for a second...",
-        subtitle: "Locking onto your face.",
-      };
-    }
-    return {
-      title: "Look toward your camera",
-      subtitle: "Make sure your face is clearly visible.",
-    };
-  }
-  if (activity === "no_person") {
-    if (reason === "full_body_needed") {
-      return {
-        title: "Step back slightly",
-        subtitle: "Make sure your upper body is clearly visible.",
-      };
-    }
-    return {
-      title: "Step into the camera view",
-      subtitle: "Your live look will resume as soon as you're visible.",
     };
   }
   return null;
@@ -176,6 +132,77 @@ function getSessionReadyMessage(
   };
 }
 
+interface StageStatusBadge {
+  readonly label: string;
+  readonly variant: "secondary" | "accent" | "destructive" | "live";
+  readonly indicator?: "spinner" | "live-dot";
+}
+
+/**
+ * Resolves the top-left stage status badge from the orchestrated session
+ * lifecycle and client WebSocket stream phase.
+ */
+function getStageStatusBadge({
+  isSessionLive,
+  isStarting,
+  isStopping,
+  sessionStatus,
+  streamPhase,
+}: {
+  isSessionLive: boolean;
+  isStarting: boolean;
+  isStopping: boolean;
+  sessionStatus: OrchestratedSessionStatus | null;
+  streamPhase: EngineStreamPhase;
+}): StageStatusBadge | null {
+  if (isStopping || sessionStatus === "stopping") {
+    return { label: "Ending...", variant: "secondary", indicator: "spinner" };
+  }
+  if (isSessionLive && sessionStatus === "stopped") {
+    return { label: "Ended", variant: "secondary" };
+  }
+  if (isSessionLive && sessionStatus === "failed") {
+    return { label: "Failed", variant: "destructive" };
+  }
+  if (isSessionLive && streamPhase === "error") {
+    return { label: "Connection error", variant: "destructive" };
+  }
+  if (streamPhase === "streaming") {
+    return { label: "LIVE", variant: "live", indicator: "live-dot" };
+  }
+  if (streamPhase === "reconnecting") {
+    return { label: "Reconnecting...", variant: "destructive", indicator: "spinner" };
+  }
+  if (streamPhase === "starting") {
+    return { label: "Starting stream...", variant: "accent", indicator: "spinner" };
+  }
+  if (streamPhase === "connecting" || streamPhase === "authenticating") {
+    return { label: "Connecting...", variant: "accent", indicator: "spinner" };
+  }
+  if (isStarting) {
+    return { label: "Starting...", variant: "accent", indicator: "spinner" };
+  }
+  if (!isSessionLive) {
+    return null;
+  }
+  if (sessionStatus === "provisioning") {
+    return { label: "Provisioning...", variant: "accent", indicator: "spinner" };
+  }
+  if (sessionStatus === "warming") {
+    return { label: "Warming up...", variant: "accent", indicator: "spinner" };
+  }
+  if (sessionStatus === "ready") {
+    return { label: "Ready", variant: "accent", indicator: "spinner" };
+  }
+  if (sessionStatus === "disconnect_grace") {
+    return { label: "Reconnecting...", variant: "destructive", indicator: "spinner" };
+  }
+  if (sessionStatus === "active") {
+    return { label: "Connecting...", variant: "accent", indicator: "spinner" };
+  }
+  return { label: "Starting...", variant: "accent", indicator: "spinner" };
+}
+
 export function StudioStage({
   localVideoRef,
   outputCanvasRef,
@@ -202,8 +229,6 @@ export function StudioStage({
   selectedCameraId,
   selectedMicId,
   selectedSpeakerId,
-  syncTelemetry,
-  manualAvOffsetMs,
   isStarting,
   isStopping,
   canGoLive,
@@ -211,19 +236,37 @@ export function StudioStage({
   onToggleMicMuted,
   onToggleCamPaused,
   onToggleMonitorMuted,
-  onToggleViewLayout,
   onToggleRecordOutput,
   onCaptureOutputSnapshot,
   onSelectCamera,
   onSelectMic,
   onSelectSpeaker,
-  onManualAvOffsetChange,
   onStartSession,
   onStopSession,
 }: StudioStageProps) {
-  const [devicesOpen, setDevicesOpen] = useState(false);
-  const [hideOverlays, setHideOverlays] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [showFullscreenToast, setShowFullscreenToast] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
+
+  useEffect(() => {
+    if (!isFullscreen) {
+      setShowFullscreenToast(false);
+      return;
+    }
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setIsFullscreen(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [isFullscreen]);
+
+  useEffect(() => {
+    if (!showFullscreenToast) return;
+    const timer = window.setTimeout(() => setShowFullscreenToast(false), 60_000);
+    return () => window.clearTimeout(timer);
+  }, [showFullscreenToast]);
 
   useEffect(() => {
     if (!activeSession) {
@@ -242,12 +285,16 @@ export function StudioStage({
   const isSessionLive = Boolean(activeSession);
   const isStreaming = streamPhase === "streaming";
   const isReconnecting = streamPhase === "reconnecting";
-  const isCleanView = hasVideo && hideOverlays;
+  const isCleanView = hasVideo && isFullscreen;
   const isSplitView = viewLayout === "split" && isStreaming && !isCleanView;
   const isProvisioningOrWarming =
     isSessionLive &&
+    !isStopping &&
     !isStreaming &&
     !isReconnecting &&
+    sessionStatus !== "stopping" &&
+    sessionStatus !== "stopped" &&
+    sessionStatus !== "failed" &&
     streamPhase !== "error" &&
     (sessionStatus === "provisioning" ||
       sessionStatus === "warming" ||
@@ -255,6 +302,14 @@ export function StudioStage({
       streamPhase === "connecting" ||
       streamPhase === "authenticating" ||
       streamPhase === "starting");
+
+  const statusBadge = getStageStatusBadge({
+    isSessionLive,
+    isStarting,
+    isStopping,
+    sessionStatus,
+    streamPhase,
+  });
 
   const coaching = isStreaming ? getCoachingMessage(videoActivity, videoActivityReason) : null;
   const sessionReadyMessage = getSessionReadyMessage(hasVideo, hasVoice);
@@ -272,10 +327,24 @@ export function StudioStage({
 
   return (
     <div className="flex flex-col gap-4">
+      {/* Pre-flight Guardrail Hint */}
+      {!isSessionLive && !canGoLive && preflightHint ? (
+        <div
+          role="status"
+          className="flex items-center gap-2 rounded-md border border-border bg-card px-3 py-2 text-xs font-medium text-muted-foreground"
+        >
+          <InfoIcon className="size-4 shrink-0 text-accent-foreground" />
+          <span>{preflightHint}</span>
+        </div>
+      ) : null}
+
       {/* Main Stage Surface */}
       <div
         className={cn(
-          "relative aspect-video w-full overflow-hidden rounded-md border border-border",
+          "relative overflow-hidden",
+          isFullscreen
+            ? "fixed inset-0 z-50 h-dvh w-dvw rounded-none border-0"
+            : "aspect-video w-full rounded-md border border-border",
           hasVideo ? "bg-background" : "bg-card",
         )}
       >
@@ -283,26 +352,16 @@ export function StudioStage({
         {!isCleanView ? (
           <div className="pointer-events-none absolute top-3 right-3 left-3 z-20 flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
-              {isStreaming ? (
-                <Badge variant="live" className="bg-background/95 backdrop-blur-sm">
-                  <span className="size-2 animate-pulse rounded-full bg-primary" />
-                  LIVE
+              {statusBadge ? (
+                <Badge variant={statusBadge.variant} className="bg-background/95 backdrop-blur-sm">
+                  {statusBadge.indicator === "live-dot" ? (
+                    <span className="size-2 animate-pulse rounded-full bg-primary" />
+                  ) : statusBadge.indicator === "spinner" ? (
+                    <Spinner className="size-3" />
+                  ) : null}
+                  {statusBadge.label}
                 </Badge>
-              ) : isReconnecting ? (
-                <Badge variant="destructive" className="bg-background/95 backdrop-blur-sm">
-                  <Spinner className="size-3" />
-                  Reconnecting...
-                </Badge>
-              ) : isSessionLive ? (
-                <Badge variant="accent" className="bg-background/95 backdrop-blur-sm">
-                  <Spinner className="size-3" />
-                  Getting ready...
-                </Badge>
-              ) : (
-                <Badge variant="secondary" className="bg-background/95 backdrop-blur-sm">
-                  Preview
-                </Badge>
-              )}
+              ) : null}
 
               {activeSession && isStreaming ? (
                 <Badge
@@ -319,6 +378,40 @@ export function StudioStage({
                 </Badge>
               ) : null}
             </div>
+
+            {hasVideo ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="icon-sm"
+                aria-label="Enter fullscreen preview"
+                title="Enter windowed fullscreen preview (press Esc to exit)"
+                onClick={() => {
+                  setIsFullscreen(true);
+                  setShowFullscreenToast(true);
+                }}
+                className="pointer-events-auto bg-background/95 backdrop-blur-sm"
+              >
+                <ArrowsOutIcon />
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+
+        {isFullscreen && showFullscreenToast ? (
+          <div
+            role="status"
+            className="fixed top-4 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-full border border-border bg-card/95 py-1.5 pr-2 pl-3.5 text-xs font-medium text-foreground shadow-sm backdrop-blur-sm"
+          >
+            <span>Press Esc to exit fullscreen</span>
+            <button
+              type="button"
+              aria-label="Dismiss"
+              onClick={() => setShowFullscreenToast(false)}
+              className="inline-flex size-5 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-surface hover:text-foreground"
+            >
+              <XIcon className="size-3.5" />
+            </button>
           </div>
         ) : null}
 
@@ -343,7 +436,7 @@ export function StudioStage({
               playsInline
               autoPlay
               className={cn(
-                "object-cover transition-all",
+                isFullscreen ? "object-contain transition-all" : "object-cover transition-all",
                 !isStreaming
                   ? "h-full w-full"
                   : isCleanView
@@ -440,173 +533,106 @@ export function StudioStage({
       {/* Bottom Media Control Bar */}
       <div className="flex flex-col gap-3 rounded-md border border-border bg-card p-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div
-            role="group"
-            aria-label="Studio controls"
-            className="flex flex-wrap items-center gap-2"
-          >
-            {hasVoice ? (
-              <>
-                <Button
-                  type="button"
-                  variant={micMuted ? "destructive" : "outline"}
-                  size="sm"
-                  onClick={onToggleMicMuted}
-                >
-                  {micMuted ? (
-                    <MicrophoneSlashIcon data-icon="inline-start" />
-                  ) : (
-                    <MicrophoneIcon data-icon="inline-start" />
-                  )}
-                  {micMuted ? "Mic Muted" : "Mic On"}
-                </Button>
-
-                <Button
-                  type="button"
-                  variant={monitorMuted ? "outline" : "secondary"}
-                  size="sm"
-                  title="Hear your transformed voice (use headphones to avoid echo)"
-                  onClick={onToggleMonitorMuted}
-                >
-                  {monitorMuted ? (
-                    <SpeakerSlashIcon data-icon="inline-start" />
-                  ) : (
-                    <SpeakerHighIcon data-icon="inline-start" />
-                  )}
-                  {monitorMuted ? "Hear Myself" : "Hear Myself: On"}
-                </Button>
-
-                {/* Compact Mic / Voice Level Meter */}
-                {hasVideo ? (
-                  <div
-                    aria-hidden="true"
-                    className="hidden items-center gap-1.5 rounded-full border border-border bg-surface px-3 py-1.5 sm:flex"
-                  >
-                    <span className="text-[10px] font-semibold text-muted-foreground">MIC</span>
-                    <div className="h-1.5 w-10 overflow-hidden rounded-full bg-tertiary">
-                      <div
-                        className="h-full rounded-full bg-primary transition-all duration-75"
-                        style={{ width: `${Math.round(inputLevel * 100)}%` }}
-                      />
-                    </div>
-                    {isStreaming ? (
-                      <>
-                        <span className="ml-1 text-[10px] font-semibold text-muted-foreground">
-                          OUT
-                        </span>
-                        <div className="h-1.5 w-10 overflow-hidden rounded-full bg-tertiary">
-                          <div
-                            className="h-full rounded-full bg-secondary transition-all duration-75"
-                            style={{ width: `${Math.round(outputLevel * 100)}%` }}
-                          />
-                        </div>
-                      </>
-                    ) : null}
-                  </div>
-                ) : null}
-              </>
-            ) : null}
-
-            {hasVideo ? (
-              <>
-                <Button
-                  type="button"
-                  variant={camPaused ? "destructive" : "outline"}
-                  size="sm"
-                  onClick={onToggleCamPaused}
-                >
-                  {camPaused ? (
-                    <VideoCameraSlashIcon data-icon="inline-start" />
-                  ) : (
-                    <VideoCameraIcon data-icon="inline-start" />
-                  )}
-                  {camPaused ? "Camera Paused" : "Camera On"}
-                </Button>
-
-                <Button
-                  type="button"
-                  variant={hideOverlays ? "secondary" : "outline"}
-                  size="sm"
-                  title={
-                    hideOverlays
-                      ? "Show studio overlays and self-view"
-                      : "Hide all video overlays for clean OBS capture"
-                  }
-                  onClick={() => setHideOverlays((prev) => !prev)}
-                >
-                  {hideOverlays ? (
-                    <EyeIcon data-icon="inline-start" />
-                  ) : (
-                    <EyeSlashIcon data-icon="inline-start" />
-                  )}
-                  {hideOverlays ? "Show Overlays" : "Hide Overlays"}
-                </Button>
-
-                {isStreaming ? (
-                  <>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={() => {
-                        if (hideOverlays) {
-                          setHideOverlays(false);
-                          if (viewLayout === "pip") {
-                            onToggleViewLayout();
-                          }
-                          return;
-                        }
-                        onToggleViewLayout();
-                      }}
-                    >
-                      {isSplitView ? (
-                        <PictureInPictureIcon data-icon="inline-start" />
-                      ) : (
-                        <ArrowsSplitIcon data-icon="inline-start" />
-                      )}
-                      {isSplitView ? "Single View" : "Compare"}
-                    </Button>
-
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={onCaptureOutputSnapshot}
-                    >
-                      <CameraIcon data-icon="inline-start" />
-                      Take Photo
-                    </Button>
-                  </>
-                ) : null}
-              </>
-            ) : null}
-
-            {isStreaming ? (
-              <Button
-                type="button"
-                variant={isRecordingOutput ? "destructive" : "outline"}
-                size="sm"
-                onClick={onToggleRecordOutput}
-              >
-                <RecordIcon
-                  data-icon="inline-start"
-                  className={cn(isRecordingOutput && "animate-pulse")}
-                />
-                {isRecordingOutput ? `Stop Rec ${formatTimer(recordingDurationS)}` : "Record Clip"}
-              </Button>
-            ) : null}
-
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              aria-expanded={devicesOpen}
-              onClick={() => setDevicesOpen((o) => !o)}
+          <TooltipProvider>
+            <div
+              role="group"
+              aria-label="Studio controls"
+              className="flex flex-wrap items-center gap-2"
             >
-              <SlidersHorizontalIcon data-icon="inline-start" />
-              Devices
-            </Button>
-          </div>
+              {hasVideo ? (
+                <MediaDeviceSplitButton
+                  variant={camPaused ? "destructive" : "outline"}
+                  icon={camPaused ? <VideoCameraSlashIcon /> : <VideoCameraIcon />}
+                  label={camPaused ? "Camera Paused" : "Camera On"}
+                  onToggle={onToggleCamPaused}
+                  menuLabel="Camera"
+                  emptyLabel="No cameras found"
+                  devices={cameras}
+                  selectedDeviceId={selectedCameraId}
+                  onSelectDevice={onSelectCamera}
+                />
+              ) : null}
+
+              {hasVoice ? (
+                <>
+                  <MediaDeviceSplitButton
+                    variant={micMuted ? "destructive" : "outline"}
+                    icon={micMuted ? <MicrophoneSlashIcon /> : <MicrophoneIcon />}
+                    label={micMuted ? "Mic Muted" : "Mic On"}
+                    onToggle={onToggleMicMuted}
+                    menuLabel="Microphone"
+                    emptyLabel="No microphones found"
+                    devices={microphones}
+                    selectedDeviceId={selectedMicId}
+                    onSelectDevice={onSelectMic}
+                  />
+
+                  <MediaDeviceSplitButton
+                    variant={monitorMuted ? "outline" : "secondary"}
+                    icon={monitorMuted ? <SpeakerSlashIcon /> : <SpeakerHighIcon />}
+                    label={monitorMuted ? "Hear Myself" : "Hear Myself: On"}
+                    tooltip={
+                      monitorMuted
+                        ? "Hear your transformed voice (use headphones to avoid echo)"
+                        : "Click to mute self-monitoring"
+                    }
+                    onToggle={onToggleMonitorMuted}
+                    menuLabel="Speaker"
+                    emptyLabel="No speakers found"
+                    devices={speakers}
+                    selectedDeviceId={selectedSpeakerId}
+                    onSelectDevice={onSelectSpeaker}
+                  />
+                </>
+              ) : null}
+
+              {hasVideo && isStreaming ? (
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="icon-sm"
+                        aria-label="Take Photo"
+                        onClick={onCaptureOutputSnapshot}
+                      >
+                        <CameraIcon />
+                      </Button>
+                    }
+                  />
+                  <TooltipContent>Take Photo</TooltipContent>
+                </Tooltip>
+              ) : null}
+
+              {isStreaming ? (
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        type="button"
+                        variant={isRecordingOutput ? "destructive" : "outline"}
+                        size="icon-sm"
+                        aria-label={
+                          isRecordingOutput
+                            ? `Stop Recording (${formatTimer(recordingDurationS)})`
+                            : "Record Clip"
+                        }
+                        onClick={onToggleRecordOutput}
+                      >
+                        <RecordIcon className={cn(isRecordingOutput && "animate-pulse")} />
+                      </Button>
+                    }
+                  />
+                  <TooltipContent>
+                    {isRecordingOutput
+                      ? `Stop Rec ${formatTimer(recordingDurationS)}`
+                      : "Record Clip"}
+                  </TooltipContent>
+                </Tooltip>
+              ) : null}
+            </div>
+          </TooltipProvider>
 
           {!isSessionLive ? (
             <Button
@@ -639,145 +665,85 @@ export function StudioStage({
             </Button>
           )}
         </div>
-
-        {/* Pre-flight Guardrail Hint */}
-        {!isSessionLive && !canGoLive && preflightHint ? (
-          <div
-            role="status"
-            className="flex items-center gap-2 rounded-md border border-border bg-surface px-3 py-2 text-xs font-medium text-muted-foreground"
-          >
-            <InfoIcon className="size-4 shrink-0 text-accent-foreground" />
-            <span>{preflightHint}</span>
-          </div>
-        ) : null}
-
-        {/* Collapsible Device Pickers */}
-        {devicesOpen ? (
-          <div className="grid gap-3 border-t border-border pt-3 sm:grid-cols-3">
-            {hasVideo ? (
-              <div className="flex flex-col gap-1.5">
-                <Label
-                  htmlFor="device-camera"
-                  className="text-xs font-medium text-muted-foreground"
-                >
-                  Camera
-                </Label>
-                <Select
-                  id="device-camera"
-                  value={selectedCameraId}
-                  onChange={(e) => onSelectCamera(e.target.value)}
-                >
-                  {cameras.map((c) => (
-                    <option key={c.deviceId} value={c.deviceId}>
-                      {c.label}
-                    </option>
-                  ))}
-                </Select>
-              </div>
-            ) : null}
-
-            {hasVoice ? (
-              <>
-                <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="device-mic" className="text-xs font-medium text-muted-foreground">
-                    Microphone
-                  </Label>
-                  <Select
-                    id="device-mic"
-                    value={selectedMicId}
-                    onChange={(e) => onSelectMic(e.target.value)}
-                  >
-                    {microphones.map((m) => (
-                      <option key={m.deviceId} value={m.deviceId}>
-                        {m.label}
-                      </option>
-                    ))}
-                  </Select>
-                </div>
-
-                <div className="flex flex-col gap-1.5">
-                  <Label
-                    htmlFor="device-speaker"
-                    className="text-xs font-medium text-muted-foreground"
-                  >
-                    Speaker
-                  </Label>
-                  <Select
-                    id="device-speaker"
-                    value={selectedSpeakerId}
-                    onChange={(e) => onSelectSpeaker(e.target.value)}
-                  >
-                    {speakers.map((s) => (
-                      <option key={s.deviceId} value={s.deviceId}>
-                        {s.label}
-                      </option>
-                    ))}
-                  </Select>
-                </div>
-              </>
-            ) : null}
-
-            {hasVideo && hasVoice ? (
-              <div className="flex flex-col gap-2 border-t border-border pt-3 sm:col-span-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Label
-                      htmlFor="av-sync-offset"
-                      className="text-xs font-medium text-muted-foreground"
-                    >
-                      A/V Sync Offset
-                    </Label>
-                    <span className="font-mono text-xs text-foreground tabular-nums">
-                      {formatOffsetLabel(manualAvOffsetMs)}
-                    </span>
-                  </div>
-                  {manualAvOffsetMs !== 0 ? (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="xs"
-                      onClick={() => onManualAvOffsetChange(0)}
-                    >
-                      Reset
-                    </Button>
-                  ) : null}
-                </div>
-
-                <Slider
-                  id="av-sync-offset"
-                  min={-250}
-                  max={250}
-                  step={5}
-                  value={manualAvOffsetMs}
-                  onChange={(e) => onManualAvOffsetChange(Number(e.target.value))}
-                />
-
-                <p className="text-xs text-muted-foreground">
-                  Fine-tune if camera or Bluetooth audio feels slightly off.
-                </p>
-
-                {isStreaming && syncTelemetry ? (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-surface px-3 py-2">
-                    <Badge variant={syncTelemetry.syncMode === "locked" ? "accent" : "secondary"}>
-                      {syncTelemetry.syncMode === "locked"
-                        ? "Synced"
-                        : syncTelemetry.syncActive
-                          ? "Syncing"
-                          : "Bypassed"}
-                    </Badge>
-                    <span className="font-mono text-xs text-muted-foreground tabular-nums">
-                      Offset: {Math.round(syncTelemetry.avOffsetMs)}ms · Video:{" "}
-                      {Math.round(syncTelemetry.videoLatencyMs)}ms · Voice:{" "}
-                      {Math.round(syncTelemetry.audioLatencyMs)}ms · Buffer:{" "}
-                      {Math.round(syncTelemetry.targetLatencyMs)}ms
-                    </span>
-                  </div>
-                ) : null}
-              </div>
-            ) : null}
-          </div>
-        ) : null}
       </div>
+    </div>
+  );
+}
+
+function MediaDeviceSplitButton({
+  variant,
+  icon,
+  label,
+  tooltip,
+  onToggle,
+  menuLabel,
+  emptyLabel,
+  devices,
+  selectedDeviceId,
+  onSelectDevice,
+}: {
+  variant: "outline" | "secondary" | "destructive";
+  icon: ReactNode;
+  label: string;
+  tooltip?: string;
+  onToggle: () => void;
+  menuLabel: string;
+  emptyLabel: string;
+  devices: MediaDeviceOption[];
+  selectedDeviceId: string;
+  onSelectDevice: (deviceId: string) => void;
+}) {
+  return (
+    <div className="inline-flex items-center">
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button
+              type="button"
+              variant={variant}
+              size="icon-sm"
+              aria-label={label}
+              onClick={onToggle}
+              className="rounded-r-none"
+            >
+              {icon}
+            </Button>
+          }
+        />
+        <TooltipContent>{tooltip ?? label}</TooltipContent>
+      </Tooltip>
+
+      <DropdownMenu>
+        <DropdownMenuTrigger
+          aria-label={`Select ${menuLabel.toLowerCase()}`}
+          className={cn(
+            buttonVariants({ variant, size: "sm" }),
+            "rounded-l-none px-1.5",
+            variant === "destructive" ? "border-l border-destructive-foreground/20" : "-ml-px",
+          )}
+        >
+          <CaretDownIcon className="size-3.5" aria-hidden="true" />
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="start" side="top">
+          <DropdownMenuGroup>
+            <DropdownMenuLabel>{menuLabel}</DropdownMenuLabel>
+            {devices.length === 0 ? (
+              <DropdownMenuItem disabled>{emptyLabel}</DropdownMenuItem>
+            ) : (
+              <DropdownMenuRadioGroup
+                value={selectedDeviceId}
+                onValueChange={(value) => onSelectDevice(String(value))}
+              >
+                {devices.map((device) => (
+                  <DropdownMenuRadioItem key={device.deviceId} value={device.deviceId}>
+                    {device.label}
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+            )}
+          </DropdownMenuGroup>
+        </DropdownMenuContent>
+      </DropdownMenu>
     </div>
   );
 }

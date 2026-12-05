@@ -55,14 +55,24 @@ export const SessionWsRelayRoute = HttpRouter.use((router) =>
 
         const url = HttpServerRequest.toURL(request);
         const queryToken = url._tag === "Some" ? url.value.searchParams.get("token") : null;
+        const queryModality = url._tag === "Some" ? url.value.searchParams.get("modality") : null;
+        if (queryModality !== null && queryModality !== "voice" && queryModality !== "video") {
+          return HttpServerResponse.text("Invalid modality query parameter", { status: 400 });
+        }
 
         let userId: string | null = null;
         if (queryToken) {
-          const verified = yield* tokenService
-            .verifySessionToken(queryToken, sessionId)
-            .pipe(Effect.result);
-          if (verified._tag === "Success") {
-            userId = verified.success.sub;
+          const candidateAudiences = queryModality
+            ? [`${sessionId}-${queryModality}`, sessionId]
+            : [sessionId, `${sessionId}-video`, `${sessionId}-voice`];
+          for (const aud of candidateAudiences) {
+            const verified = yield* tokenService
+              .verifySessionToken(queryToken, aud)
+              .pipe(Effect.result);
+            if (verified._tag === "Success") {
+              userId = verified.success.sub;
+              break;
+            }
           }
         }
 
@@ -82,20 +92,32 @@ export const SessionWsRelayRoute = HttpRouter.use((router) =>
           return HttpServerResponse.text("Session not found", { status: 404 });
         }
 
-        const inst = record.success;
+        const sessionRecord = record.success;
+        const targetInst = queryModality
+          ? sessionRecord.instances.find((i) => i.modality === queryModality)
+          : (sessionRecord.instances.find((i) => i.modality === "video") ??
+            sessionRecord.instances[0]);
+
+        if (!targetInst) {
+          return HttpServerResponse.text(
+            `Modality '${queryModality ?? "unknown"}' is not enabled on this session`,
+            { status: 404 },
+          );
+        }
+
         if (
-          !inst.wsUrl ||
-          TERMINAL_SESSION_STATUSES.has(inst.status) ||
-          inst.status === "provisioning" ||
-          inst.status === "warming" ||
-          inst.status === "stopping"
+          !targetInst.wsUrl ||
+          TERMINAL_SESSION_STATUSES.has(sessionRecord.status) ||
+          sessionRecord.status === "provisioning" ||
+          sessionRecord.status === "warming" ||
+          sessionRecord.status === "stopping"
         ) {
-          return HttpServerResponse.text(`Session is not ready (status=${inst.status})`, {
+          return HttpServerResponse.text(`Session is not ready (status=${sessionRecord.status})`, {
             status: 409,
           });
         }
 
-        const engineSocket = yield* Socket.makeWebSocket(inst.wsUrl, {
+        const engineSocket = yield* Socket.makeWebSocket(targetInst.wsUrl, {
           openTimeout: "10 seconds",
         }).pipe(Effect.provideService(Socket.WebSocketConstructor, wsConstructor));
 

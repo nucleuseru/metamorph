@@ -24,13 +24,8 @@ class ModalityForbiddenError(PermissionError):
 def zero_sync_telemetry() -> SyncTelemetry:
     """Return zeroed telemetry when no stream is active."""
     return SyncTelemetry(
-        sync_active=False,
         video_latency_ms=0.0,
         audio_latency_ms=0.0,
-        target_latency_ms=0.0,
-        offset_ms=0.0,
-        audio_hold_ms=0.0,
-        video_hold_ms=0.0,
     )
 
 
@@ -38,8 +33,7 @@ class TrackLatencyTracker:
     """Measures smoothed single-track inference latency without server-side holding.
 
     Client-side A/V sync owns playout pacing using `pts_us`, so single-modality
-    engines emit every processed frame immediately with `audio_hold_ms=0` and
-    `video_hold_ms=0`.
+    engines emit every processed frame immediately.
     """
 
     def __init__(self, track: Track, *, clock: Callable[[], float] | None = None) -> None:
@@ -74,16 +68,11 @@ class TrackLatencyTracker:
             self._latency_s = (1.0 - alpha) * self._latency_s + alpha * measured_lat_s
 
     def get_telemetry(self) -> SyncTelemetry:
-        """Return current single-track latency telemetry (zero server hold)."""
+        """Return current single-track latency telemetry."""
         lat_ms = round(self._latency_s * 1000.0, 2)
         return SyncTelemetry(
-            sync_active=False,
             video_latency_ms=lat_ms if self._track == Track.VIDEO else 0.0,
             audio_latency_ms=lat_ms if self._track == Track.AUDIO else 0.0,
-            target_latency_ms=0.0,
-            offset_ms=0.0,
-            audio_hold_ms=0.0,
-            video_hold_ms=0.0,
         )
 
 

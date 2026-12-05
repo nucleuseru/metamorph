@@ -13,53 +13,33 @@ export const STUDIO_MODES: ReadonlyArray<{
   { value: "voice", label: "Voice only" },
 ];
 
-export const DEFAULT_REF_IMAGE_PROMPT =
-  "Replace the person in the video with the character in the reference image, preserving all of the reference character's features including size, outfit, complexion, facial features, hair, and every other character feature.";
-
-/**
- * Prefills the default reference-image prompt when a reference image is set
- * and no custom prompt exists, and clears only that default prompt when the
- * reference image is removed.
- */
-export function resolvePromptForRefImage(
-  currentPrompt: string,
-  refImageAssetId: string | null | undefined,
-): string {
-  if (refImageAssetId) {
-    return currentPrompt.trim() ? currentPrompt : DEFAULT_REF_IMAGE_PROMPT;
-  }
-  return currentPrompt.trim() === DEFAULT_REF_IMAGE_PROMPT ? "" : currentPrompt;
-}
-
 export const STYLE_SUGGESTIONS: ReadonlyArray<{
   readonly label: string;
   readonly value: string;
 }> = [
   {
-    label: "Cyberpunk neon",
-    value: "Cyberpunk neon jacket with glowing street lights",
+    label: "Character only",
+    value:
+      "Replace the person in the video with the character from the reference image, preserving their facial features, hair, and build, while retaining the original video's outfit, background, facial expressions, eye movements, and natural lip-syncing including mouth, lips, and tongue motion.",
   },
   {
-    label: "Anime style",
-    value: "Clean anime character illustration style",
+    label: "Character + Outfit",
+    value:
+      "Replace the person in the video with the character from the reference image, preserving their appearance, outfit, hair, and build, while retaining the original video's background, facial expressions, eye movements, and natural lip-syncing including mouth, lips, and tongue motion.",
   },
   {
-    label: "Studio blazer",
-    value: "Tailored dark blazer with crisp studio lighting",
+    label: "Character + Background",
+    value:
+      "Replace the person in the video with the character from the reference image and adopt the background from the reference image, preserving their facial features, hair, and build, while retaining the original video's outfit, facial expressions, eye movements, and natural lip-syncing including mouth, lips, and tongue motion.",
   },
   {
-    label: "Fantasy armor",
-    value: "Ornate fantasy armor with warm cinematic lighting",
-  },
-  {
-    label: "90s VHS",
-    value: "Retro 90s VHS camcorder look with vintage streetwear",
-  },
-  {
-    label: "Streetwear",
-    value: "Modern oversized streetwear hoodie in soft daylight",
+    label: "Full Reference",
+    value:
+      "Replace the person in the video with the character from the reference image and adopt the background from the reference image, preserving their appearance, outfit, hair, and build, while retaining the original video's facial expressions, eye movements, and natural lip-syncing including mouth, lips, and tongue motion.",
   },
 ];
+
+export const DEFAULT_VIDEO_PRESET = STYLE_SUGGESTIONS[1]!;
 
 export function modalitiesFromMode(mode: StudioMode): Modality[] {
   if (mode === "voice") return ["voice"];
@@ -83,10 +63,8 @@ export function formatModeLabel(modalities: ReadonlyArray<Modality>): string {
 }
 
 export function characterSupportsMode(character: Persona, mode: StudioMode): boolean {
-  const hasLook =
-    Boolean(character.refImageAssetId || character.prompt?.trim()) ||
-    character.modalities.includes("video");
-  const hasVoice = Boolean(character.refAudioAssetId) || character.modalities.includes("voice");
+  const hasLook = Boolean(character.refImageAssetId);
+  const hasVoice = Boolean(character.refAudioAssetId);
 
   if (mode === "both") return hasLook && hasVoice;
   if (mode === "video") return hasLook;
@@ -124,14 +102,28 @@ export function formatFriendlyError(
     return "We couldn't find a connected camera or microphone. Check your device settings.";
   }
 
+  if (lower.includes("superseded")) {
+    return "This session was opened in another tab or window.";
+  }
+
   if (
-    status === 409 ||
-    lower.includes("409") ||
+    (err instanceof ApiError && err.status === 409 && Boolean(err.existingSessionId)) ||
     lower.includes("already active") ||
-    lower.includes("conflict") ||
-    lower.includes("superseded")
+    lower.includes("already has active session")
   ) {
     return "You already have a live session running. Reconnecting now...";
+  }
+
+  if (status === 409 || lower.includes("409") || lower.includes("conflict")) {
+    if (
+      lower.includes("stopping") ||
+      lower.includes("stopped") ||
+      lower.includes("ended") ||
+      lower.includes("failed")
+    ) {
+      return "This session has already ended.";
+    }
+    return "Your studio is still getting ready. Try again in a few seconds.";
   }
 
   if (
@@ -166,7 +158,6 @@ export function formatFriendlyError(
   if (
     lower.includes("provider") ||
     lower.includes("gpu") ||
-    lower.includes("runpod") ||
     lower.includes("vast") ||
     lower.includes("orchestrator") ||
     lower.includes("override") ||

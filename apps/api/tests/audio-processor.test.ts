@@ -374,6 +374,27 @@ describe("HTTP reference audio noise cancellation", () => {
         initialPrompt: null,
         refImageAssetId: null,
         refAudioAssetId: null,
+        instances: [
+          {
+            instanceId: readySessionId,
+            modality: "voice",
+            status: "ready",
+            provider: "local",
+            providerInstanceId: "local-1",
+            gpuType: "NVIDIA RTX 4090",
+            image: "metamorph-engine:voice",
+            httpUrl: "http://127.0.0.1:8000",
+            wsUrl: "ws://127.0.0.1:8000/ws/session",
+            tlsSupported: false,
+            webhookSecret: "hook-secret",
+            hourlyRateUsd: 1,
+            failureReason: null,
+            readyAt: null,
+            connectedAt: null,
+            disconnectedAt: null,
+            endedAt: null,
+          },
+        ],
       });
     }),
   );

@@ -75,7 +75,7 @@ describe("GPU providers & failover", () => {
         const vastai = yield* makeVastAiProvider({ apiKey: "vast_test" });
         const registry = makeProviderRegistry([vastai]);
         const hw = resolveHardwareProfile({
-          modalities: ["video"],
+          modality: "video",
           quality: "standard",
           config: defaultOrchestratorConfig,
         });
@@ -83,7 +83,7 @@ describe("GPU providers & failover", () => {
         const provisioned = yield* registry.provisionWithFailover({
           instanceId: "inst-2",
           userId: "user-2",
-          modalities: ["video"],
+          modality: "video",
           quality: "standard",
           hardware: hw,
           env: {},
@@ -146,7 +146,7 @@ describe("GPU providers & failover", () => {
         const vastai = yield* makeVastAiProvider({ apiKey: "vast_test" });
         const registry = makeProviderRegistry([vastai]);
         const voiceHw = resolveHardwareProfile({
-          modalities: ["voice"],
+          modality: "voice",
           quality: "standard",
           config: defaultOrchestratorConfig,
         });
@@ -154,7 +154,7 @@ describe("GPU providers & failover", () => {
         const provisioned = yield* registry.provisionWithFailover({
           instanceId: "inst-voice",
           userId: "user-voice",
-          modalities: ["voice"],
+          modality: "voice",
           quality: "standard",
           hardware: voiceHw,
           env: {},
@@ -224,7 +224,7 @@ describe("GPU providers & failover", () => {
         const vastai = yield* makeVastAiProvider({ apiKey: "vast_test" });
         const registry = makeProviderRegistry([vastai]);
         const videoHw = resolveHardwareProfile({
-          modalities: ["video"],
+          modality: "video",
           quality: "standard",
           config: defaultOrchestratorConfig,
         });
@@ -232,7 +232,7 @@ describe("GPU providers & failover", () => {
         const provisioned = yield* registry.provisionWithFailover({
           instanceId: "inst-video-409",
           userId: "user-video",
-          modalities: ["video"],
+          modality: "video",
           quality: "standard",
           hardware: videoHw,
           env: {},
@@ -287,7 +287,7 @@ describe("GPU providers & failover", () => {
         });
         const registry = makeProviderRegistry([vastai]);
         const voiceHw = resolveHardwareProfile({
-          modalities: ["voice"],
+          modality: "voice",
           quality: "standard",
           config: defaultOrchestratorConfig,
         });
@@ -295,7 +295,7 @@ describe("GPU providers & failover", () => {
         const provisioned = yield* registry.provisionWithFailover({
           instanceId: "inst-voice-custom-cc",
           userId: "user-voice",
-          modalities: ["voice"],
+          modality: "voice",
           quality: "standard",
           hardware: voiceHw,
           env: {},

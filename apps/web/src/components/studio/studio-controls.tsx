@@ -1,17 +1,13 @@
 "use client";
 
-import { BookmarkSimpleIcon, SparkleIcon, WaveformIcon } from "@phosphor-icons/react";
+import { PlusIcon, WaveformIcon } from "@phosphor-icons/react";
+import Link from "next/link";
 import { useId } from "react";
 
-import { PhotoPicker } from "@/components/media/photo-picker";
-import { VoicePicker } from "@/components/media/voice-picker";
-import { Button } from "@/components/ui/button";
+import { buttonVariants } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
-import { Spinner } from "@/components/ui/spinner";
-import { Textarea } from "@/components/ui/textarea";
-import type { MediaAsset, Persona } from "@/lib/api-client";
+import type { Persona } from "@/lib/api-client";
 import {
   STUDIO_MODES,
   STYLE_SUGGESTIONS,
@@ -34,67 +30,32 @@ interface StudioControlsProps {
   config: StudioConfigState;
   isSessionActive: boolean;
   isApplyingConfig: boolean;
-  isUploadingAsset: boolean;
-  isStyleDirty: boolean;
   personas: Persona[];
-  imageAssets: MediaAsset[];
-  audioAssets: MediaAsset[];
   onChange: (patch: Partial<StudioConfigState>) => void;
   onSelectCharacter: (characterId: string) => void;
-  onApplyPrompt: () => void;
   onPickStyleSuggestion: (value: string) => void;
-  onClearRefImage: () => void;
-  onUploadRefImage: (file: File) => Promise<void>;
-  onUploadRefAudio: (file: File) => Promise<void>;
-  onClearRefAudio: () => void;
-  onSelectRefImageAsset: (assetId: string) => void;
-  onSelectRefAudioAsset: (assetId: string) => void;
-  onSaveAsCharacter: () => void;
 }
 
 export function StudioControls({
   config,
   isSessionActive,
   isApplyingConfig,
-  isUploadingAsset,
-  isStyleDirty,
   personas,
-  imageAssets,
-  audioAssets,
   onChange,
   onSelectCharacter,
-  onApplyPrompt,
   onPickStyleSuggestion,
-  onClearRefImage,
-  onUploadRefImage,
-  onUploadRefAudio,
-  onClearRefAudio,
-  onSelectRefImageAsset,
-  onSelectRefAudioAsset,
-  onSaveAsCharacter,
 }: StudioControlsProps) {
   const modeLabelId = useId();
   const hasVideo = config.mode === "video" || config.mode === "both";
-  const hasVoice = config.mode === "voice" || config.mode === "both";
-  const selectedCharacter = personas.find((p) => p.id === config.personaId) ?? null;
-  const canSaveCharacter = Boolean(
-    config.prompt.trim() || config.refImageAssetId || config.refAudioAssetId,
+  const visibleCharacters = personas.filter((character) =>
+    characterSupportsMode(character, config.mode),
   );
+  const selectedCharacter = visibleCharacters.find((p) => p.id === config.personaId) ?? null;
 
   return (
     <Card size="sm" className="h-fit">
-      <CardHeader className="flex flex-row items-center justify-between gap-2">
+      <CardHeader>
         <CardTitle className="text-lg font-semibold">Your Setup</CardTitle>
-        <Button
-          type="button"
-          variant="outline"
-          size="xs"
-          disabled={!canSaveCharacter}
-          onClick={onSaveAsCharacter}
-        >
-          <BookmarkSimpleIcon data-icon="inline-start" />
-          Save Character
-        </Button>
       </CardHeader>
 
       <CardContent className="flex flex-col gap-5">
@@ -146,9 +107,9 @@ export function StudioControls({
         {/* Characters Quick-Switcher */}
         <div className="flex flex-col gap-2">
           <span className="text-sm leading-5 font-semibold text-foreground">Characters</span>
-          {personas.length > 0 ? (
+          {visibleCharacters.length > 0 ? (
             <div className="grid max-h-44 grid-cols-2 gap-2 overflow-y-auto pr-0.5">
-              {personas.map((character) => {
+              {visibleCharacters.map((character) => {
                 const isSelected = character.id === config.personaId;
                 const isCompatible =
                   !isSessionActive || isCharacterCompatibleWithMode(character, config.mode);
@@ -190,99 +151,56 @@ export function StudioControls({
               })}
             </div>
           ) : (
-            <p className="text-xs text-muted-foreground">
-              Save your setup as a Character to switch looks in one click.
-            </p>
+            <div className="flex flex-col items-start gap-2 rounded-md border border-border bg-surface p-3">
+              <p className="text-xs text-muted-foreground">
+                {personas.length === 0
+                  ? "No characters yet."
+                  : "No characters match this mode yet."}
+              </p>
+              <Link
+                href="/characters"
+                className={buttonVariants({ variant: "outline", size: "xs" })}
+              >
+                <PlusIcon data-icon="inline-start" />
+                Create Character
+              </Link>
+            </div>
           )}
           {selectedCharacter ? (
             <p className="text-xs text-muted-foreground">
-              Prefilled from &ldquo;{selectedCharacter.name}&rdquo;. Changes below only apply to
-              this session.
+              Using &ldquo;{selectedCharacter.name}&rdquo;.
             </p>
           ) : null}
         </div>
 
-        {/* Look Section */}
+        {/* Presets Section */}
         {hasVideo ? (
           <>
             <Separator />
-            <div className="flex flex-col gap-4">
-              <PhotoPicker
-                assets={imageAssets}
-                selectedAssetId={config.refImageAssetId}
-                onSelect={onSelectRefImageAsset}
-                onUpload={onUploadRefImage}
-                onClear={onClearRefImage}
-                isBusy={isUploadingAsset || isApplyingConfig}
-                showClear={isSessionActive}
-              />
-
-              <div className="flex flex-col gap-2">
-                <div className="flex items-center justify-between gap-2">
-                  <Label htmlFor="studio-style">Style or outfit (optional)</Label>
-                  {isSessionActive ? (
-                    <Button
+            <div className="flex flex-col gap-2">
+              <span className="text-sm leading-5 font-semibold text-foreground">Presets</span>
+              <div className="flex flex-wrap gap-1.5">
+                {STYLE_SUGGESTIONS.map((suggestion) => {
+                  const isSelectedChip = config.prompt.trim() === suggestion.value;
+                  return (
+                    <button
+                      key={suggestion.label}
                       type="button"
-                      size="xs"
-                      variant={isStyleDirty ? "default" : "outline"}
                       disabled={isApplyingConfig}
-                      onClick={onApplyPrompt}
-                    >
-                      {isApplyingConfig ? (
-                        <Spinner data-icon="inline-start" />
-                      ) : (
-                        <SparkleIcon data-icon="inline-start" />
+                      onClick={() => onPickStyleSuggestion(suggestion.value)}
+                      className={cn(
+                        "rounded-full border px-2.5 py-1 text-xs font-medium transition-colors disabled:pointer-events-none disabled:opacity-50",
+                        isSelectedChip
+                          ? "border-primary/40 bg-accent-soft text-accent-foreground"
+                          : "border-border bg-surface text-foreground hover:border-primary/40 hover:bg-accent-soft hover:text-accent-foreground",
                       )}
-                      Update Look
-                    </Button>
-                  ) : null}
-                </div>
-
-                <Textarea
-                  id="studio-style"
-                  placeholder="e.g. Cyberpunk neon jacket, anime style, warm studio lighting..."
-                  value={config.prompt}
-                  onChange={(e) => onChange({ prompt: e.target.value, personaId: "" })}
-                />
-
-                <div className="flex flex-wrap gap-1.5">
-                  {STYLE_SUGGESTIONS.map((suggestion) => {
-                    const isSelectedChip = config.prompt.trim() === suggestion.value;
-                    return (
-                      <button
-                        key={suggestion.label}
-                        type="button"
-                        disabled={isApplyingConfig}
-                        onClick={() => onPickStyleSuggestion(suggestion.value)}
-                        className={cn(
-                          "rounded-full border px-2.5 py-1 text-xs font-medium transition-colors disabled:pointer-events-none disabled:opacity-50",
-                          isSelectedChip
-                            ? "border-primary/40 bg-accent-soft text-accent-foreground"
-                            : "border-border bg-surface text-foreground hover:border-primary/40 hover:bg-accent-soft hover:text-accent-foreground",
-                        )}
-                      >
-                        {suggestion.label}
-                      </button>
-                    );
-                  })}
-                </div>
+                    >
+                      {suggestion.label}
+                    </button>
+                  );
+                })}
               </div>
             </div>
-          </>
-        ) : null}
-
-        {/* Voice Section */}
-        {hasVoice ? (
-          <>
-            <Separator />
-            <VoicePicker
-              assets={audioAssets}
-              selectedAssetId={config.refAudioAssetId}
-              onSelect={onSelectRefAudioAsset}
-              onUpload={onUploadRefAudio}
-              onClear={!isSessionActive ? onClearRefAudio : undefined}
-              isBusy={isUploadingAsset || isApplyingConfig}
-            />
           </>
         ) : null}
       </CardContent>

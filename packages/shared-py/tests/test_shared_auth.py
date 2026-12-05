@@ -62,7 +62,14 @@ def test_http_auth_enforces_eddsa_claims_and_modalities(
         )
         assert resp.status_code == 403
 
-        valid = mint_jwt(jwks_signer, modalities=["voice", "video"], iss="metamorph-api")
+        wrong_modality = mint_jwt(jwks_signer, modalities=["video"], iss="metamorph-api")
+        wrong_mod_resp = client.get(
+            "/session/status",
+            headers={"Authorization": f"Bearer {wrong_modality}"},
+        )
+        assert wrong_mod_resp.status_code == 403
+
+        valid = mint_jwt(jwks_signer, modalities=["voice"], iss="metamorph-api")
         ok_resp = client.get(
             "/session/status",
             headers={"Authorization": f"Bearer {valid}"},
@@ -90,21 +97,23 @@ def test_ws_first_message_auth_and_refresh(jwks_signer: Ed25519PrivateKey) -> No
             assert msg["code"] == "auth_required"
 
         token1 = mint_jwt(jwks_signer, modalities=["voice"])
-        token2 = mint_jwt(jwks_signer, modalities=["voice", "video"])
+        token2 = mint_jwt(jwks_signer, modalities=["voice"])
         with client.websocket_connect("/ws/session") as ws:
             ws.send_json({"type": "auth", "token": token1})
             auth_ok = ws.receive_json()
             assert auth_ok["type"] == "auth_ok"
+            assert auth_ok["modality"] == "voice"
             assert auth_ok["authorized_modalities"] == ["voice"]
 
             ws.send_json({"type": "auth_refresh", "token": token2})
             refreshed = ws.receive_json()
             assert refreshed["type"] == "auth_ok"
-            assert refreshed["authorized_modalities"] == ["voice", "video"]
+            assert refreshed["modality"] == "voice"
+            assert refreshed["authorized_modalities"] == ["voice"]
 
 
 def test_ws_bearer_header_auth(jwks_signer: Ed25519PrivateKey) -> None:
-    settings = build_shared_test_settings()
+    settings = build_shared_test_settings(test_modality="video")
     app = create_shared_test_app(settings)
     token = mint_jwt(jwks_signer, modalities=["video"])
 
@@ -117,6 +126,7 @@ def test_ws_bearer_header_auth(jwks_signer: Ed25519PrivateKey) -> None:
     ):
         auth_ok = ws.receive_json()
         assert auth_ok["type"] == "auth_ok"
+        assert auth_ok["modality"] == "video"
         assert auth_ok["authorized_modalities"] == ["video"]
 
 
@@ -170,7 +180,7 @@ def test_http_auth_via_jwks(jwks_signer: Ed25519PrivateKey) -> None:
         assert status(_better_auth_token(jwks_signer, sub="user-999")) == 403
 
 
-def test_ws_auth_via_jwks_defaults_to_enabled_modalities(
+def test_ws_auth_via_jwks_defaults_to_engine_modality(
     jwks_signer: Ed25519PrivateKey,
 ) -> None:
     with (
@@ -180,7 +190,8 @@ def test_ws_auth_via_jwks_defaults_to_enabled_modalities(
         ws.send_json({"type": "auth", "token": _better_auth_token(jwks_signer)})
         auth_ok = ws.receive_json()
         assert auth_ok["type"] == "auth_ok"
-        assert auth_ok["authorized_modalities"] == ["voice", "video"]
+        assert auth_ok["modality"] == "voice"
+        assert auth_ok["authorized_modalities"] == ["voice"]
 
 
 def test_no_verification_key_configured_rejects_tokens() -> None:

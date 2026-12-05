@@ -1,5 +1,13 @@
 import { EngineClient, OrchestratorEventBus } from "@metamorph/orchestrator";
-import { TERMINAL_SESSION_STATUSES, type SessionConfigPatch } from "@metamorph/shared";
+import {
+  TERMINAL_SESSION_STATUSES,
+  type BootstrapStatus,
+  type EngineConfigUpdateResponse,
+  type EngineSessionStatusResponse,
+  type Modality,
+  type SessionConfigPatch,
+  type SessionEngineStatusResponse,
+} from "@metamorph/shared";
 import { Effect, Stream } from "effect";
 import type { HttpApiBuilder } from "effect/http-api";
 
@@ -28,6 +36,94 @@ const MAX_REF_AUDIO_BYTES = 25 * 1024 * 1024;
 
 type LifecycleHandled = "create" | "list" | "active" | "get" | "stop" | "events";
 
+const minNullable = (values: ReadonlyArray<number | null | undefined>): number | null => {
+  let result: number | null = null;
+  for (const v of values) {
+    if (typeof v === "number") {
+      result = result === null ? v : Math.min(result, v);
+    }
+  }
+  return result;
+};
+
+const mergeBootstrapStatus = (
+  entries: ReadonlyArray<{ readonly modality: Modality; readonly assets: BootstrapStatus }>,
+): BootstrapStatus => {
+  const video = entries.find((e) => e.modality === "video")?.assets;
+  const voice = entries.find((e) => e.modality === "voice")?.assets;
+  return {
+    has_prompt: video?.has_prompt ?? false,
+    prompt_preview: video?.prompt_preview ?? null,
+    has_ref_image: video?.has_ref_image ?? false,
+    has_ref_audio: voice?.has_ref_audio ?? false,
+    voice_ready: voice?.voice_ready ?? false,
+    video_ready: video?.video_ready ?? false,
+  };
+};
+
+const mergeEngineStatuses = (
+  sessionId: string,
+  modalities: ReadonlyArray<Modality>,
+  entries: ReadonlyArray<{
+    readonly modality: Modality;
+    readonly status: EngineSessionStatusResponse;
+  }>,
+): SessionEngineStatusResponse => {
+  if (entries.length === 1) {
+    const single = entries[0]!.status;
+    return {
+      instance_id: single.instance_id,
+      user_id: single.user_id ?? null,
+      lifecycle_state: single.lifecycle_state,
+      enabled_modalities: [single.modality],
+      connected: single.connected,
+      active_session_id: single.active_session_id ?? null,
+      disconnect_countdown_s: single.disconnect_countdown_s ?? null,
+      idle_countdown_s: single.idle_countdown_s ?? null,
+      assets: single.assets,
+      sync: single.sync,
+    };
+  }
+  const video = entries.find((e) => e.modality === "video")?.status;
+  const voice = entries.find((e) => e.modality === "voice")?.status;
+  const primary = video ?? voice ?? entries[0]!.status;
+  return {
+    instance_id: sessionId,
+    user_id: primary.user_id ?? null,
+    lifecycle_state: primary.lifecycle_state,
+    enabled_modalities: [...modalities],
+    connected: entries.some((e) => e.status.connected),
+    active_session_id: primary.active_session_id ?? null,
+    disconnect_countdown_s: minNullable(entries.map((e) => e.status.disconnect_countdown_s)),
+    idle_countdown_s: minNullable(entries.map((e) => e.status.idle_countdown_s)),
+    assets: mergeBootstrapStatus(
+      entries.map((e) => ({ modality: e.modality, assets: e.status.assets })),
+    ),
+    sync: {
+      video_latency_ms: video?.sync.video_latency_ms ?? 0,
+      audio_latency_ms: voice?.sync.audio_latency_ms ?? 0,
+    },
+  };
+};
+
+const mergeConfigUpdateResponses = (
+  entries: ReadonlyArray<{
+    readonly modality: Modality;
+    readonly response: EngineConfigUpdateResponse;
+  }>,
+): EngineConfigUpdateResponse => {
+  if (entries.length === 1) {
+    return entries[0]!.response;
+  }
+  return {
+    ok: entries.every((e) => e.response.ok),
+    hot_swapped: entries.some((e) => e.response.hot_swapped),
+    assets: mergeBootstrapStatus(
+      entries.map((e) => ({ modality: e.modality, assets: e.response.assets })),
+    ),
+  };
+};
+
 export const makeSessionControlHandlers = <R>(
   handlers: HttpApiBuilder.Handlers<R, typeof SessionsGroup.endpoints, LifecycleHandled>,
   helpers: SessionHelpers,
@@ -39,8 +135,12 @@ export const makeSessionControlHandlers = <R>(
     const personas = yield* PersonaRepository;
     const audioProcessor = yield* AudioProcessor;
 
-    const { resolveSignedAssetUrl, getOwnedSession, getControllableSession, mintShortLivedToken } =
-      helpers;
+    const {
+      resolveSignedAssetUrl,
+      getOwnedSession,
+      getControllableSession,
+      mintShortLivedTokenForInstance,
+    } = helpers;
 
     return handlers
       .handle("mintToken", ({ params, payload }) =>
@@ -63,6 +163,13 @@ export const makeSessionControlHandlers = <R>(
             }
           }
 
+          if (found.instances.length > 1 && requestedModalities.length !== 1) {
+            return yield* new BadRequest({
+              message:
+                "Dual-modality sessions require specifying a single modality ('voice' or 'video') when minting a token.",
+            });
+          }
+
           if (
             payload?.ttlSeconds !== undefined &&
             (payload.ttlSeconds < 60 || payload.ttlSeconds > 3600)
@@ -72,11 +179,15 @@ export const makeSessionControlHandlers = <R>(
             });
           }
 
+          const targetModality = requestedModalities[0]!;
+          const targetInst =
+            found.instances.find((inst) => inst.modality === targetModality) ?? found.instances[0]!;
+
           return yield* tokenService
             .mintSessionToken({
               userId: user.id,
-              instanceId: found.id,
-              modalities: requestedModalities,
+              instanceId: targetInst.instanceId,
+              modalities: [targetInst.modality],
               ttlSeconds: payload?.ttlSeconds,
             })
             .pipe(Effect.orDie);
@@ -86,11 +197,21 @@ export const makeSessionControlHandlers = <R>(
         Effect.gen(function* () {
           const { user } = yield* CurrentSession;
           const ready = yield* getControllableSession(params.id, user.id);
-          const { token } = yield* mintShortLivedToken(user.id, ready);
 
-          return yield* engineClient
-            .getStatus(ready.httpUrl, ready.id, token)
-            .pipe(Effect.mapError(mapEngineClientError));
+          const results = yield* Effect.forEach(
+            ready.instances,
+            (inst) =>
+              Effect.gen(function* () {
+                const { token } = yield* mintShortLivedTokenForInstance(user.id, inst);
+                const status = yield* engineClient
+                  .getStatus(inst.httpUrl, inst.instanceId, token)
+                  .pipe(Effect.mapError(mapEngineClientError));
+                return { modality: inst.modality, status };
+              }),
+            { concurrency: "unbounded" },
+          );
+
+          return mergeEngineStatuses(ready.id, ready.modalities, results);
         }),
       )
       .handle("updateConfig", ({ params, payload }) =>
@@ -156,7 +277,7 @@ export const makeSessionControlHandlers = <R>(
                 ? (personaRecord?.audioConfig ?? undefined)
                 : undefined;
 
-          const patch: SessionConfigPatch = {
+          const videoPatch: SessionConfigPatch = {
             ...(patchPrompt !== undefined ? { prompt: patchPrompt } : {}),
             ...(patchRefImageUrl !== undefined ? { ref_image_url: patchRefImageUrl } : {}),
             ...(payload.refImageBase64 !== undefined
@@ -165,19 +286,55 @@ export const makeSessionControlHandlers = <R>(
             ...(payload.clearRefImage !== undefined
               ? { clear_ref_image: payload.clearRefImage }
               : {}),
+            ...(patchVideo !== undefined ? { video: patchVideo } : {}),
+          };
+
+          const voicePatch: SessionConfigPatch = {
             ...(patchRefAudioUrl !== undefined ? { ref_audio_url: patchRefAudioUrl } : {}),
             ...(payload.refAudioBase64 !== undefined
               ? { ref_audio_base64: payload.refAudioBase64 }
               : {}),
-            ...(patchVideo !== undefined ? { video: patchVideo } : {}),
             ...(patchAudio !== undefined ? { audio: patchAudio } : {}),
           };
 
-          const { token } = yield* mintShortLivedToken(user.id, ready);
+          const targets: Array<{
+            readonly inst: (typeof ready.instances)[number];
+            readonly patch: SessionConfigPatch;
+          }> = [];
 
-          const res = yield* engineClient
-            .updateConfig(ready.httpUrl, ready.id, token, patch)
-            .pipe(Effect.mapError(mapEngineClientError));
+          const videoInst = ready.instances.find((i) => i.modality === "video");
+          const voiceInst = ready.instances.find((i) => i.modality === "voice");
+
+          if (videoInst && Object.keys(videoPatch).length > 0) {
+            targets.push({ inst: videoInst, patch: videoPatch });
+          }
+          if (voiceInst && Object.keys(voicePatch).length > 0) {
+            targets.push({ inst: voiceInst, patch: voicePatch });
+          }
+
+          // Fallback for empty patch: forward to primary instance to keep response shape consistent
+          if (targets.length === 0) {
+            const primary = videoInst ?? voiceInst ?? ready.instances[0]!;
+            targets.push({
+              inst: primary,
+              patch: primary.modality === "video" ? videoPatch : voicePatch,
+            });
+          }
+
+          const results = yield* Effect.forEach(
+            targets,
+            ({ inst, patch }) =>
+              Effect.gen(function* () {
+                const { token } = yield* mintShortLivedTokenForInstance(user.id, inst);
+                const response = yield* engineClient
+                  .updateConfig(inst.httpUrl, inst.instanceId, token, patch)
+                  .pipe(Effect.mapError(mapEngineClientError));
+                return { modality: inst.modality, response };
+              }),
+            { concurrency: "unbounded" },
+          );
+
+          const res = mergeConfigUpdateResponses(results);
 
           yield* eventBus.publish({
             type: "session_config_updated",
@@ -258,16 +415,58 @@ export const makeSessionControlHandlers = <R>(
             }
           }
 
-          const { token } = yield* mintShortLivedToken(user.id, ready);
+          const videoInst = ready.instances.find((i) => i.modality === "video");
+          const voiceInst = ready.instances.find((i) => i.modality === "voice");
 
-          const res = yield* engineClient
-            .uploadAssets(ready.httpUrl, ready.id, token, {
-              prompt,
-              clearRefImage,
-              refImage,
-              refAudio: processedRefAudio,
-            })
-            .pipe(Effect.mapError(mapEngineClientError));
+          const hasVideoParts =
+            prompt !== undefined || clearRefImage !== undefined || refImage !== undefined;
+          const hasVoiceParts = processedRefAudio !== undefined;
+
+          const uploadTargets: Array<{
+            readonly inst: (typeof ready.instances)[number];
+            readonly upload: {
+              readonly prompt?: string | undefined;
+              readonly clearRefImage?: boolean | undefined;
+              readonly refImage?: typeof refImage;
+              readonly refAudio?: typeof processedRefAudio;
+            };
+          }> = [];
+
+          if (videoInst && hasVideoParts) {
+            uploadTargets.push({
+              inst: videoInst,
+              upload: { prompt, clearRefImage, refImage },
+            });
+          }
+          if (voiceInst && hasVoiceParts) {
+            uploadTargets.push({
+              inst: voiceInst,
+              upload: { refAudio: processedRefAudio },
+            });
+          }
+
+          if (uploadTargets.length === 0) {
+            const primary = videoInst ?? voiceInst ?? ready.instances[0]!;
+            uploadTargets.push({
+              inst: primary,
+              upload: { prompt, clearRefImage, refImage, refAudio: processedRefAudio },
+            });
+          }
+
+          const results = yield* Effect.forEach(
+            uploadTargets,
+            ({ inst, upload }) =>
+              Effect.gen(function* () {
+                const { token } = yield* mintShortLivedTokenForInstance(user.id, inst);
+                const response = yield* engineClient
+                  .uploadAssets(inst.httpUrl, inst.instanceId, token, upload)
+                  .pipe(Effect.mapError(mapEngineClientError));
+                return { modality: inst.modality, response };
+              }),
+            { concurrency: "unbounded" },
+          );
+
+          const res = mergeConfigUpdateResponses(results);
 
           yield* eventBus.publish({
             type: "session_config_updated",

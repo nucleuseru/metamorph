@@ -2,25 +2,19 @@ import type {
   AssetKind,
   AudioStartConfig,
   EngineConfigUpdateResponse,
-  EngineSessionStatusResponse,
   EngineWsServerMessage,
   Modality,
   OrchestratedSessionStatus,
   ProviderName,
   QualityTier,
   SessionConnectionMode,
+  SessionEngineStatusResponse,
   SessionEvent,
   VideoStartConfig,
 } from "@metamorph/shared";
 
 export type ExtendedEngineWsServerMessage =
   | EngineWsServerMessage
-  | { readonly type: "pe_running"; readonly reason?: string | null }
-  | {
-      readonly type: "prompt_enhanced";
-      readonly reason?: string | null;
-      readonly enhanced_prompt?: string;
-    }
   | { readonly type: "session_reset"; readonly reason?: string | null };
 
 export function isAssetFetchFallbackError(err: unknown): boolean {
@@ -99,8 +93,7 @@ export interface UpdatePersonaInput {
 
 export interface SessionConnectionInfo {
   readonly mode: SessionConnectionMode;
-  readonly wsUrl: string | null;
-  readonly directWsUrl: string | null;
+  readonly wsUrl: string;
   readonly relayWsUrl: string;
   readonly httpUrl: string | null;
   readonly tlsSupported: boolean;
@@ -140,6 +133,7 @@ export interface SessionDetail {
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly connection: SessionConnectionInfo;
+  readonly connections?: Partial<Record<Modality, SessionConnectionInfo>>;
   readonly initialConfig: SessionInitialConfig;
 }
 
@@ -342,8 +336,8 @@ export async function mintSessionToken(
   });
 }
 
-export async function getSessionEngineStatus(id: string): Promise<EngineSessionStatusResponse> {
-  return apiFetch<EngineSessionStatusResponse>(`/sessions/${encodeURIComponent(id)}/status`);
+export async function getSessionEngineStatus(id: string): Promise<SessionEngineStatusResponse> {
+  return apiFetch<SessionEngineStatusResponse>(`/sessions/${encodeURIComponent(id)}/status`);
 }
 
 export async function updateSessionConfig(

@@ -66,15 +66,15 @@ def build_voice_test_settings(**overrides: Any) -> VoiceEngineSettings:
 def create_mock_voice_app(
     settings: VoiceEngineSettings | None = None,
     *,
-    latency_ms: float = 2.0,
+    simulate_latency: bool = False,
     **kwargs: Any,
 ) -> Any:
-    """Create a FastAPI voice app wired to `MockVoicePipeline` for CPU tests."""
+    """Create a FastAPI voice app wired to `SimulatedVoicePipeline` for CPU tests."""
     from metamorph_engine_voice.main import create_app
-    from mock_voice_pipeline import MockVoicePipeline
+    from metamorph_engine_voice.pipelines.mock_voice import SimulatedVoicePipeline
 
     return create_app(
         settings or build_voice_test_settings(),
-        pipeline_factory=lambda s: MockVoicePipeline(s, latency_ms=latency_ms),
+        pipeline_factory=lambda s: SimulatedVoicePipeline(s, simulate_latency=simulate_latency),
         **kwargs,
     )

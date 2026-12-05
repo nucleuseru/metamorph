@@ -3,7 +3,7 @@ import type { Modality, QualityTier } from "@metamorph/shared";
 import type { OrchestratorConfigShape } from "./config.ts";
 
 export interface HardwareSpec {
-  readonly imageTarget: "voice" | "full";
+  readonly imageTarget: "voice" | "video";
   readonly image: string;
   readonly minVramGb: number;
   readonly minCudaVersion: string;
@@ -17,45 +17,36 @@ export interface HardwareSpec {
 }
 
 export interface ResolveHardwareInput {
-  readonly modalities: ReadonlyArray<Modality>;
+  readonly modality: Modality;
   readonly quality: QualityTier;
   readonly config: OrchestratorConfigShape;
   readonly gpuTypeOverride?: string | undefined;
   readonly imageOverride?: string | undefined;
 }
 
-/** Maps requested modalities and quality tier to container target, GPU requirements, and defaults. */
+/** Maps a single-modality request and quality tier to container target, GPU requirements, and defaults. */
 export function resolveHardwareProfile(input: ResolveHardwareInput): HardwareSpec {
-  const enableVoice = input.modalities.includes("voice");
-  const enableVideo = input.modalities.includes("video");
-
-  if (!enableVoice && !enableVideo) {
-    throw new Error("At least one modality ('voice' or 'video') must be requested.");
-  }
+  const enableVoice = input.modality === "voice";
+  const enableVideo = input.modality === "video";
 
   const isHigh = input.quality === "high";
   const videoWidth = isHigh ? 1248 : 840;
   const videoHeight = isHigh ? 720 : 480;
   const videoFps = 24;
 
-  let imageTarget: "voice" | "full" = "full";
+  let imageTarget: "voice" | "video" = "video";
   let minVramGb = 32;
   let diskGb = 60;
   let gpuName: string | undefined = "RTX 5090";
 
-  if (enableVoice && !enableVideo) {
+  if (enableVoice) {
     imageTarget = "voice";
     minVramGb = 8;
     diskGb = 15;
     gpuName = undefined;
-  } else if (enableVideo && !enableVoice) {
-    imageTarget = "full";
-    minVramGb = isHigh ? 48 : 32;
-    diskGb = 60;
   } else {
-    // Dual modality: voice + video
-    imageTarget = "full";
-    minVramGb = 48;
+    imageTarget = "video";
+    minVramGb = isHigh ? 48 : 32;
     diskGb = 60;
   }
 
@@ -106,10 +97,13 @@ export function buildEngineEnv(input: BuildEngineEnvInput): Record<string, strin
     ENGINE_JWT_AUDIENCE: input.instanceId,
     ENGINE_STARTUP_IDLE_TIMEOUT_S: String(input.idleTimeoutS),
     ENGINE_DISCONNECT_TIMEOUT_S: String(input.disconnectTimeoutS),
-    ENGINE_VIDEO_WIDTH: String(input.hardware.videoWidth),
-    ENGINE_VIDEO_HEIGHT: String(input.hardware.videoHeight),
-    ENGINE_VIDEO_FPS: String(input.hardware.videoFps),
   };
+
+  if (input.hardware.enableVideo) {
+    env["ENGINE_VIDEO_WIDTH"] = String(input.hardware.videoWidth);
+    env["ENGINE_VIDEO_HEIGHT"] = String(input.hardware.videoHeight);
+    env["ENGINE_VIDEO_FPS"] = String(input.hardware.videoFps);
+  }
 
   if (input.config.jwtIssuer) {
     env["ENGINE_JWT_ISSUER"] = input.config.jwtIssuer;
@@ -135,13 +129,13 @@ export function buildEngineEnv(input: BuildEngineEnvInput): Record<string, strin
   if (input.compileCacheUrl && input.hardware.enableVideo) {
     env["ENGINE_VIDEO_COMPILE_CACHE_URL"] = input.compileCacheUrl;
   }
-  if (input.initialPrompt) {
+  if (input.initialPrompt && input.hardware.enableVideo) {
     env["ENGINE_INITIAL_PROMPT"] = input.initialPrompt;
   }
-  if (input.initialRefImageUrl) {
+  if (input.initialRefImageUrl && input.hardware.enableVideo) {
     env["ENGINE_INITIAL_REF_IMAGE_URL"] = input.initialRefImageUrl;
   }
-  if (input.initialRefAudioUrl) {
+  if (input.initialRefAudioUrl && input.hardware.enableVoice) {
     env["ENGINE_INITIAL_REF_AUDIO_URL"] = input.initialRefAudioUrl;
   }
 

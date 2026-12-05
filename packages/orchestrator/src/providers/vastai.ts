@@ -363,7 +363,7 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
     }
 
     return yield* new NoCapacityError({
-      modalities: [...request.modalities],
+      modality: request.modality,
       quality: request.quality,
       attemptedProviders: ["vastai"],
       message: anyOffersSeen

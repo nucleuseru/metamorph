@@ -19,7 +19,6 @@ import {
 import type { SessionsGroup } from "../../api/sessions.ts";
 import { CurrentSession } from "../../middleware/auth.ts";
 import { PersonaRepository } from "../../repositories/index.ts";
-import { EngineTokenService } from "../../services/engine-tokens.ts";
 import { ObjectStorage } from "../../services/storage.ts";
 import type { SessionHelpers } from "./helpers.ts";
 
@@ -31,11 +30,10 @@ export const makeSessionLifecycleHandlers = (
     const orchestratorConfig = yield* OrchestratorConfig;
     const orchestrator = yield* EngineOrchestrator;
     const eventBus = yield* OrchestratorEventBus;
-    const tokenService = yield* EngineTokenService;
     const storage = yield* ObjectStorage;
     const personas = yield* PersonaRepository;
 
-    const { resolveSignedAssetUrl, getOwnedSession, formatSession } = helpers;
+    const { resolveSignedAssetUrl, getOwnedSession, formatSession, mintShortLivedTokens } = helpers;
 
     return handlers
       .handle("create", ({ payload }) =>
@@ -191,21 +189,13 @@ export const makeSessionLifecycleHandlers = (
           const { user } = yield* CurrentSession;
           const record = yield* getOwnedSession(params.id, user.id);
 
-          const minted =
-            record.httpUrl && !TERMINAL_SESSION_STATUSES.has(record.status)
-              ? yield* tokenService
-                  .mintSessionToken({
-                    userId: user.id,
-                    instanceId: record.id,
-                    modalities: record.modalities,
-                    ttlSeconds: 120,
-                  })
-                  .pipe(Effect.orElseSucceed(() => null))
-              : null;
+          const engineTokens = !TERMINAL_SESSION_STATUSES.has(record.status)
+            ? yield* mintShortLivedTokens(user.id, record).pipe(Effect.orElseSucceed(() => ({})))
+            : {};
 
           const stopped = yield* orchestrator
             .stopSession(record.id, user.id, {
-              engineToken: minted?.token,
+              engineTokens,
               reason: "user_requested_stop",
             })
             .pipe(

@@ -1,6 +1,7 @@
 import {
   TERMINAL_SESSION_STATUSES,
   type Modality,
+  type OrchestratedSessionStatus,
   type ProviderName,
   type QualityTier,
   type SessionEvent,
@@ -23,7 +24,7 @@ import {
 import { OrchestratorEventBus } from "./events.ts";
 import { ProviderRegistry } from "./provider.ts";
 import { buildEngineEnv, resolveHardwareProfile } from "./sizing.ts";
-import { InstanceStore, type EngineInstanceRecord } from "./store.ts";
+import { InstanceStore, type EngineInstanceRecord, type ModalityInstanceRecord } from "./store.ts";
 import { parseWebhookEvent, verifyWebhookSignature } from "./webhooks.ts";
 
 export interface ProvisionSessionInput {
@@ -69,6 +70,7 @@ export interface EngineOrchestratorShape {
     userId: string,
     options?: {
       readonly engineToken?: string | undefined;
+      readonly engineTokens?: Partial<Record<Modality, string>> | undefined;
       readonly reason?: string | undefined;
     },
   ) => Effect.Effect<
@@ -116,6 +118,45 @@ export function toStatusEvent(
   };
 }
 
+/** Derives the aggregate session status from all backing per-modality instances. */
+export function deriveAggregateStatus(
+  instances: ReadonlyArray<ModalityInstanceRecord>,
+): OrchestratedSessionStatus {
+  if (instances.some((i) => i.status === "failed")) return "failed";
+  if (instances.some((i) => i.status === "stopped")) return "stopped";
+  if (instances.some((i) => i.status === "stopping")) return "stopping";
+  if (instances.some((i) => i.status === "provisioning")) return "provisioning";
+  if (instances.some((i) => i.status === "warming")) return "warming";
+  if (instances.some((i) => i.status === "active")) return "active";
+  if (instances.some((i) => i.status === "disconnect_grace")) return "disconnect_grace";
+  return "ready";
+}
+
+function selectPrimaryInstance(
+  instances: ReadonlyArray<ModalityInstanceRecord>,
+): ModalityInstanceRecord {
+  return instances.find((i) => i.modality === "video") ?? instances[0]!;
+}
+
+function sumHourlyRates(instances: ReadonlyArray<ModalityInstanceRecord>): number | null {
+  let hasRate = false;
+  let total = 0;
+  for (const inst of instances) {
+    if (inst.hourlyRateUsd !== null) {
+      hasRate = true;
+      total += inst.hourlyRateUsd;
+    }
+  }
+  return hasRate ? Number(total.toFixed(6)) : null;
+}
+
+function replaceInstance(
+  instances: ReadonlyArray<ModalityInstanceRecord>,
+  updated: ModalityInstanceRecord,
+): ReadonlyArray<ModalityInstanceRecord> {
+  return instances.map((inst) => (inst.instanceId === updated.instanceId ? updated : inst));
+}
+
 export class EngineOrchestrator extends Context.Service<
   EngineOrchestrator,
   EngineOrchestratorShape
@@ -146,26 +187,41 @@ export class EngineOrchestrator extends Context.Service<
             );
         });
 
+      const terminateAllInstances = (instances: ReadonlyArray<ModalityInstanceRecord>) =>
+        Effect.forEach(
+          instances,
+          (inst) => terminateProviderSafely(inst.provider, inst.providerInstanceId),
+          { concurrency: "unbounded", discard: true },
+        );
+
       const failAndCleanup = Effect.fn("EngineOrchestrator.failAndCleanup")(function* (
         record: EngineInstanceRecord,
         reason: string,
       ) {
-        yield* terminateProviderSafely(record.provider, record.providerInstanceId);
+        yield* terminateAllInstances(record.instances);
         const nowMillis = yield* Clock.currentTimeMillis;
         const endedAt = new Date(nowMillis);
         const usage = computeUsageCost(record, endedAt);
+        const failedInstances = record.instances.map((inst) => ({
+          ...inst,
+          status: "failed" as const,
+          failureReason: inst.failureReason ?? reason,
+          endedAt: inst.endedAt ?? endedAt,
+        }));
         const updated = yield* store.update(record.id, {
           status: "failed",
           failureReason: reason,
           endedAt,
           activeSeconds: usage.activeSeconds,
           estimatedCostUsd: usage.estimatedCostUsd,
+          instances: failedInstances,
         });
         const finalRecord = updated ?? {
           ...record,
           status: "failed" as const,
           failureReason: reason,
           endedAt,
+          instances: failedInstances,
           ...usage,
         };
         yield* eventBus.publish({
@@ -183,22 +239,30 @@ export class EngineOrchestrator extends Context.Service<
         record: EngineInstanceRecord,
         reason: string,
       ) {
-        yield* terminateProviderSafely(record.provider, record.providerInstanceId);
+        yield* terminateAllInstances(record.instances);
         const nowMillis = yield* Clock.currentTimeMillis;
         const endedAt = new Date(nowMillis);
         const usage = computeUsageCost(record, endedAt);
+        const stoppedInstances = record.instances.map((inst) => ({
+          ...inst,
+          status: "stopped" as const,
+          failureReason: inst.failureReason ?? reason,
+          endedAt: inst.endedAt ?? endedAt,
+        }));
         const updated = yield* store.update(record.id, {
           status: "stopped",
           failureReason: reason,
           endedAt,
           activeSeconds: usage.activeSeconds,
           estimatedCostUsd: usage.estimatedCostUsd,
+          instances: stoppedInstances,
         });
         const finalRecord = updated ?? {
           ...record,
           status: "stopped" as const,
           failureReason: reason,
           endedAt,
+          instances: stoppedInstances,
           ...usage,
         };
         yield* eventBus.publish({
@@ -217,9 +281,8 @@ export class EngineOrchestrator extends Context.Service<
           const startedMs = yield* Clock.currentTimeMillis;
           const deadlineMs = startedMs + config.startupTimeoutS * 1000;
           const pollInterval = Duration.millis(Math.max(50, config.readinessPollIntervalMs));
-          const provider = registry.get(initialRecord.provider);
           let current = initialRecord;
-          let readyFailureCount = 0;
+          const readyFailureCounts = new Map<string, number>();
 
           while (true) {
             const latest = yield* store.getById(current.id).pipe(Effect.orElseSucceed(() => null));
@@ -249,102 +312,136 @@ export class EngineOrchestrator extends Context.Service<
               return;
             }
 
-            if (provider) {
-              const pStatus = yield* provider
-                .getStatus(current.providerInstanceId)
-                .pipe(Effect.result);
-              if (pStatus._tag === "Success") {
-                const ps = pStatus.success;
-                if (ps.status === "failed" || ps.status === "terminated") {
-                  yield* failAndCleanup(
-                    current,
-                    `Provider reported ${ps.status}${ps.reason ? `: ${ps.reason}` : ""}`,
-                  ).pipe(Effect.ignore);
-                  return;
-                }
-                if (
-                  (ps.httpUrl !== null && ps.httpUrl !== current.httpUrl) ||
-                  (ps.wsUrl !== null && ps.wsUrl !== current.wsUrl) ||
-                  (ps.status === "running" && current.status === "provisioning")
-                ) {
-                  const nextStatus =
-                    ps.status === "running" && current.status === "provisioning"
-                      ? ("warming" as const)
-                      : current.status;
-                  const updated = yield* store
-                    .update(current.id, {
-                      status: nextStatus,
-                      httpUrl: ps.httpUrl ?? current.httpUrl,
-                      wsUrl: ps.wsUrl ?? current.wsUrl,
+            let nextInstances = [...current.instances];
+            let changed = false;
+
+            for (let idx = 0; idx < nextInstances.length; idx++) {
+              let inst = nextInstances[idx]!;
+              if (inst.status !== "provisioning" && inst.status !== "warming") {
+                continue;
+              }
+
+              const provider = registry.get(inst.provider);
+              if (provider) {
+                const pStatus = yield* provider
+                  .getStatus(inst.providerInstanceId)
+                  .pipe(Effect.result);
+                if (pStatus._tag === "Success") {
+                  const ps = pStatus.success;
+                  if (ps.status === "failed" || ps.status === "terminated") {
+                    yield* failAndCleanup(
+                      current,
+                      `Provider reported ${ps.status} for ${inst.modality}${ps.reason ? `: ${ps.reason}` : ""}`,
+                    ).pipe(Effect.ignore);
+                    return;
+                  }
+                  if (
+                    (ps.httpUrl !== null && ps.httpUrl !== inst.httpUrl) ||
+                    (ps.wsUrl !== null && ps.wsUrl !== inst.wsUrl) ||
+                    (ps.status === "running" && inst.status === "provisioning")
+                  ) {
+                    inst = {
+                      ...inst,
+                      status:
+                        ps.status === "running" && inst.status === "provisioning"
+                          ? "warming"
+                          : inst.status,
+                      httpUrl: ps.httpUrl ?? inst.httpUrl,
+                      wsUrl: ps.wsUrl ?? inst.wsUrl,
                       tlsSupported: ps.tlsSupported,
-                    })
-                    .pipe(Effect.orElseSucceed(() => null));
-                  if (updated) {
-                    current = updated;
-                    yield* eventBus.publish(toStatusEvent(current));
+                    };
+                    nextInstances[idx] = inst;
+                    changed = true;
+                  }
+                }
+              }
+
+              if (inst.httpUrl) {
+                const readyRes = yield* engineClient
+                  .ready(inst.httpUrl, inst.instanceId)
+                  .pipe(Effect.result);
+                if (readyRes._tag === "Success") {
+                  if (readyRes.success.ready && inst.wsUrl) {
+                    const readyTimeMs = yield* Clock.currentTimeMillis;
+                    inst = {
+                      ...inst,
+                      status: "ready",
+                      readyAt: inst.readyAt ?? new Date(readyTimeMs),
+                    };
+                    nextInstances[idx] = inst;
+                    changed = true;
+                  } else if (
+                    readyRes.success.response.status === "warming" &&
+                    inst.status === "provisioning"
+                  ) {
+                    inst = { ...inst, status: "warming" };
+                    nextInstances[idx] = inst;
+                    changed = true;
+                  } else if (readyRes.success.response.status === "shutting_down") {
+                    const reason =
+                      readyRes.success.response.reason ?? "engine_shutting_down_during_startup";
+                    yield* failAndCleanup(current, reason).pipe(Effect.ignore);
+                    return;
+                  }
+                } else if (inst.status === "warming") {
+                  const count = (readyFailureCounts.get(inst.instanceId) ?? 0) + 1;
+                  readyFailureCounts.set(inst.instanceId, count);
+                  if (count === 1 || count % 5 === 0) {
+                    yield* Effect.logWarning(
+                      `Readiness probe for session '${current.id}' (${inst.modality}: ${inst.httpUrl}/ready) failed (attempt ${count}): ${readyRes.failure.message}`,
+                    );
                   }
                 }
               }
             }
 
-            if (current.httpUrl) {
-              const readyRes = yield* engineClient
-                .ready(current.httpUrl, current.id)
-                .pipe(Effect.result);
-              if (readyRes._tag === "Success") {
-                if (readyRes.success.ready && current.wsUrl) {
-                  const fresh = yield* store
-                    .getById(current.id)
-                    .pipe(Effect.orElseSucceed(() => null));
-                  if (!fresh || (fresh.status !== "provisioning" && fresh.status !== "warming")) {
-                    return;
-                  }
-                  const readyTimeMs = yield* Clock.currentTimeMillis;
-                  const readyAt = new Date(readyTimeMs);
-                  const updated = yield* store
-                    .update(fresh.id, {
-                      status: "ready",
-                      readyAt,
-                    })
-                    .pipe(Effect.orElseSucceed(() => null));
-                  if (updated && updated.httpUrl && updated.wsUrl) {
-                    yield* eventBus.publish({
-                      type: "session_ready",
-                      sessionId: updated.id,
-                      status: updated.status,
-                      httpUrl: updated.httpUrl,
-                      wsUrl: updated.wsUrl,
-                      tlsSupported: updated.tlsSupported,
-                      timestamp: readyAt.toISOString(),
-                    });
-                  }
+            if (changed) {
+              const fresh = yield* store.getById(current.id).pipe(Effect.orElseSucceed(() => null));
+              if (!fresh || (fresh.status !== "provisioning" && fresh.status !== "warming")) {
+                return;
+              }
+              // Merge our polled updates with any concurrent webhook updates on other instances
+              const mergedInstances = fresh.instances.map((freshInst) => {
+                const polled = nextInstances.find((n) => n.instanceId === freshInst.instanceId);
+                if (!polled) return freshInst;
+                if (freshInst.status !== "provisioning" && freshInst.status !== "warming") {
+                  return freshInst;
+                }
+                return polled;
+              });
+              const nextStatus = deriveAggregateStatus(mergedInstances);
+              const primary = selectPrimaryInstance(mergedInstances);
+              const readyAt =
+                nextStatus === "ready"
+                  ? (fresh.readyAt ?? new Date(yield* Clock.currentTimeMillis))
+                  : fresh.readyAt;
+
+              const updated = yield* store
+                .update(fresh.id, {
+                  status: nextStatus,
+                  httpUrl: primary.httpUrl,
+                  wsUrl: primary.wsUrl,
+                  tlsSupported: primary.tlsSupported,
+                  readyAt,
+                  instances: mergedInstances,
+                })
+                .pipe(Effect.orElseSucceed(() => null));
+
+              if (updated) {
+                current = updated;
+                if (updated.status === "ready" && updated.httpUrl && updated.wsUrl) {
+                  yield* eventBus.publish({
+                    type: "session_ready",
+                    sessionId: updated.id,
+                    status: updated.status,
+                    httpUrl: updated.httpUrl,
+                    wsUrl: updated.wsUrl,
+                    tlsSupported: updated.tlsSupported,
+                    timestamp: (updated.readyAt ?? new Date()).toISOString(),
+                  });
                   return;
                 }
-                if (
-                  readyRes.success.response.status === "warming" &&
-                  current.status === "provisioning"
-                ) {
-                  const updated = yield* store
-                    .update(current.id, { status: "warming" })
-                    .pipe(Effect.orElseSucceed(() => null));
-                  if (updated) {
-                    current = updated;
-                    yield* eventBus.publish(toStatusEvent(current));
-                  }
-                }
-                if (readyRes.success.response.status === "shutting_down") {
-                  const reason =
-                    readyRes.success.response.reason ?? "engine_shutting_down_during_startup";
-                  yield* failAndCleanup(current, reason).pipe(Effect.ignore);
-                  return;
-                }
-              } else if (current.status === "warming") {
-                readyFailureCount++;
-                if (readyFailureCount === 1 || readyFailureCount % 5 === 0) {
-                  yield* Effect.logWarning(
-                    `Readiness probe for session '${current.id}' (${current.httpUrl}/ready) failed (attempt ${readyFailureCount}): ${readyRes.failure.message}`,
-                  );
-                }
+                yield* eventBus.publish(toStatusEvent(updated));
               }
             }
 
@@ -371,78 +468,139 @@ export class EngineOrchestrator extends Context.Service<
           });
         }
 
-        const instanceId = input.instanceId ?? SecureRandom.uuidV4Unsafe();
-        const hardware = resolveHardwareProfile({
-          modalities: input.modalities,
-          quality: input.quality,
-          config,
-          gpuTypeOverride: config.allowOverrides ? input.gpuTypeOverride : undefined,
-          imageOverride: config.allowOverrides ? input.imageOverride : undefined,
-        });
+        const uniqueModalities: Array<Modality> = [];
+        for (const m of input.modalities) {
+          if (!uniqueModalities.includes(m)) {
+            uniqueModalities.push(m);
+          }
+        }
+        if (uniqueModalities.length === 0) {
+          return yield* new ProviderUnavailableError({
+            provider: "local",
+            message: "At least one modality ('voice' or 'video') must be requested.",
+            retryable: false,
+          });
+        }
 
-        const secretBytes = SecureRandom.randomBytesUnsafe(32);
-        const webhookSecret = Hex.encode(secretBytes);
-        const webhookUrl = config.webhookBaseUrl
-          ? `${config.webhookBaseUrl}/internal/webhooks/engine/${instanceId}`
-          : undefined;
-
-        const env = buildEngineEnv({
-          instanceId,
-          userId: input.userId,
-          hardware,
-          webhookUrl,
-          webhookSecret,
-          config,
-          idleTimeoutS: config.idleTimeoutS,
-          disconnectTimeoutS: config.disconnectTimeoutS,
-          initialPrompt: input.initialPrompt ?? undefined,
-          initialRefImageUrl: input.initialRefImageUrl ?? undefined,
-          initialRefAudioUrl: input.initialRefAudioUrl ?? undefined,
-          compileCacheUrl: input.compileCacheUrl,
-        });
-
+        const sessionId = input.instanceId ?? SecureRandom.uuidV4Unsafe();
+        const isDualModality = uniqueModalities.length > 1;
         const preferredProvider = config.allowOverrides ? input.providerOverride : undefined;
-        const provisioned = yield* registry.provisionWithFailover(
-          {
-            instanceId,
-            userId: input.userId,
-            modalities: input.modalities,
-            quality: input.quality,
-            hardware,
-            env,
-          },
-          preferredProvider,
-        );
+
+        const provisionedInstances: Array<ModalityInstanceRecord> = [];
+
+        const provisionOne = (modality: Modality) =>
+          Effect.gen(function* () {
+            const childInstanceId = isDualModality ? `${sessionId}-${modality}` : sessionId;
+            const hardware = resolveHardwareProfile({
+              modality,
+              quality: input.quality,
+              config,
+              gpuTypeOverride:
+                config.allowOverrides && (!isDualModality || modality === "video")
+                  ? input.gpuTypeOverride
+                  : undefined,
+              imageOverride:
+                config.allowOverrides && !isDualModality ? input.imageOverride : undefined,
+            });
+
+            const secretBytes = SecureRandom.randomBytesUnsafe(32);
+            const webhookSecret = Hex.encode(secretBytes);
+            const webhookUrl = config.webhookBaseUrl
+              ? `${config.webhookBaseUrl}/internal/webhooks/engine/${childInstanceId}`
+              : undefined;
+
+            // In dual-modality sessions, keep the fast-booting voice engine alive while the
+            // heavier video engine finishes warming up.
+            const effectiveIdleTimeoutS =
+              isDualModality && modality === "voice"
+                ? Math.max(config.idleTimeoutS, config.startupTimeoutS)
+                : config.idleTimeoutS;
+
+            const env = buildEngineEnv({
+              instanceId: childInstanceId,
+              userId: input.userId,
+              hardware,
+              webhookUrl,
+              webhookSecret,
+              config,
+              idleTimeoutS: effectiveIdleTimeoutS,
+              disconnectTimeoutS: config.disconnectTimeoutS,
+              initialPrompt: modality === "video" ? (input.initialPrompt ?? undefined) : undefined,
+              initialRefImageUrl:
+                modality === "video" ? (input.initialRefImageUrl ?? undefined) : undefined,
+              initialRefAudioUrl:
+                modality === "voice" ? (input.initialRefAudioUrl ?? undefined) : undefined,
+              compileCacheUrl: modality === "video" ? input.compileCacheUrl : undefined,
+            });
+
+            const provisioned = yield* registry.provisionWithFailover(
+              {
+                instanceId: childInstanceId,
+                userId: input.userId,
+                modality,
+                quality: input.quality,
+                hardware,
+                env,
+              },
+              preferredProvider,
+            );
+
+            const rec: ModalityInstanceRecord = {
+              instanceId: childInstanceId,
+              modality,
+              status: "provisioning",
+              provider: provisioned.provider,
+              providerInstanceId: provisioned.providerInstanceId,
+              gpuType: provisioned.gpuType,
+              image: hardware.image,
+              httpUrl: provisioned.httpUrl,
+              wsUrl: provisioned.wsUrl,
+              tlsSupported: provisioned.tlsSupported,
+              webhookSecret,
+              hourlyRateUsd: provisioned.hourlyRateUsd,
+              failureReason: null,
+              readyAt: null,
+              connectedAt: null,
+              disconnectedAt: null,
+              endedAt: null,
+            };
+            provisionedInstances.push(rec);
+            return rec;
+          });
+
+        const instances = yield* Effect.forEach(uniqueModalities, provisionOne, {
+          concurrency: "unbounded",
+        }).pipe(Effect.onError(() => terminateAllInstances(provisionedInstances)));
+
+        const primary = selectPrimaryInstance(instances);
+        const totalHourlyRateUsd = sumHourlyRates(instances);
 
         const record = yield* store
           .create({
-            id: instanceId,
+            id: sessionId,
             userId: input.userId,
             personaId: input.personaId ?? null,
             status: "provisioning",
-            modalities: [...input.modalities],
+            modalities: uniqueModalities,
             quality: input.quality,
-            provider: provisioned.provider,
-            providerInstanceId: provisioned.providerInstanceId,
-            gpuType: provisioned.gpuType,
-            image: hardware.image,
-            httpUrl: provisioned.httpUrl,
-            wsUrl: provisioned.wsUrl,
-            tlsSupported: provisioned.tlsSupported,
-            webhookSecret,
-            hourlyRateUsd: provisioned.hourlyRateUsd,
+            provider: primary.provider,
+            providerInstanceId: primary.providerInstanceId,
+            gpuType: primary.gpuType,
+            image: primary.image,
+            httpUrl: primary.httpUrl,
+            wsUrl: primary.wsUrl,
+            tlsSupported: primary.tlsSupported,
+            webhookSecret: primary.webhookSecret,
+            hourlyRateUsd: totalHourlyRateUsd,
             idleTimeoutS: config.idleTimeoutS,
             disconnectTimeoutS: config.disconnectTimeoutS,
             maxDurationS: config.maxSessionDurationS,
             initialPrompt: input.initialPrompt ?? null,
             refImageAssetId: input.refImageAssetId ?? null,
             refAudioAssetId: input.refAudioAssetId ?? null,
+            instances,
           })
-          .pipe(
-            Effect.onError(() =>
-              terminateProviderSafely(provisioned.provider, provisioned.providerInstanceId),
-            ),
-          );
+          .pipe(Effect.onError(() => terminateAllInstances(instances)));
 
         yield* eventBus.publish(toStatusEvent(record));
         yield* Effect.forkIn(watchReadiness(record), serviceScope);
@@ -484,6 +642,7 @@ export class EngineOrchestrator extends Context.Service<
         userId: string,
         options?: {
           readonly engineToken?: string | undefined;
+          readonly engineTokens?: Partial<Record<Modality, string>> | undefined;
           readonly reason?: string | undefined;
         },
       ) {
@@ -493,21 +652,40 @@ export class EngineOrchestrator extends Context.Service<
         }
 
         const reason = options?.reason ?? "user_requested_stop";
-        const stopping = yield* store.update(current.id, { status: "stopping" });
-        const working = stopping ?? { ...current, status: "stopping" as const };
+        const stoppingInstances = current.instances.map((inst) => ({
+          ...inst,
+          status: "stopping" as const,
+        }));
+        const stopping = yield* store.update(current.id, {
+          status: "stopping",
+          instances: stoppingInstances,
+        });
+        const working = stopping ?? {
+          ...current,
+          status: "stopping" as const,
+          instances: stoppingInstances,
+        };
         yield* eventBus.publish(toStatusEvent(working, reason));
 
-        if (working.httpUrl && options?.engineToken) {
-          yield* engineClient
-            .shutdown(working.httpUrl, working.id, options.engineToken)
-            .pipe(
-              Effect.catch((err) =>
-                Effect.logWarning(
-                  `Best-effort engine /session/shutdown failed for '${working.id}': ${err.message}`,
+        yield* Effect.forEach(
+          working.instances,
+          (inst) => {
+            const token =
+              options?.engineTokens?.[inst.modality] ??
+              (working.instances.length === 1 ? options?.engineToken : undefined);
+            if (!inst.httpUrl || !token) return Effect.void;
+            return engineClient
+              .shutdown(inst.httpUrl, inst.instanceId, token)
+              .pipe(
+                Effect.catch((err) =>
+                  Effect.logWarning(
+                    `Best-effort engine /session/shutdown failed for '${inst.instanceId}': ${err.message}`,
+                  ),
                 ),
-              ),
-            );
-        }
+              );
+          },
+          { concurrency: "unbounded", discard: true },
+        );
 
         return yield* stopAndCleanup(working, reason);
       });
@@ -515,8 +693,17 @@ export class EngineOrchestrator extends Context.Service<
       const handleWebhook: EngineOrchestratorShape["handleWebhook"] = Effect.fn(
         "EngineOrchestrator.handleWebhook",
       )(function* (instanceId: string, rawBody: Uint8Array, signatureHeader: string | undefined) {
-        const record = yield* getSession(instanceId);
-        yield* verifyWebhookSignature(rawBody, signatureHeader, record.webhookSecret).pipe(
+        const record = yield* store.getByEngineInstanceId(instanceId);
+        if (record === null) {
+          return yield* new InstanceNotFoundError({ instanceId });
+        }
+
+        const targetInst = record.instances.find((inst) => inst.instanceId === instanceId);
+        if (!targetInst) {
+          return yield* new InstanceNotFoundError({ instanceId });
+        }
+
+        yield* verifyWebhookSignature(rawBody, signatureHeader, targetInst.webhookSecret).pipe(
           Effect.provideService(Mac.Mac, mac),
         );
         const event = yield* parseWebhookEvent(rawBody);
@@ -536,22 +723,32 @@ export class EngineOrchestrator extends Context.Service<
 
         if (event.event === "ready") {
           const canTransitionToReady =
-            record.status === "provisioning" || record.status === "warming";
+            targetInst.status === "provisioning" || targetInst.status === "warming";
           if (!canTransitionToReady) {
             return record;
           }
           // Fast-booting pods (e.g. bundled voice images) can send the outbound `ready`
           // webhook before the provider's inbound HTTPS/WSS proxy is routable. Verify
-          // `/ready` through `record.httpUrl` first; if unreachable, stay `warming` and
+          // `/ready` through `targetInst.httpUrl` first; if unreachable, stay `warming` and
           // let `watchReadiness` promote to `ready` once the external proxy routes traffic.
-          if (record.httpUrl) {
-            const probe = yield* engineClient.ready(record.httpUrl, record.id).pipe(Effect.result);
+          if (targetInst.httpUrl) {
+            const probe = yield* engineClient
+              .ready(targetInst.httpUrl, targetInst.instanceId)
+              .pipe(Effect.result);
             if (probe._tag === "Failure" || !probe.success.ready) {
               yield* Effect.logWarning(
-                `Engine '${record.id}' sent 'ready' webhook before ${record.httpUrl}/ready was reachable; waiting for readiness watcher`,
+                `Engine '${targetInst.instanceId}' sent 'ready' webhook before ${targetInst.httpUrl}/ready was reachable; waiting for readiness watcher`,
               );
-              if (record.status === "provisioning") {
-                const warming = yield* store.update(record.id, { status: "warming" });
+              if (targetInst.status === "provisioning") {
+                const nextInstances = replaceInstance(record.instances, {
+                  ...targetInst,
+                  status: "warming",
+                });
+                const nextStatus = deriveAggregateStatus(nextInstances);
+                const warming = yield* store.update(record.id, {
+                  status: nextStatus,
+                  instances: nextInstances,
+                });
                 const res = warming ?? record;
                 yield* eventBus.publish(toStatusEvent(res));
                 return res;
@@ -559,9 +756,17 @@ export class EngineOrchestrator extends Context.Service<
               return record;
             }
           }
-          const updated = yield* store.update(record.id, {
+
+          const nextInstances = replaceInstance(record.instances, {
+            ...targetInst,
             status: "ready",
-            readyAt: record.readyAt ?? now,
+            readyAt: targetInst.readyAt ?? now,
+          });
+          const nextStatus = deriveAggregateStatus(nextInstances);
+          const updated = yield* store.update(record.id, {
+            status: nextStatus,
+            readyAt: nextStatus === "ready" ? (record.readyAt ?? now) : record.readyAt,
+            instances: nextInstances,
           });
           const res = updated ?? record;
           if (res.httpUrl && res.wsUrl && res.status === "ready") {
@@ -581,10 +786,18 @@ export class EngineOrchestrator extends Context.Service<
         }
 
         if (event.event === "connected") {
-          const updated = yield* store.update(record.id, {
+          const nextInstances = replaceInstance(record.instances, {
+            ...targetInst,
             status: "active",
-            connectedAt: record.connectedAt ?? now,
+            connectedAt: targetInst.connectedAt ?? now,
             disconnectedAt: null,
+          });
+          const nextStatus = deriveAggregateStatus(nextInstances);
+          const updated = yield* store.update(record.id, {
+            status: nextStatus,
+            connectedAt: record.connectedAt ?? now,
+            disconnectedAt: nextStatus === "active" ? null : record.disconnectedAt,
+            instances: nextInstances,
           });
           const res = updated ?? record;
           yield* eventBus.publish(toStatusEvent(res));
@@ -593,9 +806,16 @@ export class EngineOrchestrator extends Context.Service<
 
         if (event.event === "disconnected") {
           if (record.status === "stopping") return record;
-          const updated = yield* store.update(record.id, {
+          const nextInstances = replaceInstance(record.instances, {
+            ...targetInst,
             status: "disconnect_grace",
             disconnectedAt: now,
+          });
+          const nextStatus = deriveAggregateStatus(nextInstances);
+          const updated = yield* store.update(record.id, {
+            status: nextStatus,
+            disconnectedAt: nextStatus === "disconnect_grace" ? now : record.disconnectedAt,
+            instances: nextInstances,
           });
           const res = updated ?? record;
           yield* eventBus.publish(toStatusEvent(res, event.reason ?? "client_disconnected"));
@@ -605,6 +825,8 @@ export class EngineOrchestrator extends Context.Service<
         // shutting_down: surface startup failures as `failed` instead of silently stopping
         const shutdownReason = event.reason ?? "engine_shutting_down";
         if (
+          targetInst.status === "provisioning" ||
+          targetInst.status === "warming" ||
           record.status === "provisioning" ||
           record.status === "warming" ||
           shutdownReason.startsWith("startup_failed")
@@ -620,7 +842,9 @@ export class EngineOrchestrator extends Context.Service<
         const knownProviderKeys = new Set<string>();
 
         for (const item of active) {
-          knownProviderKeys.add(`${item.provider}:${item.providerInstanceId}`);
+          for (const inst of item.instances) {
+            knownProviderKeys.add(`${inst.provider}:${inst.providerInstanceId}`);
+          }
           const ageS = (nowMs - item.createdAt.getTime()) / 1000;
 
           if (ageS > item.maxDurationS) {
@@ -654,55 +878,84 @@ export class EngineOrchestrator extends Context.Service<
             continue;
           }
 
-          let latestItem = item;
-          const provider = registry.get(item.provider);
-          if (provider) {
-            const pStatus = yield* provider.getStatus(item.providerInstanceId).pipe(Effect.result);
-            if (pStatus._tag === "Success") {
-              const ps = pStatus.success;
-              if (ps.status === "terminated" || ps.status === "stopped") {
-                yield* stopAndCleanup(item, `provider_${ps.status}`).pipe(Effect.ignore);
-                continue;
-              } else if (ps.status === "failed") {
-                yield* failAndCleanup(
-                  item,
-                  `provider_failed${ps.reason ? `: ${ps.reason}` : ""}`,
-                ).pipe(Effect.ignore);
-                continue;
-              } else if (
-                (ps.httpUrl !== null && item.httpUrl === null) ||
-                (ps.wsUrl !== null && item.wsUrl === null)
-              ) {
-                const updated = yield* store
-                  .update(item.id, {
-                    httpUrl: ps.httpUrl ?? item.httpUrl,
-                    wsUrl: ps.wsUrl ?? item.wsUrl,
+          let nextInstances = [...item.instances];
+          let changed = false;
+          let aborted = false;
+
+          for (let idx = 0; idx < nextInstances.length; idx++) {
+            let inst = nextInstances[idx]!;
+            const provider = registry.get(inst.provider);
+            if (provider) {
+              const pStatus = yield* provider
+                .getStatus(inst.providerInstanceId)
+                .pipe(Effect.result);
+              if (pStatus._tag === "Success") {
+                const ps = pStatus.success;
+                if (ps.status === "terminated" || ps.status === "stopped") {
+                  yield* stopAndCleanup(item, `provider_${ps.status}`).pipe(Effect.ignore);
+                  aborted = true;
+                  break;
+                } else if (ps.status === "failed") {
+                  yield* failAndCleanup(
+                    item,
+                    `provider_failed${ps.reason ? `: ${ps.reason}` : ""}`,
+                  ).pipe(Effect.ignore);
+                  aborted = true;
+                  break;
+                } else if (
+                  (ps.httpUrl !== null && inst.httpUrl === null) ||
+                  (ps.wsUrl !== null && inst.wsUrl === null)
+                ) {
+                  inst = {
+                    ...inst,
+                    httpUrl: ps.httpUrl ?? inst.httpUrl,
+                    wsUrl: ps.wsUrl ?? inst.wsUrl,
                     tlsSupported: ps.tlsSupported,
-                  })
-                  .pipe(Effect.orElseSucceed(() => null));
-                if (updated) {
-                  latestItem = updated;
-                  yield* eventBus.publish(toStatusEvent(updated));
+                  };
+                  nextInstances[idx] = inst;
+                  changed = true;
                 }
+              }
+            }
+
+            // Recover provisioning/warming instances even if the API restarted mid-boot
+            if (
+              (inst.status === "provisioning" || inst.status === "warming") &&
+              inst.httpUrl &&
+              inst.wsUrl
+            ) {
+              const probe = yield* engineClient
+                .ready(inst.httpUrl, inst.instanceId)
+                .pipe(Effect.result);
+              if (probe._tag === "Success" && probe.success.ready) {
+                inst = {
+                  ...inst,
+                  status: "ready",
+                  readyAt: inst.readyAt ?? new Date(nowMs),
+                };
+                nextInstances[idx] = inst;
+                changed = true;
               }
             }
           }
 
-          // Recover provisioning/warming sessions even if the API restarted mid-boot
-          if (
-            (latestItem.status === "provisioning" || latestItem.status === "warming") &&
-            latestItem.httpUrl &&
-            latestItem.wsUrl
-          ) {
-            const probe = yield* engineClient
-              .ready(latestItem.httpUrl, latestItem.id)
-              .pipe(Effect.result);
-            if (probe._tag === "Success" && probe.success.ready) {
-              const readyAt = new Date(nowMs);
-              const updated = yield* store
-                .update(latestItem.id, { status: "ready", readyAt })
-                .pipe(Effect.orElseSucceed(() => null));
-              if (updated && updated.httpUrl && updated.wsUrl) {
+          if (!aborted && changed) {
+            const nextStatus = deriveAggregateStatus(nextInstances);
+            const primary = selectPrimaryInstance(nextInstances);
+            const readyAt =
+              nextStatus === "ready" ? (item.readyAt ?? new Date(nowMs)) : item.readyAt;
+            const updated = yield* store
+              .update(item.id, {
+                status: nextStatus,
+                httpUrl: primary.httpUrl,
+                wsUrl: primary.wsUrl,
+                tlsSupported: primary.tlsSupported,
+                readyAt,
+                instances: nextInstances,
+              })
+              .pipe(Effect.orElseSucceed(() => null));
+            if (updated) {
+              if (updated.status === "ready" && updated.httpUrl && updated.wsUrl) {
                 yield* eventBus.publish({
                   type: "session_ready",
                   sessionId: updated.id,
@@ -710,8 +963,10 @@ export class EngineOrchestrator extends Context.Service<
                   httpUrl: updated.httpUrl,
                   wsUrl: updated.wsUrl,
                   tlsSupported: updated.tlsSupported,
-                  timestamp: readyAt.toISOString(),
+                  timestamp: (updated.readyAt ?? new Date(nowMs)).toISOString(),
                 });
+              } else {
+                yield* eventBus.publish(toStatusEvent(updated));
               }
             }
           }
@@ -727,7 +982,7 @@ export class EngineOrchestrator extends Context.Service<
 
             if (inst.instanceId !== null) {
               const dbRecord = yield* store
-                .getById(inst.instanceId)
+                .getByEngineInstanceId(inst.instanceId)
                 .pipe(Effect.orElseSucceed(() => null));
               if (dbRecord && !TERMINAL_SESSION_STATUSES.has(dbRecord.status)) {
                 continue;
@@ -762,16 +1017,31 @@ export class EngineOrchestrator extends Context.Service<
   );
 }
 
-/** Ensures a session is currently reachable over HTTP (`ready`, `active`, or `disconnect_grace`). */
+export type ControllableModalityInstance = Omit<ModalityInstanceRecord, "httpUrl" | "wsUrl"> & {
+  readonly httpUrl: string;
+  readonly wsUrl: string;
+};
+
+export type ControllableSessionRecord = Omit<
+  EngineInstanceRecord,
+  "httpUrl" | "wsUrl" | "instances"
+> & {
+  readonly httpUrl: string;
+  readonly wsUrl: string;
+  readonly instances: ReadonlyArray<ControllableModalityInstance>;
+};
+
+/** Ensures a session and all its backing engine instances are reachable over HTTP. */
 export function assertSessionControllable(
   record: EngineInstanceRecord,
-): Effect.Effect<
-  EngineInstanceRecord & { readonly httpUrl: string; readonly wsUrl: string },
-  InstanceStateError
-> {
+): Effect.Effect<ControllableSessionRecord, InstanceStateError> {
+  const allReachable =
+    record.instances.length > 0 &&
+    record.instances.every((inst) => Boolean(inst.httpUrl) && Boolean(inst.wsUrl));
   if (
     !record.httpUrl ||
     !record.wsUrl ||
+    !allReachable ||
     (record.status !== "ready" &&
       record.status !== "active" &&
       record.status !== "disconnect_grace")
@@ -788,6 +1058,7 @@ export function assertSessionControllable(
     ...record,
     httpUrl: record.httpUrl,
     wsUrl: record.wsUrl,
+    instances: record.instances as ReadonlyArray<ControllableModalityInstance>,
   });
 }
 
@@ -798,11 +1069,10 @@ export const ReconcilerLayer = Layer.effectDiscard(
     const orchestrator = yield* EngineOrchestrator;
 
     const loop = orchestrator.reconcileOnce.pipe(
-      Effect.catchCause((cause) => Effect.logWarning("Reconciler cycle error", cause)),
-      Effect.repeat(Schedule.spaced(Duration.seconds(Math.max(1, config.reconcileIntervalS)))),
-      Effect.forkScoped,
+      Effect.catchCause((cause) => Effect.logWarning("Orchestrator reconciler tick failed", cause)),
+      Effect.repeat(Schedule.spaced(Duration.seconds(Math.max(5, config.reconcileIntervalS)))),
     );
 
-    yield* loop;
+    yield* Effect.forkScoped(loop);
   }),
 );

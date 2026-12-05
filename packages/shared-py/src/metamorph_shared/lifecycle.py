@@ -112,13 +112,13 @@ class InstanceLifecycleManager:
             self._state = LifecycleState.READY_IDLE
             self._start_idle_timer_locked()
         logger.info(
-            "Instance marked ready (modalities=%s, startup_idle_timeout=%.0fs)",
-            ",".join(self._settings.enabled_modalities),
+            "Instance marked ready (modality=%s, startup_idle_timeout=%.0fs)",
+            self._settings.modality,
             self._settings.startup_idle_timeout_s,
         )
         await self._emit_webhook(
             "ready",
-            {"enabled_modalities": list(self._settings.enabled_modalities)},
+            {"modality": self._settings.modality},
             retries=3,
         )
 

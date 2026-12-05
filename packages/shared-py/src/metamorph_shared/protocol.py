@@ -15,7 +15,7 @@ HEADER_SIZE = HEADER_STRUCT.size  # 16 bytes
 
 Modality = Literal["voice", "video"]
 VideoCodecName = Literal["mjpeg", "h264"]
-AudioCodecName = Literal["pcm_s16le"]
+AudioCodecName = Literal["pcm_s16le", "pcm_f32le"]
 
 
 class Track(IntEnum):
@@ -36,6 +36,7 @@ class AudioCodec(IntEnum):
     """Audio payload encoding carried over binary frames."""
 
     PCM_S16LE = 1
+    PCM_F32LE = 2
 
 
 class FrameFlags(IntFlag):
@@ -133,7 +134,7 @@ def video_codec_from_name(name: VideoCodecName) -> VideoCodec:
 
 def audio_codec_from_name(name: AudioCodecName) -> AudioCodec:
     """Map string audio codec name to enum."""
-    return AudioCodec.PCM_S16LE
+    return AudioCodec.PCM_F32LE if name == "pcm_f32le" else AudioCodec.PCM_S16LE
 
 
 class VideoStartConfig(BaseModel):
@@ -156,8 +157,8 @@ class AudioStartConfig(BaseModel):
     """Per-session voice pipeline parameters."""
 
     enabled: bool = True
-    input_codec: AudioCodecName = "pcm_s16le"
-    output_codec: AudioCodecName = "pcm_s16le"
+    input_codec: AudioCodecName = "pcm_f32le"
+    output_codec: AudioCodecName = "pcm_f32le"
     input_sample_rate: int = Field(default=22050, ge=8000, le=96000)
     output_sample_rate: int = Field(default=22050, ge=8000, le=96000)
     diffusion_steps: int | None = Field(default=None, ge=1, le=50)
@@ -185,8 +186,8 @@ class HealthResponse(BaseModel):
 
     status: Literal["ok"] = "ok"
     instance_id: str
-    backend: Literal["gpu"] = "gpu"
-    enabled_modalities: list[Modality]
+    backend: Literal["gpu", "mock"] = "gpu"
+    modality: Modality
 
 
 class ReadyResponse(BaseModel):
@@ -195,7 +196,7 @@ class ReadyResponse(BaseModel):
     status: Literal["warming", "ready", "shutting_down"]
     lifecycle_state: str
     instance_id: str
-    enabled_modalities: list[Modality]
+    modality: Modality
     reason: str | None = None
 
 
@@ -211,15 +212,10 @@ class BootstrapStatus(BaseModel):
 
 
 class SyncTelemetry(BaseModel):
-    """Real-time media latency telemetry (client handles cross-track A/V sync)."""
+    """Real-time single-track media latency telemetry (client handles cross-track A/V sync)."""
 
-    sync_active: bool
     video_latency_ms: float
     audio_latency_ms: float
-    target_latency_ms: float
-    offset_ms: float
-    audio_hold_ms: float
-    video_hold_ms: float
 
 
 class SessionStatusResponse(BaseModel):
@@ -228,7 +224,7 @@ class SessionStatusResponse(BaseModel):
     instance_id: str
     user_id: str | None = None
     lifecycle_state: str
-    enabled_modalities: list[Modality]
+    modality: Modality
     connected: bool
     active_session_id: str | None = None
     disconnect_countdown_s: float | None = None

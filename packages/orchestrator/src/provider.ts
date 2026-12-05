@@ -7,7 +7,7 @@ import type { HardwareSpec } from "./sizing.ts";
 export interface ProvisionRequest {
   readonly instanceId: string;
   readonly userId: string;
-  readonly modalities: ReadonlyArray<Modality>;
+  readonly modality: Modality;
   readonly quality: QualityTier;
   readonly hardware: HardwareSpec;
   readonly env: Readonly<Record<string, string>>;
@@ -97,7 +97,7 @@ export function makeProviderRegistry(providers: ReadonlyArray<GpuProvider>): Pro
 
       if (providers.length === 0) {
         return yield* new NoCapacityError({
-          modalities: [...request.modalities],
+          modality: request.modality,
           quality: request.quality,
           attemptedProviders: [],
           message: "No GPU providers are configured.",
@@ -124,7 +124,7 @@ export function makeProviderRegistry(providers: ReadonlyArray<GpuProvider>): Pro
       }
 
       return yield* new NoCapacityError({
-        modalities: [...request.modalities],
+        modality: request.modality,
         quality: request.quality,
         attemptedProviders: attempted,
         message:

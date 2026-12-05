@@ -2,6 +2,7 @@ export * from "./errors.ts";
 export * from "./config.ts";
 export * from "./sizing.ts";
 export * from "./provider.ts";
+export * from "./providers/local.ts";
 export * from "./providers/vastai.ts";
 export * from "./engine-client.ts";
 export * from "./webhooks.ts";

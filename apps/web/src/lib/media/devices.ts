@@ -155,9 +155,11 @@ export class LiveOutputRecorder {
     const mimeType = candidates.find((t) => MediaRecorder.isTypeSupported(t));
 
     this.chunks = [];
-    this.recorder = mimeType
-      ? new MediaRecorder(combined, { mimeType })
-      : new MediaRecorder(combined);
+    const recorderOptions: MediaRecorderOptions = {
+      audioBitsPerSecond: 192_000,
+      ...(mimeType ? { mimeType } : {}),
+    };
+    this.recorder = new MediaRecorder(combined, recorderOptions);
 
     this.recorder.addEventListener("dataavailable", (ev) => {
       if (ev.data.size > 0) {

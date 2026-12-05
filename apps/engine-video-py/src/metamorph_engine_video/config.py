@@ -53,9 +53,9 @@ class VideoEngineSettings(BaseEngineSettings):
     video_session_close_timeout_s: float = Field(default=5.0, gt=0.0)
 
     @property
-    def enabled_modalities(self) -> tuple[Modality, ...]:
-        """Return video-only modality tuple."""
-        return ("video",)
+    def modality(self) -> Modality:
+        """Return video modality."""
+        return "video"
 
 
 @lru_cache(maxsize=1)

@@ -150,6 +150,9 @@ export function unpackFrame(data: Uint8Array): UnpackedFrame {
   if (rawTrack === Track.AUDIO && !isValidAudioCodec(rawCodec)) {
     throw new ProtocolError({ message: `Unknown audio codec id: ${rawCodec}` });
   }
+  if (!isValidVideoCodec(rawCodec) && !isValidAudioCodec(rawCodec)) {
+    throw new ProtocolError({ message: `Unknown codec id: ${rawCodec}` });
+  }
 
   const flags = view.getUint16(2, false);
   const seq = view.getUint32(4, false);
@@ -159,7 +162,7 @@ export function unpackFrame(data: Uint8Array): UnpackedFrame {
     header: {
       version,
       track: rawTrack,
-      codec: rawCodec as VideoCodec | AudioCodec,
+      codec: rawCodec,
       flags,
       seq,
       ptsUs,

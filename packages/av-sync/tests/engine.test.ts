@@ -28,6 +28,25 @@ describe("AVSyncEngine & AVSyncService", () => {
     assert.equal(vTick.telemetry.syncActive, false);
     assert.equal(vTick.telemetry.mode, "bypass_audio_only");
     assert.equal(vTick.telemetry.videoHoldMs, 0);
+    assert.equal(vTick.audioDirective.playbackRate, 1.0);
+    assert.equal(vTick.audioDirective.resyncTargetPtsMs, null);
+    assert.equal(vTick.audioDirective.silenceTrimMs, 0);
+    assert.equal(vTick.audioDirective.desiredWorkletPtsMs, null);
+
+    // Even under large apparent drift, audio-only mode must not rate-slew or hard-resync
+    voiceEngine.updateAudioCursor({
+      currentPtsMs: 400,
+      bufferedMs: 400,
+      priming: false,
+      underruns: 0,
+      playbackRate: 1.0,
+      reportedAtMs: 1_000,
+    });
+    const laggedVoiceTick = voiceEngine.tick(1_000);
+    assert.equal(laggedVoiceTick.audioDirective.playbackRate, 1.0);
+    assert.equal(laggedVoiceTick.audioDirective.resyncTargetPtsMs, null);
+    assert.equal(laggedVoiceTick.audioDirective.silenceTrimMs, 0);
+    assert.equal(laggedVoiceTick.telemetry.audioHardResyncs, 0);
 
     const videoEngine = makeAVSyncEngine(undefined, () => nowMs);
     videoEngine.configureTracks({ videoEnabled: true, audioEnabled: false });

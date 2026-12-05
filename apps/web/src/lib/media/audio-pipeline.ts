@@ -1,6 +1,6 @@
 import { makeAVSyncEngine, type AVSyncEngine } from "@metamorph/av-sync";
 import { AudioCaptureClock, SyncedAudioPlayer } from "@metamorph/av-sync/web";
-import { FrameFlags, type AudioCodec as AudioCodecType } from "@metamorph/shared";
+import { AudioCodec, FrameFlags, type AudioCodec as AudioCodecType } from "@metamorph/shared";
 
 const CAPTURE_WORKLET_SOURCE = `
 class MetamorphCaptureProcessor extends AudioWorkletProcessor {
@@ -9,6 +9,7 @@ class MetamorphCaptureProcessor extends AudioWorkletProcessor {
     const opts = options.processorOptions || {};
     this.targetSampleRate = opts.targetSampleRate || 22050;
     this.chunkSamples = opts.chunkSamples || Math.round(this.targetSampleRate * 0.04);
+    this.useF32 = Boolean(opts.useF32);
     this.buffer = new Float32Array(this.chunkSamples);
     this.writeIndex = 0;
     this.capturedSamples = 0;
@@ -76,17 +77,29 @@ class MetamorphCaptureProcessor extends AudioWorkletProcessor {
 
       this.buffer[this.writeIndex++] = sample;
       if (this.writeIndex >= this.chunkSamples) {
-        const pcm = new Int16Array(this.chunkSamples);
         let sumSq = 0;
-        for (let i = 0; i < this.chunkSamples; i++) {
-          const s = Math.max(-1, Math.min(1, this.buffer[i]));
-          sumSq += s * s;
-          pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+        let pcmBuffer;
+        if (this.useF32) {
+          pcmBuffer = new ArrayBuffer(this.chunkSamples * 4);
+          const view = new DataView(pcmBuffer);
+          for (let i = 0; i < this.chunkSamples; i++) {
+            const s = Math.max(-1, Math.min(1, this.buffer[i]));
+            sumSq += s * s;
+            view.setFloat32(i * 4, s, true);
+          }
+        } else {
+          const pcm = new Int16Array(this.chunkSamples);
+          for (let i = 0; i < this.chunkSamples; i++) {
+            const s = Math.max(-1, Math.min(1, this.buffer[i]));
+            sumSq += s * s;
+            pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+          }
+          pcmBuffer = pcm.buffer;
         }
         const rms = Math.sqrt(sumSq / this.chunkSamples);
         const chunkStartSample = this.capturedSamples;
         this.capturedSamples += this.chunkSamples;
-        this.port.postMessage({ pcmBuffer: pcm.buffer, rms, chunkStartSample }, [pcm.buffer]);
+        this.port.postMessage({ pcmBuffer, rms, chunkStartSample }, [pcmBuffer]);
         this.writeIndex = 0;
       }
       this.resamplePos += ratio;
@@ -122,6 +135,7 @@ export class AudioPipeline {
   private monitorMuted = true;
   private inputSampleRate = 22050;
   private outputSampleRate = 22050;
+  private inputCodec: AudioCodecType = AudioCodec.PCM_F32LE;
   private blockTimeS = 0.4;
   private chunkSamples = 882;
   private readonly syncEngine: AVSyncEngine<Uint8Array>;
@@ -135,6 +149,7 @@ export class AudioPipeline {
   async start(options: {
     inputSampleRate: number;
     outputSampleRate: number;
+    inputCodec?: AudioCodecType;
     blockTimeS?: number;
     micDeviceId?: string;
     speakerDeviceId?: string;
@@ -143,6 +158,7 @@ export class AudioPipeline {
   }): Promise<void> {
     this.inputSampleRate = options.inputSampleRate;
     this.outputSampleRate = options.outputSampleRate;
+    this.inputCodec = options.inputCodec ?? AudioCodec.PCM_F32LE;
     this.blockTimeS =
       typeof options.blockTimeS === "number" &&
       Number.isFinite(options.blockTimeS) &&
@@ -210,6 +226,7 @@ export class AudioPipeline {
       processorOptions: {
         targetSampleRate: this.inputSampleRate,
         chunkSamples: this.chunkSamples,
+        useF32: this.inputCodec === AudioCodec.PCM_F32LE,
       },
     });
 
@@ -227,7 +244,8 @@ export class AudioPipeline {
         this.callbacks.onInputLevel?.(0);
         if (this.muteFlushRemaining > 0) {
           this.muteFlushRemaining--;
-          const silenceBytes = new Uint8Array(this.chunkSamples * 2);
+          const bytesPerSample = this.inputCodec === AudioCodec.PCM_F32LE ? 4 : 2;
+          const silenceBytes = new Uint8Array(this.chunkSamples * bytesPerSample);
           this.callbacks.onCapturedChunk(silenceBytes, ptsUs, 0, true);
         }
         return;

@@ -42,17 +42,17 @@ def create_mock_video_app(
     settings: VideoEngineSettings | None = None,
     *,
     chunk_frames: int = 2,
-    latency_ms: float = 5.0,
+    simulate_latency: bool = False,
     **kwargs: Any,
 ) -> Any:
-    """Create a FastAPI video app wired to `MockVideoPipeline` for CPU tests."""
+    """Create a FastAPI video app wired to `SimulatedVideoPipeline` for CPU tests."""
     from metamorph_engine_video.main import create_app
-    from mock_video_pipeline import MockVideoPipeline
+    from metamorph_engine_video.pipelines.mock_video import SimulatedVideoPipeline
 
     return create_app(
         settings or build_video_test_settings(),
-        pipeline_factory=lambda s: MockVideoPipeline(
-            s, chunk_frames=chunk_frames, latency_ms=latency_ms
+        pipeline_factory=lambda s: SimulatedVideoPipeline(
+            s, chunk_frames=chunk_frames, simulate_latency=simulate_latency
         ),
         **kwargs,
     )

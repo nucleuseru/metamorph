@@ -2,10 +2,12 @@ import {
   EngineOrchestrator,
   assertSessionControllable,
   type EngineInstanceRecord,
+  type ModalityInstanceRecord,
 } from "@metamorph/orchestrator";
 import {
   TERMINAL_SESSION_STATUSES,
   type AudioStartConfig,
+  type Modality,
   type VideoStartConfig,
 } from "@metamorph/shared";
 import { Config, Effect } from "effect";
@@ -121,19 +123,59 @@ export const makeSessionHelpers = Effect.gen(function* () {
 
     const shouldMintToken =
       options?.includeToken !== false && !TERMINAL_SESSION_STATUSES.has(record.status);
-    const minted = shouldMintToken
-      ? yield* tokenService
-          .mintSessionToken({
-            userId: record.userId,
-            instanceId: record.id,
-            modalities: record.modalities,
-          })
-          .pipe(Effect.orElseSucceed(() => null))
-      : null;
+    const isDualModality = record.instances.length > 1;
 
-    const relayWsUrl = `${wsRelayBase}/sessions/${encodeURIComponent(record.id)}/ws`;
-    const mode = record.tlsSupported && record.wsUrl ? ("direct" as const) : ("relay" as const);
-    const effectiveWsUrl = mode === "direct" ? record.wsUrl : relayWsUrl;
+    const buildConnectionForInstance = (inst: ModalityInstanceRecord) =>
+      Effect.gen(function* () {
+        const minted = shouldMintToken
+          ? yield* tokenService
+              .mintSessionToken({
+                userId: record.userId,
+                instanceId: inst.instanceId,
+                modalities: [inst.modality],
+              })
+              .pipe(Effect.orElseSucceed(() => null))
+          : null;
+
+        const baseRelay = `${wsRelayBase}/sessions/${encodeURIComponent(record.id)}/ws`;
+        const relayWsUrl = isDualModality ? `${baseRelay}?modality=${inst.modality}` : baseRelay;
+
+        return {
+          modality: inst.modality,
+          info: {
+            mode: "relay" as const,
+            wsUrl: relayWsUrl,
+            relayWsUrl,
+            httpUrl: inst.httpUrl,
+            tlsSupported: inst.tlsSupported,
+            token: minted?.token ?? null,
+            tokenExpiresAt: minted?.expiresAt ?? null,
+          },
+        };
+      });
+
+    const builtConnections = yield* Effect.forEach(record.instances, buildConnectionForInstance, {
+      concurrency: "unbounded",
+    });
+
+    const connectionsMap: {
+      voice?: (typeof builtConnections)[number]["info"];
+      video?: (typeof builtConnections)[number]["info"];
+    } = {};
+    for (const entry of builtConnections) {
+      connectionsMap[entry.modality] = entry.info;
+    }
+
+    const primaryConnection = connectionsMap.video ??
+      connectionsMap.voice ?? {
+        mode: "relay" as const,
+        wsUrl: `${wsRelayBase}/sessions/${encodeURIComponent(record.id)}/ws`,
+        relayWsUrl: `${wsRelayBase}/sessions/${encodeURIComponent(record.id)}/ws`,
+        httpUrl: record.httpUrl,
+        tlsSupported: record.tlsSupported,
+        token: null,
+        tokenExpiresAt: null,
+      };
 
     return {
       id: record.id,
@@ -158,16 +200,8 @@ export const makeSessionHelpers = Effect.gen(function* () {
       endedAt: record.endedAt ? record.endedAt.toISOString() : null,
       createdAt: record.createdAt.toISOString(),
       updatedAt: record.updatedAt.toISOString(),
-      connection: {
-        mode,
-        wsUrl: effectiveWsUrl,
-        directWsUrl: record.wsUrl,
-        relayWsUrl,
-        httpUrl: record.httpUrl,
-        tlsSupported: record.tlsSupported,
-        token: minted?.token ?? null,
-        tokenExpiresAt: minted?.expiresAt ?? null,
-      },
+      connection: primaryConnection,
+      connections: connectionsMap,
       initialConfig: {
         prompt: record.initialPrompt,
         refImageUrl,
@@ -178,22 +212,44 @@ export const makeSessionHelpers = Effect.gen(function* () {
     };
   });
 
-  const mintShortLivedToken = (userId: string, record: EngineInstanceRecord) =>
+  const mintShortLivedTokenForInstance = (
+    userId: string,
+    inst: Pick<ModalityInstanceRecord, "instanceId" | "modality">,
+  ) =>
     tokenService
       .mintSessionToken({
         userId,
-        instanceId: record.id,
-        modalities: record.modalities,
+        instanceId: inst.instanceId,
+        modalities: [inst.modality],
         ttlSeconds: 120,
       })
       .pipe(Effect.orDie);
+
+  const mintShortLivedTokens = (userId: string, record: EngineInstanceRecord) =>
+    Effect.forEach(
+      record.instances,
+      (inst) =>
+        mintShortLivedTokenForInstance(userId, inst).pipe(
+          Effect.map((minted) => [inst.modality, minted.token] as const),
+        ),
+      { concurrency: "unbounded" },
+    ).pipe(
+      Effect.map((pairs) => {
+        const result: Partial<Record<Modality, string>> = {};
+        for (const [mod, tok] of pairs) {
+          result[mod] = tok;
+        }
+        return result;
+      }),
+    );
 
   return {
     resolveSignedAssetUrl,
     getOwnedSession,
     getControllableSession,
     formatSession,
-    mintShortLivedToken,
+    mintShortLivedTokenForInstance,
+    mintShortLivedTokens,
   };
 });
 

@@ -89,8 +89,10 @@ class MetamorphSyncedPlaybackProcessor extends AudioWorkletProcessor {
       typeof blockTimeS === "number" && Number.isFinite(blockTimeS) && blockTimeS > 0.02
         ? blockTimeS
         : 0.4;
+    // Hold >1 full block of jitter cushion before un-priming (capped at 500ms for large blocks)
+    // so back-to-back chunked inference blocks do not immediately underrun.
     this.minPrimeSamples = Math.round(
-      sampleRate * Math.min(0.45, Math.max(0.10, safeBlockS * 0.85)),
+      sampleRate * Math.min(0.5, Math.max(0.16, safeBlockS * 1.15)),
     );
     this.maxPrimeSamples = Math.round(
       sampleRate * Math.min(1.5, Math.max(0.50, safeBlockS * 2.5)),
@@ -345,8 +347,12 @@ class MetamorphSyncedPlaybackProcessor extends AudioWorkletProcessor {
       this.maybeFinishPriming();
     }
 
-    // Smoothly slew playback rate per 128-sample render quantum.
-    this.currentRate += (this.targetRate - this.currentRate) * 0.12;
+    // Smoothly slew playback rate per 128-sample render quantum; snap cleanly to 1.0x when idle.
+    if (Math.abs(this.targetRate - 1.0) < 1e-5 && Math.abs(this.currentRate - 1.0) < 1e-4) {
+      this.currentRate = 1.0;
+    } else {
+      this.currentRate += (this.targetRate - this.currentRate) * 0.12;
+    }
 
     if (this.priming) {
       for (let i = 0; i < channel.length; i++) {
@@ -364,14 +370,34 @@ class MetamorphSyncedPlaybackProcessor extends AudioWorkletProcessor {
         this.lastOutputSample = 0;
       }
     } else {
+      const unityRate = this.currentRate === 1.0 && Math.abs(this.readFrac) < 1e-4;
+      if (unityRate) {
+        this.readFrac = 0;
+      }
       for (let i = 0; i < channel.length; i++) {
         let sample = 0;
-        if (this.available >= 2 || (this.available === 1 && this.readFrac === 0)) {
-          const idx0 = this.readPtr;
-          const idx1 = this.available >= 2 ? (this.readPtr + 1) % this.capacity : this.readPtr;
-          const s0 = this.ring[idx0];
-          const s1 = this.ring[idx1];
-          sample = s0 + (s1 - s0) * this.readFrac;
+        if (
+          (unityRate && this.available >= 1) ||
+          this.available >= 2 ||
+          (this.available === 1 && this.readFrac === 0)
+        ) {
+          if (unityRate) {
+            sample = this.ring[this.readPtr];
+            this.consumeHeadSamples(1);
+          } else {
+            const idx0 = this.readPtr;
+            const idx1 = this.available >= 2 ? (this.readPtr + 1) % this.capacity : this.readPtr;
+            const s0 = this.ring[idx0];
+            const s1 = this.ring[idx1];
+            sample = s0 + (s1 - s0) * this.readFrac;
+
+            this.readFrac += this.currentRate;
+            const intAdv = Math.floor(this.readFrac);
+            if (intAdv > 0) {
+              this.consumeHeadSamples(intAdv);
+              this.readFrac -= intAdv;
+            }
+          }
 
           if (this.fadeInRemaining > 0) {
             const gain = 1 - this.fadeInRemaining / this.edgeFadeSamples;
@@ -379,13 +405,6 @@ class MetamorphSyncedPlaybackProcessor extends AudioWorkletProcessor {
             this.fadeInRemaining--;
           }
           this.lastOutputSample = sample;
-
-          this.readFrac += this.currentRate;
-          const intAdv = Math.floor(this.readFrac);
-          if (intAdv > 0) {
-            this.consumeHeadSamples(intAdv);
-            this.readFrac -= intAdv;
-          }
         } else {
           if (!this.priming) {
             this.priming = true;

@@ -7,7 +7,7 @@ import { buildEngineEnv, resolveHardwareProfile } from "../src/sizing.ts";
 describe("Hardware sizing and engine env generation", () => {
   test("selects :voice target, >=8GB VRAM, and no fixed GPU name for voice-only profile", () => {
     const hw = resolveHardwareProfile({
-      modalities: ["voice"],
+      modality: "voice",
       quality: "standard",
       config: defaultOrchestratorConfig,
     });
@@ -21,45 +21,38 @@ describe("Hardware sizing and engine env generation", () => {
     assert.equal(hw.gpuName, undefined);
   });
 
-  test("selects :full target, RTX 5090, and >=60GB disk for video and dual-modality profiles", () => {
+  test("selects :video target, RTX 5090, and >=60GB disk for video profiles", () => {
     const videoStd = resolveHardwareProfile({
-      modalities: ["video"],
+      modality: "video",
       quality: "standard",
       config: defaultOrchestratorConfig,
     });
-    assert.equal(videoStd.imageTarget, "full");
+    assert.equal(videoStd.imageTarget, "video");
+    assert.equal(videoStd.image, "metamorph-engine:video");
     assert.equal(videoStd.minVramGb, 32);
     assert.equal(videoStd.diskGb, 60);
     assert.equal(videoStd.gpuName, "RTX 5090");
     assert.equal(videoStd.videoWidth, 840);
     assert.equal(videoStd.videoHeight, 480);
+    assert.equal(videoStd.enableVoice, false);
+    assert.equal(videoStd.enableVideo, true);
 
     const videoHigh = resolveHardwareProfile({
-      modalities: ["video"],
+      modality: "video",
       quality: "high",
       config: defaultOrchestratorConfig,
     });
+    assert.equal(videoHigh.imageTarget, "video");
     assert.equal(videoHigh.minVramGb, 48);
     assert.equal(videoHigh.diskGb, 60);
     assert.equal(videoHigh.gpuName, "RTX 5090");
     assert.equal(videoHigh.videoWidth, 1248);
     assert.equal(videoHigh.videoHeight, 720);
-
-    const dualStd = resolveHardwareProfile({
-      modalities: ["voice", "video"],
-      quality: "standard",
-      config: defaultOrchestratorConfig,
-    });
-    assert.equal(dualStd.imageTarget, "full");
-    assert.equal(dualStd.minVramGb, 48);
-    assert.equal(dualStd.diskGb, 60);
-    assert.equal(dualStd.enableVoice, true);
-    assert.equal(dualStd.enableVideo, true);
   });
 
-  test("populates JWKS-only ENGINE_* environment variables and compile cache URL", () => {
+  test("populates JWKS-only ENGINE_* environment variables and compile cache URL per modality", () => {
     const hw = resolveHardwareProfile({
-      modalities: ["voice", "video"],
+      modality: "video",
       quality: "high",
       config: {
         ...defaultOrchestratorConfig,
@@ -110,10 +103,12 @@ describe("Hardware sizing and engine env generation", () => {
     );
     assert.equal(env["ENGINE_LIFECYCLE_WEBHOOK_SECRET"], "sec-789");
     assert.equal(env["ENGINE_INITIAL_PROMPT"], "cyberpunk neon jacket");
+    assert.equal(env["ENGINE_INITIAL_REF_IMAGE_URL"], "https://cdn.example.com/img.png");
+    assert.equal(env["ENGINE_INITIAL_REF_AUDIO_URL"], undefined);
     assert.equal(env["HF_TOKEN"], "hf_test_token_123");
 
     const voiceOnlyHw = resolveHardwareProfile({
-      modalities: ["voice"],
+      modality: "voice",
       quality: "standard",
       config: defaultOrchestratorConfig,
     });
@@ -124,10 +119,17 @@ describe("Hardware sizing and engine env generation", () => {
       config: { ...defaultOrchestratorConfig, videoCompileMode: "default" },
       idleTimeoutS: 120,
       disconnectTimeoutS: 30,
+      initialPrompt: "ignored on voice",
+      initialRefImageUrl: "https://cdn.example.com/ignored.png",
+      initialRefAudioUrl: "https://cdn.example.com/voice.wav",
       compileCacheUrl: "https://s3.example.com/ignored.tar.zst",
     });
     assert.equal(voiceEnv["ENGINE_VIDEO_COMPILE_MODE"], undefined);
     assert.equal(voiceEnv["ENGINE_VIDEO_COMPILE_CACHE_URL"], undefined);
+    assert.equal(voiceEnv["ENGINE_VIDEO_WIDTH"], undefined);
+    assert.equal(voiceEnv["ENGINE_INITIAL_PROMPT"], undefined);
+    assert.equal(voiceEnv["ENGINE_INITIAL_REF_IMAGE_URL"], undefined);
+    assert.equal(voiceEnv["ENGINE_INITIAL_REF_AUDIO_URL"], "https://cdn.example.com/voice.wav");
     assert.equal(voiceEnv["HF_TOKEN"], undefined);
   });
 });

@@ -10,6 +10,7 @@ from metamorph_shared.protocol import (
     ProtocolError,
     Track,
     VideoCodec,
+    audio_codec_from_name,
     pack_frame,
     unpack_frame,
     video_codec_from_name,
@@ -75,6 +76,26 @@ def test_pack_unpack_audio_roundtrip() -> None:
     assert header.flags == FrameFlags.SPEECH_ACTIVE
     assert header.seq == 99
     assert header.pts_us == 500_000
+    assert bytes(view) == payload
+    assert audio_codec_from_name("pcm_s16le") == AudioCodec.PCM_S16LE
+    assert audio_codec_from_name("pcm_f32le") == AudioCodec.PCM_F32LE
+
+
+def test_pack_unpack_audio_f32le_roundtrip() -> None:
+    payload = b"\x00\x00\x80\x3f\x00\x00\x00\xbf"
+    wire = pack_frame(
+        Track.AUDIO,
+        AudioCodec.PCM_F32LE,
+        seq=100,
+        pts_us=600_000,
+        payload=payload,
+        flags=FrameFlags.NONE,
+    )
+    header, view = unpack_frame(wire)
+    assert header.track == Track.AUDIO
+    assert header.codec == AudioCodec.PCM_F32LE
+    assert header.seq == 100
+    assert header.pts_us == 600_000
     assert bytes(view) == payload
 
 

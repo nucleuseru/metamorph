@@ -9,6 +9,26 @@ import { Context, Effect, Layer, Ref } from "effect";
 
 import { ActiveSessionConflictError, StoreError } from "./errors.ts";
 
+export interface ModalityInstanceRecord {
+  readonly instanceId: string;
+  readonly modality: Modality;
+  readonly status: OrchestratedSessionStatus;
+  readonly provider: ProviderName;
+  readonly providerInstanceId: string;
+  readonly gpuType: string;
+  readonly image: string;
+  readonly httpUrl: string | null;
+  readonly wsUrl: string | null;
+  readonly tlsSupported: boolean;
+  readonly webhookSecret: string;
+  readonly hourlyRateUsd: number | null;
+  readonly failureReason: string | null;
+  readonly readyAt: Date | null;
+  readonly connectedAt: Date | null;
+  readonly disconnectedAt: Date | null;
+  readonly endedAt: Date | null;
+}
+
 export interface EngineInstanceRecord {
   readonly id: string;
   readonly userId: string;
@@ -40,6 +60,8 @@ export interface EngineInstanceRecord {
   readonly estimatedCostUsd: number;
   readonly createdAt: Date;
   readonly updatedAt: Date;
+  /** Per-modality engine instances backing this session (1 for single-modality, 2 for dual-modality). */
+  readonly instances: ReadonlyArray<ModalityInstanceRecord>;
 }
 
 export interface CreateInstanceRecord {
@@ -64,6 +86,7 @@ export interface CreateInstanceRecord {
   readonly initialPrompt: string | null;
   readonly refImageAssetId: string | null;
   readonly refAudioAssetId: string | null;
+  readonly instances: ReadonlyArray<ModalityInstanceRecord>;
 }
 
 export interface UpdateInstanceRecord {
@@ -78,6 +101,7 @@ export interface UpdateInstanceRecord {
   readonly endedAt?: Date | null | undefined;
   readonly activeSeconds?: number | undefined;
   readonly estimatedCostUsd?: number | undefined;
+  readonly instances?: ReadonlyArray<ModalityInstanceRecord> | undefined;
 }
 
 export interface InstanceStoreShape {
@@ -85,6 +109,9 @@ export interface InstanceStoreShape {
     record: CreateInstanceRecord,
   ) => Effect.Effect<EngineInstanceRecord, ActiveSessionConflictError | StoreError>;
   readonly getById: (id: string) => Effect.Effect<EngineInstanceRecord | null, StoreError>;
+  readonly getByEngineInstanceId: (
+    instanceId: string,
+  ) => Effect.Effect<EngineInstanceRecord | null, StoreError>;
   readonly findActiveByUserId: (
     userId: string,
   ) => Effect.Effect<EngineInstanceRecord | null, StoreError>;
@@ -148,6 +175,20 @@ export class InstanceStore extends Context.Service<InstanceStore, InstanceStoreS
       const getById: InstanceStoreShape["getById"] = (id) =>
         Ref.get(ref).pipe(Effect.map((map) => map.get(id) ?? null));
 
+      const getByEngineInstanceId: InstanceStoreShape["getByEngineInstanceId"] = (instanceId) =>
+        Ref.get(ref).pipe(
+          Effect.map((map) => {
+            const direct = map.get(instanceId);
+            if (direct) return direct;
+            for (const item of map.values()) {
+              if (item.instances.some((inst) => inst.instanceId === instanceId)) {
+                return item;
+              }
+            }
+            return null;
+          }),
+        );
+
       const findActiveByUserId: InstanceStoreShape["findActiveByUserId"] = (userId) =>
         Ref.get(ref).pipe(
           Effect.map((map) => {
@@ -201,6 +242,7 @@ export class InstanceStore extends Context.Service<InstanceStore, InstanceStoreS
             ...(patch.estimatedCostUsd !== undefined
               ? { estimatedCostUsd: patch.estimatedCostUsd }
               : {}),
+            ...(patch.instances !== undefined ? { instances: patch.instances } : {}),
             updatedAt: new Date(),
           };
           const next = new Map(map);
@@ -211,6 +253,7 @@ export class InstanceStore extends Context.Service<InstanceStore, InstanceStoreS
       return InstanceStore.of({
         create,
         getById,
+        getByEngineInstanceId,
         findActiveByUserId,
         listActive,
         listByUserId,

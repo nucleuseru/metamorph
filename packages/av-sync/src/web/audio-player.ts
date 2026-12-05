@@ -132,6 +132,7 @@ export class SyncedAudioPlayer {
   private recordDelayNode: DelayNode | null = null;
   private recordDest: MediaStreamAudioDestinationNode | null = null;
   private outputResampler: StreamingResampler | null = null;
+  private appliedRecordDelaySec = 0;
 
   private outputSampleRate = 22050;
   private blockTimeS = 0.4;
@@ -192,11 +193,15 @@ export class SyncedAudioPlayer {
     // Output 0: user speaker monitor
     node.connect(ctx.destination, 0);
 
-    // Output 1: recording tap delayed by hardware output latency to align with canvas capture
+    // Output 1: recording tap delayed by hardware output latency only when video is active.
+    // Avoids modulating the delay line on raw outputLatency jitter (which causes watery warble).
     const delayNode = ctx.createDelay(1.5);
     const outLatSec = this.readOutputLatencySeconds(ctx);
-    delayNode.delayTime.value = outLatSec;
     this.syncEngine.setAudioOutputLatencyMs(outLatSec * 1_000);
+    const initialTel = this.syncEngine.getTelemetry();
+    const initialDelaySec = initialTel.videoState === "active" ? outLatSec : 0;
+    delayNode.delayTime.value = initialDelaySec;
+    this.appliedRecordDelaySec = initialDelaySec;
 
     const dest = ctx.createMediaStreamDestination();
     node.connect(delayNode, 1);
@@ -283,9 +288,9 @@ export class SyncedAudioPlayer {
     await this.applySinkId(this.playbackCtx, deviceId, true);
     const outLatSec = this.readOutputLatencySeconds(this.playbackCtx);
     this.syncEngine.setAudioOutputLatencyMs(outLatSec * 1_000);
-    if (this.recordDelayNode) {
-      this.recordDelayNode.delayTime.setTargetAtTime(outLatSec, this.playbackCtx.currentTime, 0.05);
-    }
+    const tel = this.syncEngine.getTelemetry();
+    const targetDelaySec = tel.videoState === "active" ? tel.audioOutputLatencyMs / 1_000 : 0;
+    this.updateRecordDelay(targetDelaySec, true);
   }
 
   clear(): void {
@@ -321,6 +326,7 @@ export class SyncedAudioPlayer {
       this.workletUrl = null;
     }
     this.outputResampler = null;
+    this.appliedRecordDelaySec = 0;
   }
 
   private handleWorkletTelemetry(msg: WorkletTelemetryMessage): void {
@@ -328,13 +334,6 @@ export class SyncedAudioPlayer {
     if (this.playbackCtx) {
       const outLatSec = this.readOutputLatencySeconds(this.playbackCtx);
       this.syncEngine.setAudioOutputLatencyMs(outLatSec * 1_000);
-      if (this.recordDelayNode) {
-        this.recordDelayNode.delayTime.setTargetAtTime(
-          outLatSec,
-          this.playbackCtx.currentTime,
-          0.05,
-        );
-      }
     }
 
     this.syncEngine.updateAudioCursor({
@@ -347,7 +346,10 @@ export class SyncedAudioPlayer {
       reportedAtMs: nowMs,
     });
 
-    const { audioDirective } = this.syncEngine.tick(nowMs);
+    const { audioDirective, telemetry } = this.syncEngine.tick(nowMs);
+    const targetRecordDelaySec =
+      telemetry.videoState === "active" ? telemetry.audioOutputLatencyMs / 1_000 : 0;
+    this.updateRecordDelay(targetRecordDelaySec, false);
     if (this.playbackNode) {
       this.playbackNode.port.postMessage(
         {
@@ -373,6 +375,18 @@ export class SyncedAudioPlayer {
     if (typeof msg.rms === "number") {
       this.onOutputLevel?.(Math.min(1, msg.rms * 4));
     }
+  }
+
+  private updateRecordDelay(targetDelaySec: number, force: boolean): void {
+    if (!this.recordDelayNode || !this.playbackCtx) return;
+    const clamped = Math.max(0, Math.min(1.0, targetDelaySec));
+    // Only ramp when the smoothed output latency shifts materially (>= 25ms) or on device switch;
+    // updating DelayNode.delayTime on every 21ms telemetry tick introduces Doppler pitch warble.
+    if (!force && Math.abs(clamped - this.appliedRecordDelaySec) < 0.025) {
+      return;
+    }
+    this.appliedRecordDelaySec = clamped;
+    this.recordDelayNode.delayTime.setTargetAtTime(clamped, this.playbackCtx.currentTime, 0.25);
   }
 
   private readOutputLatencySeconds(ctx: AudioContext): number {

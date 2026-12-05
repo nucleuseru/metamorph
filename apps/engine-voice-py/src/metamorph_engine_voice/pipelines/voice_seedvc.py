@@ -880,7 +880,7 @@ class SeedVCVoicePipeline(VoicePipeline):
                 AudioChunkIn(
                     samples=dummy_blk,
                     sample_rate=sr,
-                    codec=AudioCodec.PCM_S16LE,
+                    codec=AudioCodec.PCM_F32LE,
                     seq=1,
                     pts_us=0,
                 )
@@ -924,7 +924,7 @@ class SeedVCVoicePipeline(VoicePipeline):
                 AudioChunkIn(
                     samples=dummy_blk,
                     sample_rate=sr,
-                    codec=AudioCodec.PCM_S16LE,
+                    codec=AudioCodec.PCM_F32LE,
                     seq=1,
                     pts_us=0,
                 )

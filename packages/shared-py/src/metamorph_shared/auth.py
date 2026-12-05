@@ -134,9 +134,9 @@ class JWTAuthenticator:
             raise AuthError(401, 4001, f"Invalid JWT: {exc}") from exc
 
     def _validate_modalities(self, raw_modalities: object) -> tuple[Modality, ...]:
-        enabled = set(self._settings.enabled_modalities)
+        engine_modality = self._settings.modality
         if raw_modalities is None:
-            return self._settings.enabled_modalities
+            return (engine_modality,)
         if not isinstance(raw_modalities, list) or not raw_modalities:
             raise AuthError(403, 4003, "JWT 'modalities' claim must be a non-empty list.")
 
@@ -145,11 +145,11 @@ class JWTAuthenticator:
             if item not in ("voice", "video"):
                 raise AuthError(403, 4003, f"Unsupported modality in JWT: {item!r}")
             modality: Modality = "voice" if item == "voice" else "video"
-            if modality not in enabled:
+            if modality != engine_modality:
                 raise AuthError(
                     403,
                     4003,
-                    f"Modality '{modality}' is not enabled on this instance.",
+                    f"Modality '{modality}' is not enabled on this '{engine_modality}' instance.",
                 )
             if modality not in validated:
                 validated.append(modality)

@@ -145,12 +145,7 @@ export interface AudioPlayoutDirective {
  */
 export function toSharedSyncTelemetry(telemetry: AVSyncTelemetry): SyncTelemetry {
   return {
-    sync_active: telemetry.syncActive,
     video_latency_ms: telemetry.videoLatencyMs,
     audio_latency_ms: telemetry.audioLatencyMs,
-    target_latency_ms: telemetry.targetDelayMs,
-    offset_ms: telemetry.avOffsetMs,
-    audio_hold_ms: telemetry.audioHoldMs,
-    video_hold_ms: telemetry.videoHoldMs,
   };
 }

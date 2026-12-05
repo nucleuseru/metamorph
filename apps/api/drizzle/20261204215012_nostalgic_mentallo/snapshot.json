@@ -1,0 +1,37 @@
+{
+  "type": "diff",
+  "version": "10",
+  "dialect": "postgres",
+  "id": "de33d0de-244c-4303-97fe-b36862ca1359",
+  "prevIds": ["e2ce94ae-d98d-4025-bd27-b97f026deab5"],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": ["column", "public", "engine_session", "instances"],
+      "writes": [
+        "s|col|public.engine_session.instances",
+        "n|col|public.engine_session.instances",
+        "e|col|public.engine_session.instances"
+      ],
+      "reads": ["n|tbl|public.engine_session", "n|sch|public"]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "engine_session",
+        "name": "instances",
+        "type": "jsonb",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "'[]'",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

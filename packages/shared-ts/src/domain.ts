@@ -1,11 +1,16 @@
 import { Schema } from "effect";
 
-import { EngineConfigUpdateResponse } from "./engine-schemas.ts";
+import {
+  BootstrapStatus,
+  EngineConfigUpdateResponse,
+  Modality,
+  SyncTelemetry,
+} from "./engine-schemas.ts";
 
 export const QualityTier = Schema.Literals(["standard", "high"]);
 export type QualityTier = typeof QualityTier.Type;
 
-export const ProviderName = Schema.Literals(["runpod", "vastai", "local"]);
+export const ProviderName = Schema.Literals(["vastai", "local"]);
 export type ProviderName = typeof ProviderName.Type;
 
 export const OrchestratedSessionStatus = Schema.Literals([
@@ -23,7 +28,7 @@ export type OrchestratedSessionStatus = typeof OrchestratedSessionStatus.Type;
 export const AssetKind = Schema.Literals(["ref_image", "ref_audio"]);
 export type AssetKind = typeof AssetKind.Type;
 
-export const SessionConnectionMode = Schema.Literals(["direct", "relay"]);
+export const SessionConnectionMode = Schema.Literals(["relay"]);
 export type SessionConnectionMode = typeof SessionConnectionMode.Type;
 
 export const SessionStatusEvent = Schema.Struct({
@@ -80,6 +85,20 @@ export const SessionEvent = Schema.Union([
   SessionFailedEvent,
 ]);
 export type SessionEvent = typeof SessionEvent.Type;
+
+export const SessionEngineStatusResponse = Schema.Struct({
+  instance_id: Schema.String,
+  user_id: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  lifecycle_state: Schema.String,
+  enabled_modalities: Schema.Array(Modality),
+  connected: Schema.Boolean,
+  active_session_id: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  disconnect_countdown_s: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  idle_countdown_s: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  assets: BootstrapStatus,
+  sync: SyncTelemetry,
+});
+export type SessionEngineStatusResponse = typeof SessionEngineStatusResponse.Type;
 
 export const TERMINAL_SESSION_STATUSES: ReadonlySet<OrchestratedSessionStatus> = new Set([
   "stopped",

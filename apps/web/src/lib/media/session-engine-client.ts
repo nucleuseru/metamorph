@@ -16,6 +16,7 @@ import {
   type AudioStartConfig,
   type BootstrapStatus,
   type EngineWsClientMessage,
+  type Modality,
   type VideoCodecName,
   type VideoStartConfig,
 } from "@metamorph/shared";
@@ -23,6 +24,7 @@ import {
 import {
   mintSessionToken,
   type ExtendedEngineWsServerMessage,
+  type SessionConnectionInfo,
   type SessionDetail,
 } from "@/lib/api-client";
 
@@ -38,13 +40,7 @@ export type EngineStreamPhase =
   | "reconnecting"
   | "error";
 
-export type VideoActivityState =
-  | "editing"
-  | "waiting_face"
-  | "no_person"
-  | "pe_running"
-  | "session_reset"
-  | null;
+export type VideoActivityState = "editing" | "session_reset" | null;
 
 export interface RealtimeTelemetry {
   readonly syncActive: boolean;
@@ -77,9 +73,8 @@ export interface RealtimeTelemetry {
 
 export interface RealtimeSessionCallbacks {
   onPhaseChange?: (phase: EngineStreamPhase) => void;
-  onConnectionModeChange?: (mode: "direct" | "relay") => void;
+  onConnectionModeChange?: (mode: "relay") => void;
   onVideoActivityChange?: (activity: VideoActivityState, reason?: string | null) => void;
-  onPromptEnhanced?: (enhancedPrompt: string) => void;
   onDroppedFrame?: () => void;
   onTelemetry?: (telemetry: RealtimeTelemetry) => void;
   onBootstrapUpdate?: (assets: BootstrapStatus) => void;
@@ -90,29 +85,63 @@ export interface RealtimeSessionCallbacks {
   onStopped?: (reason?: string) => void;
 }
 
+interface ModalitySocketState {
+  readonly modality: Modality;
+  ws: WebSocket | null;
+  phase: EngineStreamPhase;
+  hasSentInitialStart: boolean;
+  hasAuthenticatedOnce: boolean;
+  initialConnectAttempts: number;
+  reconnectAttempts: number;
+  pingTimer: number | null;
+  refreshTimer: number | null;
+  reconnectTimer: number | null;
+  rttMs: number | null;
+}
+
 const INITIAL_CONNECT_BACKOFF_MS = [1_500, 2_500, 4_000, 5_000, 6_000, 6_000] as const;
 const RECONNECT_BACKOFF_MS = [1_000, 2_000, 4_000, 6_000] as const;
-const DIRECT_OPEN_TIMEOUT_MS = 6_000;
 const TELEMETRY_INTERVAL_MS = 250;
 
+function makeSocketState(modality: Modality): ModalitySocketState {
+  return {
+    modality,
+    ws: null,
+    phase: "disconnected",
+    hasSentInitialStart: false,
+    hasAuthenticatedOnce: false,
+    initialConnectAttempts: 0,
+    reconnectAttempts: 0,
+    pingTimer: null,
+    refreshTimer: null,
+    reconnectTimer: null,
+    rttMs: null,
+  };
+}
+
 export class RealtimeSessionClient {
-  private ws: WebSocket | null = null;
+  private readonly activeModalities: ReadonlyArray<Modality>;
+  private readonly sockets = new Map<Modality, ModalitySocketState>();
   private audioPipeline: AudioPipeline | null = null;
   private videoPipeline: VideoPipeline | null = null;
+  private audioBlockTimeMs = 400;
   private readonly syncEngine: AVSyncEngine<Uint8Array> = makeAVSyncEngine<Uint8Array>();
-  private pingTimer: number | null = null;
   private telemetryTimer: number | null = null;
-  private refreshTimer: number | null = null;
-  private reconnectTimer: number | null = null;
-  private connectTimeoutTimer: number | null = null;
   private videoSeq = 0;
   private audioSeq = 0;
-  private rttMs: number | null = null;
   private latestFrames = {
     inVideo: 0,
     outVideo: 0,
     inAudio: 0,
     outAudio: 0,
+  };
+  private bootstrapAssets: BootstrapStatus = {
+    has_prompt: false,
+    prompt_preview: null,
+    has_ref_image: false,
+    has_ref_audio: false,
+    voice_ready: false,
+    video_ready: false,
   };
   private session: SessionDetail;
   private callbacks: RealtimeSessionCallbacks;
@@ -133,17 +162,20 @@ export class RealtimeSessionClient {
     audio?: AudioStartConfig | null;
   } = {};
 
-  private hasSentInitialStart = false;
-  private hasAuthenticatedOnce = false;
-  private triedRelayFallback = false;
   private intentionalStop = false;
-  private initialConnectAttempts = 0;
-  private reconnectAttempts = 0;
-  private activeConnectionMode: "direct" | "relay" = "relay";
+  private lastEmittedPhase: EngineStreamPhase = "disconnected";
 
   constructor(session: SessionDetail, callbacks: RealtimeSessionCallbacks) {
     this.session = session;
     this.callbacks = callbacks;
+    const unique: Array<Modality> = [];
+    for (const m of session.modalities) {
+      if (!unique.includes(m)) unique.push(m);
+    }
+    this.activeModalities = unique.length > 0 ? unique : ["video"];
+    for (const m of this.activeModalities) {
+      this.sockets.set(m, makeSocketState(m));
+    }
   }
 
   async connect(options: {
@@ -176,78 +208,101 @@ export class RealtimeSessionClient {
     this.initialOverrides = options.initialOverrides ?? {};
 
     this.intentionalStop = false;
-    this.triedRelayFallback = false;
-    this.hasAuthenticatedOnce = false;
-    this.initialConnectAttempts = 0;
-    this.reconnectAttempts = 0;
+    for (const state of this.sockets.values()) {
+      state.hasAuthenticatedOnce = false;
+      state.initialConnectAttempts = 0;
+      state.reconnectAttempts = 0;
+      state.phase = "connecting";
+    }
+    this.emitAggregatePhase();
 
-    await this.openSocket({ preferDirect: true, isReconnect: false });
+    await Promise.all(
+      this.activeModalities.map((modality) => this.openSocket(modality, { isReconnect: false })),
+    );
+  }
+
+  private getConnectionInfo(modality: Modality): SessionConnectionInfo {
+    return this.session.connections?.[modality] ?? this.session.connection;
+  }
+
+  private emitAggregatePhase(): void {
+    const phases = [...this.sockets.values()].map((s) => s.phase);
+    let next: EngineStreamPhase = "disconnected";
+    if (phases.includes("error")) next = "error";
+    else if (phases.every((p) => p === "streaming")) next = "streaming";
+    else if (phases.includes("reconnecting")) next = "reconnecting";
+    else if (phases.includes("starting")) next = "starting";
+    else if (phases.includes("authenticating")) next = "authenticating";
+    else if (phases.includes("connecting")) next = "connecting";
+
+    if (next !== this.lastEmittedPhase) {
+      this.lastEmittedPhase = next;
+      this.callbacks.onPhaseChange?.(next);
+    }
+  }
+
+  private failSession(message: string, stopReason: string): void {
+    if (this.intentionalStop) return;
+    this.intentionalStop = true;
+    this.closeAllSocketsAndPipelines();
+    this.lastEmittedPhase = "error";
+    this.callbacks.onError?.(message);
+    this.callbacks.onPhaseChange?.("error");
+    this.callbacks.onStopped?.(stopReason);
   }
 
   private handleAsyncOpenFailure(err: unknown): void {
-    if (this.intentionalStop) return;
-    this.callbacks.onError?.(
+    this.failSession(
       err instanceof Error ? err.message : "Could not connect to your live studio.",
+      "connect_failed",
     );
-    this.callbacks.onPhaseChange?.("error");
-    this.callbacks.onStopped?.("connect_failed");
   }
 
-  private async openSocket(opts: { preferDirect: boolean; isReconnect: boolean }): Promise<void> {
+  private async openSocket(modality: Modality, opts: { isReconnect: boolean }): Promise<void> {
     if (this.intentionalStop) return;
-    this.callbacks.onPhaseChange?.(opts.isReconnect ? "reconnecting" : "connecting");
+    const state = this.sockets.get(modality);
+    if (!state) return;
 
-    let token = !opts.isReconnect ? this.session.connection.token : null;
-    let tokenExpiresAt = !opts.isReconnect ? this.session.connection.tokenExpiresAt : null;
+    state.phase = opts.isReconnect ? "reconnecting" : "connecting";
+    this.emitAggregatePhase();
+
+    const conn = this.getConnectionInfo(modality);
+    let token = !opts.isReconnect ? conn.token : null;
+    let tokenExpiresAt = !opts.isReconnect ? conn.tokenExpiresAt : null;
     const expiresAtMs = tokenExpiresAt ? Date.parse(tokenExpiresAt) : Number.NaN;
     const tokenNearExpiry = Number.isNaN(expiresAtMs) || expiresAtMs - Date.now() < 60_000;
     if (!token || tokenNearExpiry) {
-      const minted = await mintSessionToken(this.session.id);
-      token = minted.token;
-      tokenExpiresAt = minted.expiresAt;
+      try {
+        const minted = await mintSessionToken(this.session.id, { modalities: [modality] });
+        token = minted.token;
+        tokenExpiresAt = minted.expiresAt;
+      } catch (err) {
+        if (this.intentionalStop) return;
+        throw err;
+      }
     }
 
     if (this.intentionalStop) return;
 
-    const { url, mode } = this.resolveWsUrl(token, opts.preferDirect);
-    this.activeConnectionMode = mode;
-    this.callbacks.onConnectionModeChange?.(mode);
+    const url = this.resolveRelayWsUrl(conn, token);
+    this.callbacks.onConnectionModeChange?.("relay");
 
-    this.hasSentInitialStart = false;
-    let receivedAuthOkOnThisSocket = false;
-    let didFallback = false;
+    state.hasSentInitialStart = false;
 
     const ws = new WebSocket(url);
     ws.binaryType = "arraybuffer";
-    this.ws = ws;
-
-    if (mode === "direct") {
-      this.clearConnectTimeout();
-      this.connectTimeoutTimer = window.setTimeout(() => {
-        if (!receivedAuthOkOnThisSocket && !this.intentionalStop && !this.triedRelayFallback) {
-          didFallback = true;
-          this.triedRelayFallback = true;
-          try {
-            ws.close(4000, "Direct WS timeout; falling back to relay");
-          } catch {
-            // ignore
-          }
-          void this.openSocket({ preferDirect: false, isReconnect: opts.isReconnect }).catch(
-            (err) => this.handleAsyncOpenFailure(err),
-          );
-        }
-      }, DIRECT_OPEN_TIMEOUT_MS);
-    }
+    state.ws = ws;
 
     ws.addEventListener("open", () => {
-      if (this.ws !== ws) return;
-      this.callbacks.onPhaseChange?.("authenticating");
-      this.sendJson({ type: "auth", token });
-      this.scheduleTokenRefresh(tokenExpiresAt);
+      if (state.ws !== ws) return;
+      state.phase = "authenticating";
+      this.emitAggregatePhase();
+      this.sendJson(state, { type: "auth", token });
+      this.scheduleTokenRefresh(state, tokenExpiresAt);
     });
 
     ws.addEventListener("message", (event) => {
-      if (this.ws !== ws) return;
+      if (state.ws !== ws) return;
       if (typeof event.data === "string") {
         let parsed: ExtendedEngineWsServerMessage | null = null;
         try {
@@ -256,150 +311,128 @@ export class RealtimeSessionClient {
           return;
         }
         if (parsed.type === "auth_ok") {
-          receivedAuthOkOnThisSocket = true;
-          this.hasAuthenticatedOnce = true;
-          this.initialConnectAttempts = 0;
-          this.reconnectAttempts = 0;
-          this.clearConnectTimeout();
+          state.hasAuthenticatedOnce = true;
+          state.initialConnectAttempts = 0;
+          state.reconnectAttempts = 0;
         }
-        this.handleTextMessage(parsed);
+        this.handleTextMessage(state, parsed);
       } else if (event.data instanceof ArrayBuffer) {
         this.handleBinaryMessage(new Uint8Array(event.data));
       }
     });
 
     ws.addEventListener("error", () => {
-      if (this.ws !== ws || didFallback || this.intentionalStop) return;
-      const canFallbackToRelay =
-        !receivedAuthOkOnThisSocket && mode === "direct" && !this.triedRelayFallback;
-      const canRetry = !this.hasAuthenticatedOnce
-        ? this.initialConnectAttempts < INITIAL_CONNECT_BACKOFF_MS.length
-        : this.reconnectAttempts < RECONNECT_BACKOFF_MS.length;
-      if (canFallbackToRelay || canRetry) {
-        return; // let close handler execute relay fallback or backoff retry
+      if (state.ws !== ws || this.intentionalStop) return;
+      const canRetry = !state.hasAuthenticatedOnce
+        ? state.initialConnectAttempts < INITIAL_CONNECT_BACKOFF_MS.length
+        : state.reconnectAttempts < RECONNECT_BACKOFF_MS.length;
+      if (canRetry) {
+        return; // let close handler execute backoff retry
       }
-      this.callbacks.onError?.("WebSocket connection error.");
+      this.callbacks.onError?.(`WebSocket connection error (${modality}).`);
     });
 
     ws.addEventListener("close", (ev) => {
-      if (this.ws !== ws) return;
-      this.clearConnectTimeout();
-      this.teardownPipelines();
-      this.ws = null;
+      if (state.ws !== ws) return;
+      this.clearSocketTimers(state);
+      this.teardownModalityPipeline(modality);
+      state.ws = null;
 
-      if (this.intentionalStop || didFallback) {
+      if (this.intentionalStop) {
         return;
       }
 
       if (ev.code === 4009) {
-        this.callbacks.onError?.("Session superseded by another connection.");
-        this.callbacks.onPhaseChange?.("error");
-        this.callbacks.onStopped?.("superseded");
+        this.failSession("Session superseded by another connection.", "superseded");
         return;
       }
 
       if (ev.code === 4001 || ev.code === 4003) {
-        this.callbacks.onError?.(ev.reason || "Session authentication rejected.");
-        this.callbacks.onPhaseChange?.("error");
-        this.callbacks.onStopped?.("auth_failed");
+        this.failSession(ev.reason || "Session authentication rejected.", "auth_failed");
         return;
       }
 
-      // Direct WS failed before handshake -> immediate transparent relay fallback
-      if (!receivedAuthOkOnThisSocket && mode === "direct" && !this.triedRelayFallback) {
-        this.triedRelayFallback = true;
-        void this.openSocket({ preferDirect: false, isReconnect: opts.isReconnect }).catch((err) =>
-          this.handleAsyncOpenFailure(err),
-        );
-        return;
-      }
-
-      // Transient failure before initial handshake (e.g. cloud proxy still propagating) -> retry
-      if (!this.hasAuthenticatedOnce) {
-        if (this.initialConnectAttempts < INITIAL_CONNECT_BACKOFF_MS.length) {
-          const delayMs = INITIAL_CONNECT_BACKOFF_MS[this.initialConnectAttempts] ?? 6_000;
-          this.initialConnectAttempts++;
-          this.triedRelayFallback = false;
-          this.callbacks.onPhaseChange?.("connecting");
-          this.reconnectTimer = window.setTimeout(() => {
-            this.reconnectTimer = null;
-            void this.openSocket({ preferDirect: true, isReconnect: false }).catch((err) =>
+      // Transient failure before initial handshake -> retry
+      if (!state.hasAuthenticatedOnce) {
+        if (state.initialConnectAttempts < INITIAL_CONNECT_BACKOFF_MS.length) {
+          const delayMs = INITIAL_CONNECT_BACKOFF_MS[state.initialConnectAttempts] ?? 6_000;
+          state.initialConnectAttempts++;
+          state.phase = "connecting";
+          this.emitAggregatePhase();
+          state.reconnectTimer = window.setTimeout(() => {
+            state.reconnectTimer = null;
+            void this.openSocket(modality, { isReconnect: false }).catch((err) =>
               this.handleAsyncOpenFailure(err),
             );
           }, delayMs);
           return;
         }
 
-        this.callbacks.onError?.("Could not connect to your live studio. Please try again.");
-        this.callbacks.onPhaseChange?.("error");
-        this.callbacks.onStopped?.("connect_failed");
+        this.failSession(
+          "Could not connect to your live studio. Please try again.",
+          "connect_failed",
+        );
         return;
       }
 
       // Unexpected drop after establishing a session -> attempt disconnect_grace reconnect
-      if (this.reconnectAttempts < RECONNECT_BACKOFF_MS.length) {
-        const delayMs = RECONNECT_BACKOFF_MS[this.reconnectAttempts] ?? 6_000;
-        this.reconnectAttempts++;
-        this.callbacks.onPhaseChange?.("reconnecting");
-        this.reconnectTimer = window.setTimeout(() => {
-          this.reconnectTimer = null;
-          void this.openSocket({
-            preferDirect: !this.triedRelayFallback,
-            isReconnect: true,
-          }).catch((err) => this.handleAsyncOpenFailure(err));
+      if (state.reconnectAttempts < RECONNECT_BACKOFF_MS.length) {
+        const delayMs = RECONNECT_BACKOFF_MS[state.reconnectAttempts] ?? 6_000;
+        state.reconnectAttempts++;
+        state.phase = "reconnecting";
+        this.emitAggregatePhase();
+        state.reconnectTimer = window.setTimeout(() => {
+          state.reconnectTimer = null;
+          void this.openSocket(modality, { isReconnect: true }).catch((err) =>
+            this.handleAsyncOpenFailure(err),
+          );
         }, delayMs);
         return;
       }
 
-      this.callbacks.onError?.("Your live connection was interrupted. Please try again.");
-      this.callbacks.onPhaseChange?.("error");
-      this.callbacks.onStopped?.("reconnect_failed");
+      this.failSession(
+        "Your live connection was interrupted. Please try again.",
+        "reconnect_failed",
+      );
     });
   }
 
-  private clearConnectTimeout(): void {
-    if (this.connectTimeoutTimer !== null) {
-      window.clearTimeout(this.connectTimeoutTimer);
-      this.connectTimeoutTimer = null;
+  private clearSocketTimers(state: ModalitySocketState): void {
+    if (state.pingTimer !== null) {
+      window.clearInterval(state.pingTimer);
+      state.pingTimer = null;
+    }
+    if (state.refreshTimer !== null) {
+      window.clearTimeout(state.refreshTimer);
+      state.refreshTimer = null;
+    }
+    if (state.reconnectTimer !== null) {
+      window.clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = null;
     }
   }
 
-  private resolveWsUrl(
-    token: string,
-    preferDirect: boolean,
-  ): { url: string; mode: "direct" | "relay" } {
-    const conn = this.session.connection;
-    const isHttps = typeof window !== "undefined" && window.location.protocol === "https:";
-    const canUseDirect =
-      preferDirect &&
-      conn.mode === "direct" &&
-      Boolean(conn.directWsUrl) &&
-      (!isHttps || conn.tlsSupported || Boolean(conn.directWsUrl?.startsWith("wss://")));
-
-    if (canUseDirect && conn.directWsUrl) {
-      return { url: conn.directWsUrl, mode: "direct" };
-    }
-
+  private resolveRelayWsUrl(conn: SessionConnectionInfo, token: string): string {
     const sep = conn.relayWsUrl.includes("?") ? "&" : "?";
-    return {
-      url: `${conn.relayWsUrl}${sep}token=${encodeURIComponent(token)}`,
-      mode: "relay",
-    };
+    return `${conn.relayWsUrl}${sep}token=${encodeURIComponent(token)}`;
   }
 
-  private scheduleTokenRefresh(expiresAtIso: string | null): void {
-    if (this.refreshTimer !== null) {
-      window.clearTimeout(this.refreshTimer);
-      this.refreshTimer = null;
+  private scheduleTokenRefresh(state: ModalitySocketState, expiresAtIso: string | null): void {
+    if (state.refreshTimer !== null) {
+      window.clearTimeout(state.refreshTimer);
+      state.refreshTimer = null;
     }
     const expiresMs = expiresAtIso ? Date.parse(expiresAtIso) : Date.now() + 15 * 60_000;
     const delayMs = Math.max(30_000, expiresMs - Date.now() - 120_000);
-    this.refreshTimer = window.setTimeout(async () => {
+    state.refreshTimer = window.setTimeout(async () => {
+      if (this.intentionalStop) return;
       try {
-        const minted = await mintSessionToken(this.session.id);
-        this.sendJson({ type: "auth_refresh", token: minted.token });
-        this.scheduleTokenRefresh(minted.expiresAt);
+        const minted = await mintSessionToken(this.session.id, { modalities: [state.modality] });
+        if (this.intentionalStop) return;
+        this.sendJson(state, { type: "auth_refresh", token: minted.token });
+        this.scheduleTokenRefresh(state, minted.expiresAt);
       } catch (err) {
+        if (this.intentionalStop) return;
         this.callbacks.onError?.(
           err instanceof Error ? err.message : "Failed to refresh session token.",
         );
@@ -407,134 +440,131 @@ export class RealtimeSessionClient {
     }, delayMs);
   }
 
-  private sendJson(msg: EngineWsClientMessage): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(msg));
+  private sendJson(state: ModalitySocketState, msg: EngineWsClientMessage): void {
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      state.ws.send(JSON.stringify(msg));
     }
   }
 
-  private handleTextMessage(msg: ExtendedEngineWsServerMessage): void {
+  private mergeAndEmitBootstrap(modality: Modality, assets: BootstrapStatus): void {
+    if (modality === "video") {
+      this.bootstrapAssets = {
+        ...this.bootstrapAssets,
+        has_prompt: assets.has_prompt,
+        prompt_preview: assets.prompt_preview ?? null,
+        has_ref_image: assets.has_ref_image,
+        video_ready: assets.video_ready,
+      };
+    } else {
+      this.bootstrapAssets = {
+        ...this.bootstrapAssets,
+        has_ref_audio: assets.has_ref_audio,
+        voice_ready: assets.voice_ready,
+      };
+    }
+    this.callbacks.onBootstrapUpdate?.(this.bootstrapAssets);
+  }
+
+  private handleTextMessage(state: ModalitySocketState, msg: ExtendedEngineWsServerMessage): void {
     switch (msg.type) {
       case "auth_ok": {
-        this.callbacks.onBootstrapUpdate?.(msg.assets);
+        this.mergeAndEmitBootstrap(state.modality, msg.assets);
         // Critical fix: auth_refresh also replies with auth_ok; never re-send start if already sent!
-        if (this.hasSentInitialStart) {
+        if (state.hasSentInitialStart) {
           return;
         }
-        this.hasSentInitialStart = true;
-        this.callbacks.onPhaseChange?.("starting");
-        const hasVideo = this.session.modalities.includes("video");
-        const hasVoice = this.session.modalities.includes("voice");
+        state.hasSentInitialStart = true;
+        state.phase = "starting";
+        this.emitAggregatePhase();
 
-        const refImageUrl = hasVideo
-          ? (this.initialOverrides.ref_image_url ??
+        if (state.modality === "video") {
+          const refImageUrl =
+            this.initialOverrides.ref_image_url ??
             (!msg.assets.has_ref_image ? this.session.initialConfig.refImageUrl : null) ??
-            undefined)
-          : undefined;
-        const refAudioUrl = hasVoice
-          ? (this.initialOverrides.ref_audio_url ??
-            (!msg.assets.has_ref_audio ? this.session.initialConfig.refAudioUrl : null) ??
-            undefined)
-          : undefined;
-        const prompt = hasVideo
-          ? (this.initialOverrides.prompt ??
+            undefined;
+          const prompt =
+            this.initialOverrides.prompt ??
             (!msg.assets.has_prompt ? this.session.initialConfig.prompt : null) ??
-            undefined)
-          : undefined;
+            undefined;
 
-        this.sendJson({
-          type: "start",
-          session_id: this.session.id,
-          ...(prompt !== undefined ? { prompt } : {}),
-          ...(refImageUrl !== undefined ? { ref_image_url: refImageUrl } : {}),
-          ...(refAudioUrl !== undefined ? { ref_audio_url: refAudioUrl } : {}),
-          video: hasVideo
-            ? {
-                enabled: true,
-                input_codec: this.preferredVideoCodec,
-                output_codec: this.preferredVideoCodec,
-                ...this.session.initialConfig.video,
-                ...this.initialOverrides.video,
-              }
-            : { enabled: false },
-          audio: hasVoice
-            ? {
-                enabled: true,
-                input_codec: "pcm_s16le",
-                output_codec: "pcm_s16le",
-                ...this.session.initialConfig.audio,
-                ...this.initialOverrides.audio,
-              }
-            : { enabled: false },
-        });
+          this.sendJson(state, {
+            type: "start",
+            session_id: this.session.id,
+            ...(prompt !== undefined ? { prompt } : {}),
+            ...(refImageUrl !== undefined ? { ref_image_url: refImageUrl } : {}),
+            video: {
+              enabled: true,
+              input_codec: this.preferredVideoCodec,
+              output_codec: this.preferredVideoCodec,
+              ...this.session.initialConfig.video,
+              ...this.initialOverrides.video,
+            },
+          });
+        } else {
+          const refAudioUrl =
+            this.initialOverrides.ref_audio_url ??
+            (!msg.assets.has_ref_audio ? this.session.initialConfig.refAudioUrl : null) ??
+            undefined;
+
+          this.sendJson(state, {
+            type: "start",
+            session_id: this.session.id,
+            ...(refAudioUrl !== undefined ? { ref_audio_url: refAudioUrl } : {}),
+            audio: {
+              enabled: true,
+              input_codec: "pcm_f32le",
+              output_codec: "pcm_f32le",
+              ...this.session.initialConfig.audio,
+              ...this.initialOverrides.audio,
+            },
+          });
+        }
         break;
       }
 
       case "started": {
-        this.callbacks.onBootstrapUpdate?.(msg.assets);
-        this.callbacks.onPhaseChange?.("streaming");
-        void this.startMediaPipelines(msg).catch((err: unknown) => {
+        this.mergeAndEmitBootstrap(state.modality, msg.assets);
+        state.phase = "streaming";
+        this.emitAggregatePhase();
+        void this.startModalityPipeline(state, msg).catch((err: unknown) => {
           if (this.intentionalStop) return;
           this.callbacks.onError?.(
             err instanceof Error ? err.message : "Failed to start camera or microphone.",
           );
-          this.callbacks.onPhaseChange?.("error");
+          state.phase = "error";
+          this.emitAggregatePhase();
         });
-        this.startPingLoop();
+        this.startPingLoop(state);
         break;
       }
 
       case "config_updated": {
-        this.callbacks.onBootstrapUpdate?.(msg.assets);
+        this.mergeAndEmitBootstrap(state.modality, msg.assets);
         break;
       }
 
       case "pong": {
         if (typeof msg.t === "number") {
-          this.rttMs = Math.max(0, Math.round(performance.now() - msg.t));
+          state.rttMs = Math.max(0, Math.round(performance.now() - msg.t));
         }
         break;
       }
 
       case "sync_stats": {
-        this.latestFrames = {
-          inVideo: msg.frames_in_video,
-          outVideo: msg.frames_out_video,
-          inAudio: msg.frames_in_audio,
-          outAudio: msg.frames_out_audio,
-        };
+        if (state.modality === "video") {
+          this.latestFrames.inVideo = msg.frames_in_video;
+          this.latestFrames.outVideo = msg.frames_out_video;
+        } else {
+          this.latestFrames.inAudio = msg.frames_in_audio;
+          this.latestFrames.outAudio = msg.frames_out_audio;
+        }
         this.emitTelemetry();
-        break;
-      }
-
-      case "waiting_face": {
-        this.syncEngine.setTrackPaused(Track.VIDEO, true);
-        this.callbacks.onVideoActivityChange?.("waiting_face", msg.reason);
-        break;
-      }
-
-      case "no_person": {
-        this.syncEngine.setTrackPaused(Track.VIDEO, true);
-        this.callbacks.onVideoActivityChange?.("no_person", msg.reason);
         break;
       }
 
       case "editing": {
         this.syncEngine.setTrackPaused(Track.VIDEO, this.camPaused);
         this.callbacks.onVideoActivityChange?.("editing", msg.reason);
-        break;
-      }
-
-      case "pe_running": {
-        this.syncEngine.setTrackPaused(Track.VIDEO, true);
-        this.callbacks.onVideoActivityChange?.("pe_running", msg.reason);
-        break;
-      }
-
-      case "prompt_enhanced": {
-        if (msg.enhanced_prompt) {
-          this.callbacks.onPromptEnhanced?.(msg.enhanced_prompt);
-        }
         break;
       }
 
@@ -551,43 +581,36 @@ export class RealtimeSessionClient {
       }
 
       case "session_superseded": {
-        this.callbacks.onError?.(msg.message);
+        if (!this.intentionalStop) {
+          this.callbacks.onError?.(msg.message);
+        }
         break;
       }
 
       case "stopped": {
         this.intentionalStop = true;
-        this.teardownPipelines();
+        this.closeAllSocketsAndPipelines();
+        this.lastEmittedPhase = "disconnected";
         this.callbacks.onPhaseChange?.("disconnected");
         this.callbacks.onStopped?.("Session stopped");
         break;
       }
 
       case "error": {
-        this.callbacks.onError?.(msg.message);
+        if (!this.intentionalStop) {
+          this.callbacks.onError?.(msg.message);
+        }
         break;
       }
     }
   }
 
-  private async startMediaPipelines(
-    started: Extract<ExtendedEngineWsServerMessage, { type: "started" }>,
-  ): Promise<void> {
-    this.teardownPipelines();
-
-    const videoEnabled =
-      started.video_active &&
-      Boolean(started.video_config) &&
-      Boolean(this.videoEl) &&
-      Boolean(this.renderCanvas);
-    const audioEnabled = started.voice_active && Boolean(started.audio_config);
-    const audioBlockTimeMs = started.audio_config ? started.audio_config.block_time_s * 1_000 : 400;
-
+  private reconfigureSyncTracks(): void {
     this.syncEngine.setManualOffsetMs(this.manualAvOffsetMs);
     this.syncEngine.configureTracks({
-      videoEnabled,
-      audioEnabled,
-      audioBlockTimeMs,
+      videoEnabled: Boolean(this.videoPipeline),
+      audioEnabled: Boolean(this.audioPipeline),
+      audioBlockTimeMs: this.audioBlockTimeMs,
     });
     if (this.camPaused) {
       this.syncEngine.setTrackPaused(Track.VIDEO, true);
@@ -595,84 +618,108 @@ export class RealtimeSessionClient {
     if (this.micMuted) {
       this.syncEngine.setTrackPaused(Track.AUDIO, true);
     }
+  }
 
-    if (videoEnabled && started.video_config && this.videoEl && this.renderCanvas) {
-      const vCfg = started.video_config;
-      const requestedQuality = this.initialOverrides.video?.output_quality;
-      this.videoPipeline = new VideoPipeline({
-        syncEngine: this.syncEngine,
-        getBufferedBytes: () => this.ws?.bufferedAmount ?? 0,
-        onEncodedFrame: (bytes, codec, ptsUs, flags) => {
-          if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-          const buffered = this.ws.bufferedAmount;
-          const maxBytes = codec === VideoCodec.H264_ANNEXB ? 384 * 1024 : 256 * 1024;
-          if (buffered > maxBytes) {
-            if (codec === VideoCodec.H264_ANNEXB) {
-              this.videoPipeline?.requestKeyframe();
+  private async startModalityPipeline(
+    state: ModalitySocketState,
+    started: Extract<ExtendedEngineWsServerMessage, { type: "started" }>,
+  ): Promise<void> {
+    if (state.modality === "video") {
+      this.teardownModalityPipeline("video");
+
+      const videoEnabled =
+        started.video_active &&
+        Boolean(started.video_config) &&
+        Boolean(this.videoEl) &&
+        Boolean(this.renderCanvas);
+
+      if (videoEnabled && started.video_config && this.videoEl && this.renderCanvas) {
+        const vCfg = started.video_config;
+        const requestedQuality = this.initialOverrides.video?.output_quality;
+        this.videoPipeline = new VideoPipeline({
+          syncEngine: this.syncEngine,
+          getBufferedBytes: () => state.ws?.bufferedAmount ?? 0,
+          onEncodedFrame: (bytes, codec, ptsUs, flags) => {
+            if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+            const buffered = state.ws.bufferedAmount;
+            const maxBytes = codec === VideoCodec.H264_ANNEXB ? 384 * 1024 : 256 * 1024;
+            if (buffered > maxBytes) {
+              if (codec === VideoCodec.H264_ANNEXB) {
+                this.videoPipeline?.requestKeyframe();
+              }
+              this.videoPipeline?.notifyBackpressure();
+              return;
             }
-            this.videoPipeline?.notifyBackpressure();
-            return;
-          }
-          const packed = packFrame({
-            track: Track.VIDEO,
-            codec,
-            seq: this.videoSeq++,
-            ptsUs,
-            payload: bytes,
-            flags,
-          });
-          this.ws.send(packed.buffer as ArrayBuffer);
-        },
-      });
+            const packed = packFrame({
+              track: Track.VIDEO,
+              codec,
+              seq: this.videoSeq++,
+              ptsUs,
+              payload: bytes,
+              flags,
+            });
+            state.ws.send(packed.buffer as ArrayBuffer);
+          },
+        });
 
-      await this.videoPipeline.start({
-        videoEl: this.videoEl,
-        renderCanvas: this.renderCanvas,
-        width: vCfg.width,
-        height: vCfg.height,
-        fps: vCfg.fps,
-        inputCodec: videoCodecFromName(vCfg.input_codec),
-        outputCodec: videoCodecFromName(vCfg.output_codec),
-        captureQuality: requestedQuality ? requestedQuality / 100 : 0.58,
-        paused: this.camPaused,
-      });
-    }
+        this.reconfigureSyncTracks();
 
-    if (audioEnabled && started.audio_config) {
-      const aCfg = started.audio_config;
-      const inCodec = audioCodecFromName(aCfg.input_codec);
-      this.audioPipeline = new AudioPipeline({
-        syncEngine: this.syncEngine,
-        onCapturedChunk: (pcmBytes, ptsUs, rms, isSilence) => {
-          this.callbacks.onInputLevel?.(rms);
-          if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-          const packed = packFrame({
-            track: Track.AUDIO,
-            codec: inCodec,
-            seq: this.audioSeq++,
-            ptsUs,
-            payload: pcmBytes,
-            flags: isSilence ? FrameFlags.SILENCE : FrameFlags.NONE,
-          });
-          this.ws.send(packed.buffer as ArrayBuffer);
-        },
-        onInputLevel: (rms) => {
-          this.callbacks.onInputLevel?.(rms);
-        },
-        onOutputLevel: (rms) => {
-          this.callbacks.onOutputLevel?.(rms);
-        },
-      });
+        await this.videoPipeline.start({
+          videoEl: this.videoEl,
+          renderCanvas: this.renderCanvas,
+          width: vCfg.width,
+          height: vCfg.height,
+          fps: vCfg.fps,
+          inputCodec: videoCodecFromName(vCfg.input_codec),
+          outputCodec: videoCodecFromName(vCfg.output_codec),
+          captureQuality: requestedQuality ? requestedQuality / 100 : 0.58,
+          paused: this.camPaused,
+        });
+      }
+    } else {
+      this.teardownModalityPipeline("voice");
 
-      await this.audioPipeline.start({
-        inputSampleRate: aCfg.input_sample_rate,
-        outputSampleRate: aCfg.output_sample_rate,
-        blockTimeS: aCfg.block_time_s,
-        micDeviceId: this.micDeviceId,
-        speakerDeviceId: this.speakerDeviceId,
-        micMuted: this.micMuted,
-        monitorMuted: this.monitorMuted,
-      });
+      const audioEnabled = started.voice_active && Boolean(started.audio_config);
+      if (audioEnabled && started.audio_config) {
+        const aCfg = started.audio_config;
+        this.audioBlockTimeMs = aCfg.block_time_s * 1_000;
+        const inCodec = audioCodecFromName(aCfg.input_codec);
+        this.audioPipeline = new AudioPipeline({
+          syncEngine: this.syncEngine,
+          onCapturedChunk: (pcmBytes, ptsUs, rms, isSilence) => {
+            this.callbacks.onInputLevel?.(rms);
+            if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+            const packed = packFrame({
+              track: Track.AUDIO,
+              codec: inCodec,
+              seq: this.audioSeq++,
+              ptsUs,
+              payload: pcmBytes,
+              flags: isSilence ? FrameFlags.SILENCE : FrameFlags.NONE,
+            });
+            state.ws.send(packed.buffer as ArrayBuffer);
+          },
+          onInputLevel: (rms) => {
+            this.callbacks.onInputLevel?.(rms);
+          },
+          onOutputLevel: (rms) => {
+            this.callbacks.onOutputLevel?.(rms);
+          },
+        });
+
+        this.reconfigureSyncTracks();
+
+        await this.audioPipeline.start({
+          inputSampleRate: aCfg.input_sample_rate,
+          outputSampleRate: aCfg.output_sample_rate,
+          inputCodec: inCodec,
+          blockTimeS: aCfg.block_time_s,
+          micDeviceId: this.micDeviceId,
+          speakerDeviceId: this.speakerDeviceId,
+          micMuted: this.micMuted,
+          monitorMuted: this.monitorMuted,
+        });
+      }
     }
 
     this.startTelemetryLoop();
@@ -704,6 +751,16 @@ export class RealtimeSessionClient {
     }
   }
 
+  private computeAggregateRttMs(): number | null {
+    let maxRtt: number | null = null;
+    for (const state of this.sockets.values()) {
+      if (state.rttMs !== null) {
+        maxRtt = maxRtt === null ? state.rttMs : Math.max(maxRtt, state.rttMs);
+      }
+    }
+    return maxRtt;
+  }
+
   private emitTelemetry(): void {
     const syncTel = this.syncEngine.getTelemetry();
     this.callbacks.onTelemetry?.({
@@ -728,7 +785,7 @@ export class RealtimeSessionClient {
       audioBufferedMs: syncTel.audioBufferedMs,
       droppedVideoFrames: syncTel.droppedVideoFrames,
       audioUnderruns: syncTel.audioUnderruns,
-      rttMs: this.rttMs,
+      rttMs: this.computeAggregateRttMs(),
       framesInVideo: this.latestFrames.inVideo,
       framesOutVideo: this.latestFrames.outVideo,
       framesInAudio: this.latestFrames.inAudio,
@@ -737,20 +794,18 @@ export class RealtimeSessionClient {
   }
 
   private startTelemetryLoop(): void {
-    if (this.telemetryTimer !== null) {
-      window.clearInterval(this.telemetryTimer);
-    }
+    if (this.telemetryTimer !== null) return;
     this.telemetryTimer = window.setInterval(() => {
       this.emitTelemetry();
     }, TELEMETRY_INTERVAL_MS);
   }
 
-  private startPingLoop(): void {
-    if (this.pingTimer !== null) {
-      window.clearInterval(this.pingTimer);
+  private startPingLoop(state: ModalitySocketState): void {
+    if (state.pingTimer !== null) {
+      window.clearInterval(state.pingTimer);
     }
-    this.pingTimer = window.setInterval(() => {
-      this.sendJson({ type: "ping", t: performance.now() });
+    state.pingTimer = window.setInterval(() => {
+      this.sendJson(state, { type: "ping", t: performance.now() });
     }, 5_000);
   }
 
@@ -765,14 +820,33 @@ export class RealtimeSessionClient {
     audio?: AudioStartConfig | null;
   }): void {
     if (typeof patch.audio?.block_time_s === "number") {
+      this.audioBlockTimeMs = patch.audio.block_time_s * 1_000;
       this.audioPipeline?.setBlockTimeS(patch.audio.block_time_s);
-      this.syncEngine.configureTracks({
-        videoEnabled: Boolean(this.videoPipeline),
-        audioEnabled: Boolean(this.audioPipeline),
-        audioBlockTimeMs: patch.audio.block_time_s * 1_000,
-      });
+      this.reconfigureSyncTracks();
     }
-    this.sendJson({ type: "update_config", ...patch });
+
+    const videoState = this.sockets.get("video");
+    const voiceState = this.sockets.get("voice");
+
+    const videoPatch: Partial<typeof patch> = {
+      ...(patch.prompt !== undefined ? { prompt: patch.prompt } : {}),
+      ...(patch.ref_image_url !== undefined ? { ref_image_url: patch.ref_image_url } : {}),
+      ...(patch.ref_image_base64 !== undefined ? { ref_image_base64: patch.ref_image_base64 } : {}),
+      ...(patch.clear_ref_image !== undefined ? { clear_ref_image: patch.clear_ref_image } : {}),
+      ...(patch.video !== undefined ? { video: patch.video } : {}),
+    };
+    if (videoState && Object.keys(videoPatch).length > 0) {
+      this.sendJson(videoState, { type: "update_config", ...videoPatch });
+    }
+
+    const voicePatch: Partial<typeof patch> = {
+      ...(patch.ref_audio_url !== undefined ? { ref_audio_url: patch.ref_audio_url } : {}),
+      ...(patch.ref_audio_base64 !== undefined ? { ref_audio_base64: patch.ref_audio_base64 } : {}),
+      ...(patch.audio !== undefined ? { audio: patch.audio } : {}),
+    };
+    if (voiceState && Object.keys(voicePatch).length > 0) {
+      this.sendJson(voiceState, { type: "update_config", ...voicePatch });
+    }
   }
 
   setMicMuted(muted: boolean): void {
@@ -812,48 +886,57 @@ export class RealtimeSessionClient {
     return this.audioPipeline?.getOutputMediaStream() ?? null;
   }
 
-  getConnectionMode(): "direct" | "relay" {
-    return this.activeConnectionMode;
+  getConnectionMode(): "relay" {
+    return "relay";
   }
 
   stop(): void {
     this.intentionalStop = true;
-    this.clearConnectTimeout();
-    if (this.reconnectTimer !== null) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
+    for (const state of this.sockets.values()) {
+      this.sendJson(state, { type: "stop" });
     }
-    this.sendJson({ type: "stop" });
-    this.teardownPipelines();
-    if (this.ws) {
-      try {
-        this.ws.close(1000, "Client stopped");
-      } catch {
-        // ignore
-      }
-      this.ws = null;
-    }
+    this.closeAllSocketsAndPipelines();
+    this.lastEmittedPhase = "disconnected";
     this.callbacks.onPhaseChange?.("disconnected");
   }
 
-  private teardownPipelines(): void {
-    if (this.pingTimer !== null) {
-      window.clearInterval(this.pingTimer);
-      this.pingTimer = null;
+  private teardownModalityPipeline(modality: Modality): void {
+    if (modality === "video") {
+      this.videoPipeline?.stop();
+      this.videoPipeline = null;
+      this.latestFrames.inVideo = 0;
+      this.latestFrames.outVideo = 0;
+    } else {
+      this.audioPipeline?.stop();
+      this.audioPipeline = null;
+      this.latestFrames.inAudio = 0;
+      this.latestFrames.outAudio = 0;
     }
-    if (this.telemetryTimer !== null) {
-      window.clearInterval(this.telemetryTimer);
-      this.telemetryTimer = null;
+    if (!this.videoPipeline && !this.audioPipeline) {
+      if (this.telemetryTimer !== null) {
+        window.clearInterval(this.telemetryTimer);
+        this.telemetryTimer = null;
+      }
+      this.syncEngine.reset();
+    } else {
+      this.reconfigureSyncTracks();
     }
-    if (this.refreshTimer !== null) {
-      window.clearTimeout(this.refreshTimer);
-      this.refreshTimer = null;
+  }
+
+  private closeAllSocketsAndPipelines(): void {
+    for (const state of this.sockets.values()) {
+      this.clearSocketTimers(state);
+      state.phase = "disconnected";
+      if (state.ws) {
+        try {
+          state.ws.close(1000, "Client stopped");
+        } catch {
+          // ignore
+        }
+        state.ws = null;
+      }
     }
-    this.videoPipeline?.stop();
-    this.videoPipeline = null;
-    this.audioPipeline?.stop();
-    this.audioPipeline = null;
-    this.syncEngine.reset();
-    this.latestFrames = { inVideo: 0, outVideo: 0, inAudio: 0, outAudio: 0 };
+    this.teardownModalityPipeline("video");
+    this.teardownModalityPipeline("voice");
   }
 }

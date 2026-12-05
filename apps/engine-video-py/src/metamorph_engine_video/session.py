@@ -44,6 +44,7 @@ from metamorph_engine_video.pipelines.base import (
     VideoSession,
     VideoSessionConfig,
 )
+from metamorph_engine_video.pipelines.mock_video import SimulatedVideoPipeline
 from metamorph_engine_video.pipelines.video_joyai import JoyAIVideoPipeline, is_h264_codec_available
 
 logger = logging.getLogger("metamorph_engine_video.session")
@@ -416,7 +417,10 @@ class VideoSessionManager:
     ) -> None:
         self._settings = settings
         self._asset_loader = asset_loader
-        self._pipeline_factory = pipeline_factory or JoyAIVideoPipeline
+        default_factory: Callable[[VideoEngineSettings], VideoPipeline] = (
+            SimulatedVideoPipeline if settings.backend == "mock" else JoyAIVideoPipeline
+        )
+        self._pipeline_factory = pipeline_factory or default_factory
         self._video_pipeline: VideoPipeline | None = None
 
         self._staged_prompt: str = settings.initial_prompt or DEFAULT_VIDEO_PROMPT

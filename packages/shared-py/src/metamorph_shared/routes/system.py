@@ -17,8 +17,8 @@ async def health(request: Request) -> HealthResponse:
     return HealthResponse(
         status="ok",
         instance_id=settings.instance_id,
-        backend="gpu",
-        enabled_modalities=list(settings.enabled_modalities),
+        backend=settings.backend,
+        modality=settings.modality,
     )
 
 
@@ -40,6 +40,6 @@ async def ready(request: Request, response: Response) -> ReadyResponse:
         status=ready_state,
         lifecycle_state=str(lifecycle.state),
         instance_id=settings.instance_id,
-        enabled_modalities=list(settings.enabled_modalities),
+        modality=settings.modality,
         reason=lifecycle.shutdown_reason if ready_state == "shutting_down" else None,
     )

@@ -1,0 +1,1 @@
+ALTER TABLE "engine_session" ADD COLUMN "instances" jsonb DEFAULT '[]' NOT NULL;

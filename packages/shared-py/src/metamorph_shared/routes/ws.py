@@ -46,7 +46,7 @@ def _auth_ok_payload(
         "user_id": claims.sub,
         "instance_id": settings.instance_id,
         "authorized_modalities": list(claims.modalities),
-        "enabled_modalities": list(settings.enabled_modalities),
+        "modality": settings.modality,
         "assets": manager.get_bootstrap_status().model_dump(),
     }
 

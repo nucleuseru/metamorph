@@ -45,7 +45,7 @@
 
 ### Real-Time Sessions & Engine Control (`/sessions`, Authenticated)
 
-- `POST /sessions` — Provision an on-demand dedicated GPU instance (1 active session per user; `409` on conflict). Accepts `modalities` (`["voice"]`, `["video"]`, or `["voice", "video"]`), `quality` (`"standard"` 480p24 | `"high"` 720p24), optional `personaId`, reference assets/URLs, and initial config overrides. Returns session metadata, `connection` info (`mode`: `"direct"` or `"relay"`, `wsUrl`, `directWsUrl`, `relayWsUrl`, `httpUrl`, `token`, `tokenExpiresAt`), and `initialConfig`.
+- `POST /sessions` — Provision on-demand dedicated GPU/local engine instances (1 active session per user; `409` on conflict). Accepts `modalities` (`["voice"]`, `["video"]`, or `["voice", "video"]`), `quality` (`"standard"` 480p24 | `"high"` 720p24), optional `personaId`, reference assets/URLs, and initial config overrides. Returns session metadata, primary `connection` info (`mode`: `"relay"`, `wsUrl`, `relayWsUrl`, `httpUrl`, `token`, `tokenExpiresAt`), per-modality `connections` (`voice` / `video` entries), and `initialConfig`.
 - `GET /sessions?includeEnded=&limit=` — List user sessions.
 - `GET /sessions/active` — Get the current active session (`null` if none).
 - `GET /sessions/:id` — Get session details and fresh connection token.
@@ -55,12 +55,12 @@
 - `POST /sessions/:id/assets` — Denoise any uploaded `ref_audio` via FFmpeg and forward multipart `prompt`, `clear_ref_image`, `ref_image`, and/or `ref_audio` hot-swap to the running engine's `POST /session/assets`.
 - `DELETE /sessions/:id` — Stop the session, call best-effort engine `/session/shutdown`, terminate the GPU provider instance, and finalize usage/cost metrics.
 - `GET /sessions/:id/events` — Server-Sent Events (`text/event-stream`) streaming initial state snapshot and live updates (`session_status`, `session_ready`, `session_config_updated`, `session_stopped`, `session_failed`).
-- `GET /sessions/:id/ws` — Transparent bidirectional WebSocket relay (auth via Better Auth session cookie or `?token=<jwt>`) preserving text (JSON control) and binary (`!BBHIQ` 16-byte media) WebSocket frames for providers without TLS (e.g. Vast.ai direct IP).
+- `GET /sessions/:id/ws` — Transparent bidirectional WebSocket relay (auth via Better Auth session cookie or `?token=<jwt>`, with optional `?modality=voice|video` routing for dual-modality sessions) preserving text (JSON control) and binary (`!BBHIQ` 16-byte media) WebSocket frames for providers without TLS (e.g. Vast.ai direct IP).
 
 ### Usage & Engine Webhooks
 
 - `GET /usage/summary` — Aggregate active/completed session counts, active seconds, and estimated GPU cost broken down by provider and modality.
-- `POST /internal/webhooks/engine/:instanceId` — Internal endpoint verifying `X-Metamorph-Signature: sha256=<hex>` HMAC signatures on raw JSON events (`ready`, `connected`, `disconnected`, `shutting_down`) emitted by `apps/engine-py`.
+- `POST /internal/webhooks/engine/:instanceId` — Internal endpoint verifying `X-Metamorph-Signature: sha256=<hex>` HMAC signatures on raw JSON events (`ready`, `connected`, `disconnected`, `shutting_down`) emitted by `apps/engine-voice-py` and `apps/engine-video-py`.
 
 ## Authentication, Orchestration & Database
 
@@ -69,27 +69,29 @@
   - Generate & apply SQL migrations: `pnpm --filter @metamorph/api db:generate && pnpm --filter @metamorph/api db:migrate`
   - Regenerate Better Auth tables after plugin changes: `pnpm --filter @metamorph/api auth:schema`
 - **Engine JWTs**: [`EngineTokenService`](../apps/api/src/services/engine-tokens.ts) signs EdDSA (Ed25519) JWTs scoped to `aud: instanceId` using `ENGINE_JWT_PRIVATE_KEY` or an auto-generated Ed25519 keypair stored AES-256-GCM encrypted in `engine_signing_key` (derived from `BETTER_AUTH_SECRET`). The public key PEM is injected into spawned containers via `ENGINE_JWT_PUBLIC_KEY`.
-- **Orchestrator**: [`@metamorph/orchestrator`](../packages/orchestrator) supports **RunPod REST v2**, **Vast.ai REST v0**, and **Local/Static** providers with ordered failover, readiness polling, signed webhook ingestion, and a scoped background orphan/timeout reconciler (`ReconcilerLayer`).
+- **Orchestrator**: [`@metamorph/orchestrator`](../packages/orchestrator) supports **Vast.ai REST v0** and **Local (spawn-on-demand)** providers with ordered failover, readiness polling, signed webhook ingestion, and a scoped background orphan/timeout reconciler (`ReconcilerLayer`). Set `ORCHESTRATOR_PROVIDERS=local` in `apps/api/.env` to spawn local `ENGINE_BACKEND=mock` voice/video engines on demand via `uv run` with zero GPU dependencies.
 - **Tests**: `pnpm --filter @metamorph/api test` (offline: in-memory repositories, ephemeral Ed25519 keys, mocked HTTP/WS engine servers).
 
 ## Configuration
 
 Copy [`apps/api/.env.example`](../apps/api/.env.example) to `apps/api/.env` (loaded by `dev`/`start` via `--env-file-if-exists`).
 
-| Variable                                                                 | Default                     | Description                                                      |
-| :----------------------------------------------------------------------- | :-------------------------- | :--------------------------------------------------------------- |
-| `PORT` / `API_PUBLIC_URL`                                                | `3001` / `BETTER_AUTH_URL`  | Listen port and public API base URL for webhooks/assets/WS relay |
-| `DATABASE_URL`                                                           | required                    | PostgreSQL connection string                                     |
-| `BETTER_AUTH_SECRET` / `BETTER_AUTH_URL` / `BETTER_AUTH_TRUSTED_ORIGINS` | required / localhost        | Auth secret, base URL, and CORS/CSRF origins                     |
-| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`                              | unset                       | Enables Google sign-in when both are set                         |
-| `JWT_ISSUER` / `JWT_AUDIENCE` / `JWT_EXPIRATION_TIME`                    | base URL / base URL / `15m` | Claims and TTL of minted JWTs                                    |
-| `ENGINE_JWT_PRIVATE_KEY` / `ENGINE_JWT_JWKS_URL`                         | unset                       | Optional static Ed25519 PKCS#8 key and JWKS URL for engine-py    |
-| `S3_BUCKET` / `S3_REGION` / `S3_ENDPOINT` / `S3_FORCE_PATH_STYLE`        | required / `us-east-1`      | S3-compatible object storage configuration                       |
-| `AUDIO_DENOISE_ENABLED` / `FFMPEG_PATH`                                  | `true` / `ffmpeg`           | Toggle server-side `ref_audio` FFmpeg denoising and binary path  |
-| `ORCHESTRATOR_PROVIDERS` / `ORCHESTRATOR_ALLOW_OVERRIDES`                | `vastai` / `false`          | Ordered GPU provider list and override toggle                    |
-| `VASTAI_API_KEY` / `VASTAI_API_URL` / `VASTAI_MAX_PRICE_PER_HR`          | unset / v0 / unset          | Vast.ai REST v0 credentials and price/proxy options              |
-| `ENGINE_PREWARM_SECRET`                                                  | unset                       | Shared secret for presigned RTX 5090 compile cache upload URLs   |
-| `ORCHESTRATOR_STARTUP_TIMEOUT_S` / `ORCHESTRATOR_MAX_SESSION_DURATION_S` | `300` / `7200`              | Provisioning timeout and hard max session duration guardrail     |
+| Variable                                                                 | Default                     | Description                                                       |
+| :----------------------------------------------------------------------- | :-------------------------- | :---------------------------------------------------------------- |
+| `PORT` / `API_PUBLIC_URL`                                                | `3001` / `BETTER_AUTH_URL`  | Listen port and public API base URL for webhooks/assets/WS relay  |
+| `DATABASE_URL`                                                           | required                    | PostgreSQL connection string                                      |
+| `BETTER_AUTH_SECRET` / `BETTER_AUTH_URL` / `BETTER_AUTH_TRUSTED_ORIGINS` | required / localhost        | Auth secret, base URL, and CORS/CSRF origins                      |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`                              | unset                       | Enables Google sign-in when both are set                          |
+| `JWT_ISSUER` / `JWT_AUDIENCE` / `JWT_EXPIRATION_TIME`                    | base URL / base URL / `15m` | Claims and TTL of minted JWTs                                     |
+| `ENGINE_JWT_PRIVATE_KEY` / `ENGINE_JWT_JWKS_URL`                         | unset                       | Optional static Ed25519 PKCS#8 key and JWKS URL for engine-py     |
+| `S3_BUCKET` / `S3_REGION` / `S3_ENDPOINT` / `S3_FORCE_PATH_STYLE`        | required / `us-east-1`      | S3-compatible object storage configuration                        |
+| `AUDIO_DENOISE_ENABLED` / `FFMPEG_PATH`                                  | `true` / `ffmpeg`           | Toggle server-side `ref_audio` FFmpeg denoising and binary path   |
+| `ORCHESTRATOR_PROVIDERS` / `ORCHESTRATOR_ALLOW_OVERRIDES`                | `vastai` / `false`          | Ordered GPU provider list (`vastai`, `local`) and override toggle |
+| `LOCAL_ENGINE_BACKEND` / `LOCAL_ENGINE_HOST`                             | `mock` / `127.0.0.1`        | Local provider engine backend (`mock` or `gpu`) and bind host     |
+| `LOCAL_ENGINE_UV_BIN` / `LOCAL_ENGINE_CWD`                               | `uv` / unset                | `uv` binary path and workspace root for local spawn-on-demand     |
+| `VASTAI_API_KEY` / `VASTAI_API_URL` / `VASTAI_MAX_PRICE_PER_HR`          | unset / v0 / unset          | Vast.ai REST v0 credentials and price/proxy options               |
+| `ENGINE_PREWARM_SECRET`                                                  | unset                       | Shared secret for presigned RTX 5090 compile cache upload URLs    |
+| `ORCHESTRATOR_STARTUP_TIMEOUT_S` / `ORCHESTRATOR_MAX_SESSION_DURATION_S` | `300` / `7200`              | Provisioning timeout and hard max session duration guardrail      |
 
 ## Commands
 

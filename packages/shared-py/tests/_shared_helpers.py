@@ -25,11 +25,11 @@ from metamorph_shared.session import ModalityForbiddenError, zero_sync_telemetry
 class DummySettings(BaseEngineSettings):
     """Minimal concrete settings for testing shared auth/lifecycle/routes."""
 
-    test_modalities: tuple[Modality, ...] = ("voice", "video")
+    test_modality: Modality = "voice"
 
     @property
-    def enabled_modalities(self) -> tuple[Modality, ...]:
-        return self.test_modalities
+    def modality(self) -> Modality:
+        return self.test_modality
 
 
 class _DummyStream:
@@ -69,8 +69,8 @@ class _DummySessionManager:
             prompt_preview=None,
             has_ref_image=False,
             has_ref_audio=False,
-            voice_ready="voice" in self._settings.enabled_modalities,
-            video_ready="video" in self._settings.enabled_modalities,
+            voice_ready=self._settings.modality == "voice",
+            video_ready=self._settings.modality == "video",
         )
 
     def get_sync_telemetry(self) -> SyncTelemetry:

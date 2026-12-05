@@ -4,12 +4,14 @@ import {
   StoreError,
   type CreateInstanceRecord,
   type EngineInstanceRecord,
+  type ModalityInstanceRecord,
   type UpdateInstanceRecord,
 } from "@metamorph/orchestrator";
 import { TERMINAL_SESSION_STATUSES } from "@metamorph/shared";
 import { and, desc, eq, notInArray } from "drizzle-orm";
 import { Effect, Layer } from "effect";
 
+import type { StoredModalityInstance } from "../db/app-schema.ts";
 import { engineSession } from "../db/schema.ts";
 import { Database } from "../services/db.ts";
 
@@ -19,6 +21,81 @@ const isUniqueViolation = (err: unknown): boolean => {
   if (obj.code === "23505") return true;
   if (obj.cause && obj.cause !== err) return isUniqueViolation(obj.cause);
   return false;
+};
+
+const toIsoOrNull = (d: Date | null): string | null => (d ? d.toISOString() : null);
+const fromIsoOrNull = (s: string | null): Date | null => (s ? new Date(s) : null);
+
+const serializeInstances = (
+  instances: ReadonlyArray<ModalityInstanceRecord>,
+): Array<StoredModalityInstance> =>
+  instances.map((inst) => ({
+    instanceId: inst.instanceId,
+    modality: inst.modality,
+    status: inst.status,
+    provider: inst.provider,
+    providerInstanceId: inst.providerInstanceId,
+    gpuType: inst.gpuType,
+    image: inst.image,
+    httpUrl: inst.httpUrl,
+    wsUrl: inst.wsUrl,
+    tlsSupported: inst.tlsSupported,
+    webhookSecret: inst.webhookSecret,
+    hourlyRateUsd: inst.hourlyRateUsd,
+    failureReason: inst.failureReason,
+    readyAt: toIsoOrNull(inst.readyAt),
+    connectedAt: toIsoOrNull(inst.connectedAt),
+    disconnectedAt: toIsoOrNull(inst.disconnectedAt),
+    endedAt: toIsoOrNull(inst.endedAt),
+  }));
+
+const deserializeInstances = (
+  row: typeof engineSession.$inferSelect,
+): ReadonlyArray<ModalityInstanceRecord> => {
+  if (Array.isArray(row.instances) && row.instances.length > 0) {
+    return row.instances.map((inst) => ({
+      instanceId: inst.instanceId,
+      modality: inst.modality,
+      status: inst.status,
+      provider: inst.provider,
+      providerInstanceId: inst.providerInstanceId,
+      gpuType: inst.gpuType,
+      image: inst.image,
+      httpUrl: inst.httpUrl,
+      wsUrl: inst.wsUrl,
+      tlsSupported: inst.tlsSupported,
+      webhookSecret: inst.webhookSecret,
+      hourlyRateUsd: inst.hourlyRateUsd,
+      failureReason: inst.failureReason,
+      readyAt: fromIsoOrNull(inst.readyAt),
+      connectedAt: fromIsoOrNull(inst.connectedAt),
+      disconnectedAt: fromIsoOrNull(inst.disconnectedAt),
+      endedAt: fromIsoOrNull(inst.endedAt),
+    }));
+  }
+  // Backwards-compatible fallback for legacy rows created before `instances` existed.
+  const fallbackModality = row.modalities.includes("video") ? "video" : "voice";
+  return [
+    {
+      instanceId: row.id,
+      modality: fallbackModality,
+      status: row.status,
+      provider: row.provider,
+      providerInstanceId: row.providerInstanceId,
+      gpuType: row.gpuType,
+      image: row.image,
+      httpUrl: row.httpUrl,
+      wsUrl: row.wsUrl,
+      tlsSupported: row.tlsSupported,
+      webhookSecret: row.webhookSecret,
+      hourlyRateUsd: row.hourlyRateUsd,
+      failureReason: row.failureReason,
+      readyAt: row.readyAt,
+      connectedAt: row.connectedAt,
+      disconnectedAt: row.disconnectedAt,
+      endedAt: row.endedAt,
+    },
+  ];
 };
 
 export const toEngineInstanceRecord = (
@@ -54,6 +131,7 @@ export const toEngineInstanceRecord = (
   estimatedCostUsd: row.estimatedCostUsd,
   createdAt: row.createdAt,
   updatedAt: row.updatedAt,
+  instances: deserializeInstances(row),
 });
 
 const TERMINAL_LIST = [...TERMINAL_SESSION_STATUSES];
@@ -62,6 +140,17 @@ export const DrizzleInstanceStoreLayer = Layer.effect(
   InstanceStore,
   Effect.gen(function* () {
     const db = yield* Database;
+
+    const getById = (id: string) =>
+      db
+        .select()
+        .from(engineSession)
+        .where(eq(engineSession.id, id))
+        .limit(1)
+        .pipe(
+          Effect.map((rows) => (rows[0] ? toEngineInstanceRecord(rows[0]) : null)),
+          Effect.mapError((cause) => new StoreError({ operation: "getById", cause })),
+        );
 
     const findActiveByUserId = (userId: string) =>
       db
@@ -102,6 +191,7 @@ export const DrizzleInstanceStoreLayer = Layer.effect(
             initialPrompt: input.initialPrompt,
             refImageAssetId: input.refImageAssetId,
             refAudioAssetId: input.refAudioAssetId,
+            instances: serializeInstances(input.instances),
           })
           .returning()
           .pipe(
@@ -123,16 +213,22 @@ export const DrizzleInstanceStoreLayer = Layer.effect(
               return Effect.fail(new StoreError({ operation: "create", cause }));
             }),
           ),
-      getById: (id) =>
-        db
-          .select()
-          .from(engineSession)
-          .where(eq(engineSession.id, id))
-          .limit(1)
-          .pipe(
-            Effect.map((rows) => (rows[0] ? toEngineInstanceRecord(rows[0]) : null)),
-            Effect.mapError((cause) => new StoreError({ operation: "getById", cause })),
-          ),
+      getById,
+      getByEngineInstanceId: (instanceId: string) =>
+        Effect.gen(function* () {
+          const direct = yield* getById(instanceId);
+          if (direct !== null) return direct;
+          for (const suffix of ["-voice", "-video"] as const) {
+            if (instanceId.endsWith(suffix)) {
+              const parentId = instanceId.slice(0, -suffix.length);
+              const parent = yield* getById(parentId);
+              if (parent && parent.instances.some((inst) => inst.instanceId === instanceId)) {
+                return parent;
+              }
+            }
+          }
+          return null;
+        }),
       findActiveByUserId,
       listActive: db
         .select()
@@ -175,6 +271,9 @@ export const DrizzleInstanceStoreLayer = Layer.effect(
             ...(patch.activeSeconds !== undefined ? { activeSeconds: patch.activeSeconds } : {}),
             ...(patch.estimatedCostUsd !== undefined
               ? { estimatedCostUsd: patch.estimatedCostUsd }
+              : {}),
+            ...(patch.instances !== undefined
+              ? { instances: serializeInstances(patch.instances) }
               : {}),
           })
           .where(eq(engineSession.id, id))

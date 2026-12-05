@@ -164,16 +164,16 @@ def test_voice_pod_streams_and_hot_swaps_reference_audio(
             assert swap_resp.status_code == 200
             assert swap_resp.json()["hot_swapped"] is True
 
-            # Verify zero-hold telemetry
+            # Verify latency telemetry
             status_resp = client.get(
                 "/session/status",
                 headers={"Authorization": f"Bearer {token}"},
             )
             assert status_resp.status_code == 200
             sync_data = status_resp.json()["sync"]
-            assert sync_data["sync_active"] is False
-            assert sync_data["audio_hold_ms"] == 0.0
-            assert sync_data["video_hold_ms"] == 0.0
+            assert set(sync_data.keys()) == {"video_latency_ms", "audio_latency_ms"}
+            assert sync_data["video_latency_ms"] == 0.0
+            assert sync_data["audio_latency_ms"] >= 0.0
 
             ws.send_json({"type": "stop"})
             stop_msg = None

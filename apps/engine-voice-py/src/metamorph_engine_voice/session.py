@@ -43,6 +43,7 @@ from metamorph_engine_voice.pipelines.base import (
     VoiceSession,
     decode_pcm_bytes,
 )
+from metamorph_engine_voice.pipelines.mock_voice import SimulatedVoicePipeline
 from metamorph_engine_voice.pipelines.voice_seedvc import SeedVCVoicePipeline
 
 logger = logging.getLogger("metamorph_engine_voice.session")
@@ -309,7 +310,10 @@ class VoiceSessionManager:
     ) -> None:
         self._settings = settings
         self._asset_loader = asset_loader
-        self._pipeline_factory = pipeline_factory or SeedVCVoicePipeline
+        default_factory: Callable[[VoiceEngineSettings], VoicePipeline] = (
+            SimulatedVoicePipeline if settings.backend == "mock" else SeedVCVoicePipeline
+        )
+        self._pipeline_factory = pipeline_factory or default_factory
         self._voice_pipeline: VoicePipeline | None = None
 
         self._staged_ref_audio: np.ndarray | None = None

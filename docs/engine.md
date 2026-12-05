@@ -16,7 +16,7 @@ Metamorph's Python GPU inference servers are split by modality into two dedicate
 
 ### Public Probes
 
-- `GET /health` — Liveness probe returning `{"status": "ok", "instance_id", "backend", "enabled_modalities"}`.
+- `GET /health` — Liveness probe returning `{"status": "ok", "instance_id", "backend", "modality"}`.
 - `GET /ready` — Readiness probe returning `503` (`warming` or `shutting_down`) until startup warmup completes, then `200` (`ready`).
 
 ### Authenticated HTTP Control (`/session`, `Authorization: Bearer <jwt>`)
@@ -64,7 +64,7 @@ Claims:
 - `aud` (`string`): Verified against `ENGINE_JWT_AUDIENCE` when set (set to `instanceId` by `@metamorph/orchestrator`); not checked when `ENGINE_JWT_AUDIENCE` is unset.
 - `iss` (`string`, optional): Verified when `ENGINE_JWT_ISSUER` is configured.
 - `exp` (`number`, required): Expiration timestamp (checked on HTTP, WS auth, and mid-session).
-- `modalities` (`("voice" | "video")[]`, optional): Defaults to enabled instance modalities; any requested modality not enabled on the instance returns `403` / WS `4003`.
+- `modalities` (`("voice" | "video")[]`, optional): Defaults to the engine's single `modality`; any requested modality not matching the engine's `modality` returns `403` / WS `4003`.
 
 ## Lifecycle, Single-User Takeover & Signed Webhooks
 
@@ -86,7 +86,7 @@ Images are built from the **repository root** via [engine-docker.yml](../.github
 | `apps/engine-voice-py/Dockerfile` | `gpu`  | `python:3.12-slim` | Slim voice-only image (`Seed-VC` + cu128 PyTorch + baked `/models` pruned XLSR-L12)    |
 | `apps/engine-video-py/Dockerfile` | `gpu`  | `ubuntu:22.04`     | Video-only RTX 5090 GPU image (`JoyAI-Video-Edit` + `joyomni_ops` FP8 + SageAttention) |
 
-Mock pipelines (`MockVoicePipeline`, `MockVideoPipeline`) live exclusively inside `tests/` for CPU unit and integration testing (`uv run pytest -v`) and are not shipped in production code or Docker images.
+For local development without a GPU or ML/CUDA dependencies, set `ENGINE_BACKEND=mock` to run the full CPU pipeline simulators (`SimulatedVoicePipeline`, `SimulatedVideoPipeline`), which honor engine settings, chunking, SOLA/VAD, static KV freeze, hot-swapping, and realistic GPU latency profiles. The same simulators power `uv run pytest -v` with `simulate_latency=False`.
 
 ### Model Storage & RTX 5090 S3 Compile Cache
 
@@ -123,6 +123,7 @@ This requests a presigned S3 PUT URL from `POST /internal/engine/cache/upload-ur
 
 | Variable                                                        | Default                                        | Description                                                                                                                                               |
 | :-------------------------------------------------------------- | :--------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ENGINE_BACKEND`                                                | `gpu`                                          | Inference backend (`gpu` for real Seed-VC/JoyAI, `mock` for full CPU pipeline simulation without GPU/PyTorch)                                             |
 | `ENGINE_HOST` / `ENGINE_PORT`                                   | `0.0.0.0` / `8000`                             | Bind address and port                                                                                                                                     |
 | `ENGINE_INSTANCE_ID` / `ENGINE_USER_ID`                         | `local-instance` / `None`                      | Dedicated instance and user binding                                                                                                                       |
 | `ENGINE_JWT_JWKS_URL` / `ENGINE_JWT_JWKS_CACHE_TTL_S`           | `None` / `300`                                 | `apps/api` JWKS URL and key cache TTL in seconds                                                                                                          |

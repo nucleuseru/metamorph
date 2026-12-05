@@ -1,9 +1,9 @@
 "use client";
 
-import { useEffect, useId, useMemo, useState, type FormEvent } from "react";
+import type { Modality } from "@metamorph/shared";
+import { ImageIcon, UploadSimpleIcon, WaveformIcon, XIcon } from "@phosphor-icons/react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 
-import { PhotoPicker } from "@/components/media/photo-picker";
-import { VoicePicker } from "@/components/media/voice-picker";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
@@ -14,30 +14,27 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Field, FieldGroup, FieldLabel, FieldTitle } from "@/components/ui/field";
+import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
-import { Textarea } from "@/components/ui/textarea";
-import {
-  useAssets,
-  useCreatePersona,
-  useDeleteAsset,
-  usePersonas,
-  useUpdatePersona,
-  useUploadAsset,
-} from "@/hooks/use-api";
-import type { CreatePersonaInput, MediaAsset, Persona } from "@/lib/api-client";
-import {
-  STUDIO_MODES,
-  STYLE_SUGGESTIONS,
-  formatFriendlyError,
-  modalitiesFromMode,
-  modeFromModalities,
-  resolvePromptForRefImage,
-  type StudioMode,
-} from "@/lib/creator-copy";
-import { cn } from "@/lib/utils";
+import { useCreatePersona, useUpdatePersona, useUploadAsset } from "@/hooks/use-api";
+import type { CreatePersonaInput, Persona } from "@/lib/api-client";
+import { formatFriendlyError } from "@/lib/creator-copy";
+
+const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
+const ALLOWED_IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
+const ALLOWED_AUDIO_TYPES = new Set([
+  "audio/wav",
+  "audio/x-wav",
+  "audio/mpeg",
+  "audio/mp3",
+  "audio/flac",
+  "audio/ogg",
+  "audio/mp4",
+  "audio/x-m4a",
+  "audio/webm",
+]);
 
 interface CharacterDialogProps {
   open: boolean;
@@ -54,81 +51,94 @@ export function CharacterDialog({
   initialDraft,
   onSaved,
 }: CharacterDialogProps) {
-  const modeLabelId = useId();
-  const { data: imageAssets = [] } = useAssets("ref_image");
-  const { data: audioAssets = [] } = useAssets("ref_audio");
-  const { data: characters = [] } = usePersonas();
+  const photoInputId = useId();
+  const audioInputId = useId();
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const audioInputRef = useRef<HTMLInputElement | null>(null);
+
   const uploadMutation = useUploadAsset();
-  const deleteAssetMutation = useDeleteAsset();
   const createMutation = useCreatePersona();
   const updateMutation = useUpdatePersona();
 
   const [name, setName] = useState("");
-  const [description, setDescription] = useState("");
-  const [mode, setMode] = useState<StudioMode>("both");
-  const [prompt, setPrompt] = useState("");
   const [refImageAssetId, setRefImageAssetId] = useState("");
   const [refAudioAssetId, setRefAudioAssetId] = useState("");
+  const [photoLabel, setPhotoLabel] = useState<string | null>(null);
+  const [photoPreviewUrl, setPhotoPreviewUrl] = useState<string | null>(null);
+  const [audioLabel, setAudioLabel] = useState<string | null>(null);
+  const [uploadingKind, setUploadingKind] = useState<"photo" | "audio" | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
     setError(null);
+    setUploadingKind(null);
 
     const source = editingCharacter ?? initialDraft ?? null;
-    const mods = source?.modalities ?? ["voice", "video"];
-    const initialRefImageAssetId = source?.refImageAssetId ?? "";
+    const nextImageId = source?.refImageAssetId ?? "";
+    const nextAudioId = source?.refAudioAssetId ?? "";
 
     setName(source?.name ?? "");
-    setDescription(source?.description ?? "");
-    setMode(modeFromModalities(mods));
-    setPrompt(resolvePromptForRefImage(source?.prompt ?? "", initialRefImageAssetId));
-    setRefImageAssetId(initialRefImageAssetId);
-    setRefAudioAssetId(source?.refAudioAssetId ?? "");
+    setRefImageAssetId(nextImageId);
+    setRefAudioAssetId(nextAudioId);
+    setPhotoLabel(nextImageId ? "Photo attached" : null);
+    setPhotoPreviewUrl(editingCharacter?.refImageUrl ?? null);
+    setAudioLabel(nextAudioId ? "Audio attached" : null);
   }, [open, editingCharacter, initialDraft]);
 
-  const hasLook = mode === "both" || mode === "video";
-  const hasVoice = mode === "both" || mode === "voice";
   const isSaving = createMutation.isPending || updateMutation.isPending;
-  const isAssetBusy = uploadMutation.isPending || deleteAssetMutation.isPending || isSaving;
-
-  const protectedAssetIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const character of characters) {
-      if (character.refImageAssetId) ids.add(character.refImageAssetId);
-      if (character.refAudioAssetId) ids.add(character.refAudioAssetId);
-    }
-    return ids;
-  }, [characters]);
+  const isBusy = uploadMutation.isPending || isSaving;
 
   async function handleUploadPhoto(file: File) {
-    const asset = await uploadMutation.mutateAsync({
-      kind: "ref_image",
-      name: file.name,
-      file,
-    });
-    setRefImageAssetId(asset.id);
-    setPrompt((prev) => resolvePromptForRefImage(prev, asset.id));
+    setError(null);
+    if (file.type && !ALLOWED_IMAGE_TYPES.has(file.type)) {
+      setError("Please choose a JPG, PNG, or WebP photo.");
+      return;
+    }
+    if (file.size > MAX_IMAGE_BYTES) {
+      setError("That photo is too large. Please choose one under 15 MB.");
+      return;
+    }
+    setUploadingKind("photo");
+    try {
+      const asset = await uploadMutation.mutateAsync({
+        kind: "ref_image",
+        name: file.name,
+        file,
+      });
+      setRefImageAssetId(asset.id);
+      setPhotoLabel(file.name);
+      setPhotoPreviewUrl(asset.downloadUrl);
+    } catch (err) {
+      setError(formatFriendlyError(err, "Could not upload that photo. Please try again."));
+    } finally {
+      setUploadingKind(null);
+    }
   }
 
   async function handleUploadAudio(file: File) {
-    const asset = await uploadMutation.mutateAsync({
-      kind: "ref_audio",
-      name: file.name,
-      file,
-    });
-    setRefAudioAssetId(asset.id);
-  }
-
-  async function handleDeleteAsset(asset: MediaAsset) {
-    if (protectedAssetIds.has(asset.id)) return;
-    await deleteAssetMutation.mutateAsync(asset.id);
-    if (asset.id === refImageAssetId) {
-      setRefImageAssetId("");
-      setPrompt((prev) => resolvePromptForRefImage(prev, ""));
+    setError(null);
+    if (file.type && !ALLOWED_AUDIO_TYPES.has(file.type)) {
+      setError("Please choose a WAV, MP3, FLAC, OGG, or M4A audio file.");
+      return;
     }
-    if (asset.id === refAudioAssetId) {
-      setRefAudioAssetId("");
+    if (file.size > MAX_AUDIO_BYTES) {
+      setError("That audio clip is too large. Please choose one under 25 MB.");
+      return;
+    }
+    setUploadingKind("audio");
+    try {
+      const asset = await uploadMutation.mutateAsync({
+        kind: "ref_audio",
+        name: file.name,
+        file,
+      });
+      setRefAudioAssetId(asset.id);
+      setAudioLabel(file.name);
+    } catch (err) {
+      setError(formatFriendlyError(err, "Could not upload that audio clip. Please try again."));
+    } finally {
+      setUploadingKind(null);
     }
   }
 
@@ -142,14 +152,18 @@ export function CharacterDialog({
       return;
     }
 
-    const modalities = modalitiesFromMode(mode);
+    const modalities: Modality[] = [];
+    if (refAudioAssetId) modalities.push("voice");
+    if (refImageAssetId) modalities.push("video");
+    if (modalities.length === 0) modalities.push("voice", "video");
+
     const payload: CreatePersonaInput = {
       name: trimmedName,
-      description: description.trim() || null,
+      description: editingCharacter?.description ?? null,
       modalities,
-      prompt: hasLook ? prompt.trim() || null : null,
-      refImageAssetId: hasLook ? refImageAssetId || null : null,
-      refAudioAssetId: hasVoice ? refAudioAssetId || null : null,
+      prompt: editingCharacter?.prompt ?? null,
+      refImageAssetId: refImageAssetId || null,
+      refAudioAssetId: refAudioAssetId || null,
       videoConfig: null,
       audioConfig: null,
     };
@@ -167,137 +181,138 @@ export function CharacterDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-xl">
+      <DialogContent className="max-w-md p-5">
         <DialogHeader>
           <DialogTitle>{editingCharacter ? "Edit Character" : "Create Character"}</DialogTitle>
-          <DialogDescription>
-            Save a look and voice setup to switch into it in one click while live.
-          </DialogDescription>
+          <DialogDescription>Add a name and optional photo or voice clip.</DialogDescription>
         </DialogHeader>
 
-        <form onSubmit={(e) => void handleSubmit(e)} className="mt-5 flex flex-col gap-5">
-          <FieldGroup>
-            <Field>
-              <FieldLabel htmlFor="character-name">Name</FieldLabel>
-              <Input
-                id="character-name"
-                required
-                placeholder="e.g. Cyberpunk Host"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
+        <form onSubmit={(e) => void handleSubmit(e)} className="mt-4 flex flex-col gap-4">
+          <Field>
+            <FieldLabel htmlFor="character-name">Name</FieldLabel>
+            <Input
+              id="character-name"
+              required
+              placeholder="e.g. Cyberpunk Host"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+            />
+          </Field>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            {/* Optional Photo Upload */}
+            <div className="flex flex-col gap-1.5">
+              <FieldLabel htmlFor={photoInputId}>Photo (optional)</FieldLabel>
+              <input
+                ref={photoInputRef}
+                id={photoInputId}
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                className="sr-only"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.currentTarget.value = "";
+                  if (file) void handleUploadPhoto(file);
+                }}
               />
-            </Field>
+              {refImageAssetId ? (
+                <div className="flex h-11 items-center gap-2 rounded-md border border-border bg-surface px-2.5">
+                  {photoPreviewUrl ? (
+                    <img
+                      src={photoPreviewUrl}
+                      alt={photoLabel ?? "Uploaded photo"}
+                      className="size-7 shrink-0 rounded-sm border border-border object-cover"
+                    />
+                  ) : (
+                    <ImageIcon className="size-4 shrink-0 text-accent-foreground" />
+                  )}
+                  <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
+                    {photoLabel ?? "Photo attached"}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Remove photo"
+                    disabled={isBusy}
+                    onClick={() => {
+                      setRefImageAssetId("");
+                      setPhotoLabel(null);
+                      setPhotoPreviewUrl(null);
+                    }}
+                    className="inline-flex size-6 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-tertiary hover:text-foreground disabled:opacity-50"
+                  >
+                    <XIcon className="size-3.5" />
+                  </button>
+                </div>
+              ) : (
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={isBusy}
+                  onClick={() => photoInputRef.current?.click()}
+                  className="w-full justify-start rounded-md"
+                >
+                  {uploadingKind === "photo" ? (
+                    <Spinner data-icon="inline-start" />
+                  ) : (
+                    <UploadSimpleIcon data-icon="inline-start" />
+                  )}
+                  {uploadingKind === "photo" ? "Uploading..." : "Upload photo"}
+                </Button>
+              )}
+            </div>
 
-            <Field>
-              <FieldTitle id={modeLabelId}>What to transform</FieldTitle>
-              <div
-                role="radiogroup"
-                aria-labelledby={modeLabelId}
-                className="grid grid-cols-3 gap-1 rounded-full border border-border bg-surface p-1"
-              >
-                {STUDIO_MODES.map((opt) => {
-                  const selected = mode === opt.value;
-                  return (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      role="radio"
-                      aria-checked={selected}
-                      onClick={() => setMode(opt.value)}
-                      className={cn(
-                        "h-8 rounded-full px-2 text-xs font-semibold transition-colors",
-                        selected
-                          ? "bg-primary text-primary-foreground"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </Field>
-
-            <Field>
-              <FieldLabel htmlFor="character-note">Short note (optional)</FieldLabel>
-              <Input
-                id="character-note"
-                placeholder="e.g. Friday night stream look"
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
+            {/* Optional Audio Upload */}
+            <div className="flex flex-col gap-1.5">
+              <FieldLabel htmlFor={audioInputId}>Audio (optional)</FieldLabel>
+              <input
+                ref={audioInputRef}
+                id={audioInputId}
+                type="file"
+                accept="audio/wav,audio/mpeg,audio/mp3,audio/flac,audio/ogg,audio/mp4,audio/x-m4a,audio/webm"
+                className="sr-only"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.currentTarget.value = "";
+                  if (file) void handleUploadAudio(file);
+                }}
               />
-            </Field>
-          </FieldGroup>
-
-          {hasLook ? (
-            <>
-              <Separator />
-              <div className="flex flex-col gap-4">
-                <PhotoPicker
-                  assets={imageAssets}
-                  selectedAssetId={refImageAssetId}
-                  onSelect={(assetId) => {
-                    setRefImageAssetId(assetId);
-                    setPrompt((prev) => resolvePromptForRefImage(prev, assetId));
-                  }}
-                  onUpload={handleUploadPhoto}
-                  onClear={() => {
-                    setRefImageAssetId("");
-                    setPrompt((prev) => resolvePromptForRefImage(prev, ""));
-                  }}
-                  onDeleteAsset={handleDeleteAsset}
-                  protectedAssetIds={protectedAssetIds}
-                  isBusy={isAssetBusy}
-                />
-
-                <Field>
-                  <FieldLabel htmlFor="character-style">Style or outfit (optional)</FieldLabel>
-                  <Textarea
-                    id="character-style"
-                    placeholder="e.g. Cyberpunk neon jacket, anime style, warm studio lighting..."
-                    value={prompt}
-                    onChange={(e) => setPrompt(e.target.value)}
-                  />
-                  <div className="flex flex-wrap gap-1.5 pt-1">
-                    {STYLE_SUGGESTIONS.map((suggestion) => {
-                      const isSelectedChip = prompt.trim() === suggestion.value;
-                      return (
-                        <button
-                          key={suggestion.label}
-                          type="button"
-                          onClick={() => setPrompt(suggestion.value)}
-                          className={cn(
-                            "rounded-full border px-2.5 py-1 text-xs font-medium transition-colors",
-                            isSelectedChip
-                              ? "border-primary/40 bg-accent-soft text-accent-foreground"
-                              : "border-border bg-surface text-foreground hover:border-primary/40 hover:bg-accent-soft hover:text-accent-foreground",
-                          )}
-                        >
-                          {suggestion.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </Field>
-              </div>
-            </>
-          ) : null}
-
-          {hasVoice ? (
-            <>
-              <Separator />
-              <VoicePicker
-                assets={audioAssets}
-                selectedAssetId={refAudioAssetId}
-                onSelect={setRefAudioAssetId}
-                onUpload={handleUploadAudio}
-                onClear={() => setRefAudioAssetId("")}
-                onDeleteAsset={handleDeleteAsset}
-                protectedAssetIds={protectedAssetIds}
-                isBusy={isAssetBusy}
-              />
-            </>
-          ) : null}
+              {refAudioAssetId ? (
+                <div className="flex h-11 items-center gap-2 rounded-md border border-border bg-surface px-2.5">
+                  <WaveformIcon className="size-4 shrink-0 text-accent-foreground" />
+                  <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
+                    {audioLabel ?? "Audio attached"}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Remove audio"
+                    disabled={isBusy}
+                    onClick={() => {
+                      setRefAudioAssetId("");
+                      setAudioLabel(null);
+                    }}
+                    className="inline-flex size-6 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-tertiary hover:text-foreground disabled:opacity-50"
+                  >
+                    <XIcon className="size-3.5" />
+                  </button>
+                </div>
+              ) : (
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={isBusy}
+                  onClick={() => audioInputRef.current?.click()}
+                  className="w-full justify-start rounded-md"
+                >
+                  {uploadingKind === "audio" ? (
+                    <Spinner data-icon="inline-start" />
+                  ) : (
+                    <UploadSimpleIcon data-icon="inline-start" />
+                  )}
+                  {uploadingKind === "audio" ? "Uploading..." : "Upload audio"}
+                </Button>
+              )}
+            </div>
+          </div>
 
           {error ? (
             <Alert variant="destructive">
@@ -305,11 +320,11 @@ export function CharacterDialog({
             </Alert>
           ) : null}
 
-          <DialogFooter>
+          <DialogFooter className="mt-2">
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
               Cancel
             </Button>
-            <Button type="submit" disabled={isSaving || !name.trim()}>
+            <Button type="submit" disabled={isBusy || !name.trim()}>
               {isSaving ? <Spinner data-icon="inline-start" /> : null}
               {editingCharacter ? "Save changes" : "Create character"}
             </Button>

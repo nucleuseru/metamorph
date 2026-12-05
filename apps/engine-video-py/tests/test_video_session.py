@@ -155,16 +155,16 @@ def test_video_pod_rv2v_and_hot_swap(
             assert upd["assets"]["has_ref_image"] is False
             assert upd["assets"]["prompt_preview"] == "oil painting style"
 
-            # Verify zero-hold telemetry
+            # Verify latency telemetry
             status_resp = client.get(
                 "/session/status",
                 headers={"Authorization": f"Bearer {token}"},
             )
             assert status_resp.status_code == 200
             sync_data = status_resp.json()["sync"]
-            assert sync_data["sync_active"] is False
-            assert sync_data["audio_hold_ms"] == 0.0
-            assert sync_data["video_hold_ms"] == 0.0
+            assert set(sync_data.keys()) == {"video_latency_ms", "audio_latency_ms"}
+            assert sync_data["audio_latency_ms"] == 0.0
+            assert sync_data["video_latency_ms"] >= 0.0
 
 
 def test_partial_video_config_patches_preserve_earlier_overrides(

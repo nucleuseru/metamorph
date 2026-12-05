@@ -1,12 +1,12 @@
 import {
   AudioStartConfig,
   EngineConfigUpdateResponse,
-  EngineSessionStatusResponse,
   Modality,
   OrchestratedSessionStatus,
   ProviderName,
   QualityTier,
   SessionConnectionMode,
+  SessionEngineStatusResponse,
   SessionEvent,
   VideoStartConfig,
 } from "@metamorph/shared";
@@ -43,13 +43,17 @@ const CreateSessionRequest = Schema.Struct({
 
 const SessionConnectionInfo = Schema.Struct({
   mode: SessionConnectionMode,
-  wsUrl: Schema.NullOr(Schema.String),
-  directWsUrl: Schema.NullOr(Schema.String),
+  wsUrl: Schema.String,
   relayWsUrl: Schema.String,
   httpUrl: Schema.NullOr(Schema.String),
   tlsSupported: Schema.Boolean,
   token: Schema.NullOr(Schema.String),
   tokenExpiresAt: Schema.NullOr(Schema.String),
+});
+
+const SessionConnectionsMap = Schema.Struct({
+  voice: Schema.optionalKey(SessionConnectionInfo),
+  video: Schema.optionalKey(SessionConnectionInfo),
 });
 
 const SessionInitialConfig = Schema.Struct({
@@ -84,6 +88,7 @@ export const SessionDetailResponse = Schema.Struct({
   createdAt: Schema.String,
   updatedAt: Schema.String,
   connection: SessionConnectionInfo,
+  connections: SessionConnectionsMap,
   initialConfig: SessionInitialConfig,
 });
 export type SessionDetailResponse = typeof SessionDetailResponse.Type;
@@ -171,7 +176,7 @@ export class SessionsGroup extends HttpApiGroup.make("sessions")
   .add(
     HttpApiEndpoint.get("engineStatus", "/:id/status", {
       params: { id: Schema.String },
-      success: EngineSessionStatusResponse,
+      success: SessionEngineStatusResponse,
       error: [Forbidden, NotFound, Conflict, UnprocessableEntity, BadGateway],
     }),
   )

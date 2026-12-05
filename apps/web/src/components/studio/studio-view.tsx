@@ -6,35 +6,24 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { CharacterDialog } from "@/components/characters/character-dialog";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
   queryKeys,
   useActiveSession,
-  useAssets,
   useCreateSession,
   usePersonas,
   useSessionEngineStatus,
   useStopSession,
   useUpdateSessionConfig,
-  useUploadAsset,
-  useUploadSessionAssets,
 } from "@/hooks/use-api";
+import { ApiError, getSession, subscribeSessionEvents, type SessionDetail } from "@/lib/api-client";
 import {
-  ApiError,
-  getSession,
-  isAssetFetchFallbackError,
-  subscribeSessionEvents,
-  type CreatePersonaInput,
-  type SessionDetail,
-} from "@/lib/api-client";
-import {
+  DEFAULT_VIDEO_PRESET,
   characterSupportsMode,
   formatFriendlyError,
   isCharacterCompatibleWithMode,
   modalitiesFromMode,
   modeFromModalities,
-  resolvePromptForRefImage,
 } from "@/lib/creator-copy";
 import {
   LiveOutputRecorder,
@@ -46,20 +35,12 @@ import {
 import {
   RealtimeSessionClient,
   type EngineStreamPhase,
-  type RealtimeTelemetry,
   type VideoActivityState,
 } from "@/lib/media/session-engine-client";
 import { isWebCodecsH264Supported } from "@/lib/media/video-pipeline";
 
 import { StudioControls, type StudioConfigState } from "./studio-controls";
 import { StudioStage, type StudioViewLayout } from "./studio-stage";
-
-const AV_OFFSET_STORAGE_KEY = "metamorph:av-sync-offset-ms";
-
-function clampManualAvOffset(value: number): number {
-  if (!Number.isFinite(value)) return 0;
-  return Math.max(-250, Math.min(250, Math.round(value / 5) * 5));
-}
 
 const DEFAULT_CONFIG: StudioConfigState = {
   mode: "both",
@@ -101,17 +82,12 @@ export function StudioView() {
   const activeSessionId = activeSession?.id ?? null;
 
   const { data: personas = [] } = usePersonas();
-  const { data: imageAssets = [] } = useAssets("ref_image");
-  const { data: audioAssets = [] } = useAssets("ref_audio");
 
   const createSessionMutation = useCreateSession();
   const stopSessionMutation = useStopSession();
   const updateConfigMutation = useUpdateSessionConfig();
-  const uploadAssetMutation = useUploadAsset();
-  const uploadSessionAssetsMutation = useUploadSessionAssets();
 
   const [config, setConfig] = useState<StudioConfigState>(DEFAULT_CONFIG);
-  const [appliedPrompt, setAppliedPrompt] = useState("");
   const [appliedCharacterParam, setAppliedCharacterParam] = useState(false);
 
   // Media devices & local preview
@@ -124,6 +100,7 @@ export function StudioView() {
   const recordingTimerRef = useRef<number | null>(null);
   const hydratedSessionIdRef = useRef<string | null>(null);
   const autoConnectedSessionIdRef = useRef<string | null>(null);
+  const stoppingSessionIdRef = useRef<string | null>(null);
 
   const [cameras, setCameras] = useState<MediaDeviceOption[]>([]);
   const [microphones, setMicrophones] = useState<MediaDeviceOption[]>([]);
@@ -145,34 +122,28 @@ export function StudioView() {
   const [micMuted, setMicMuted] = useState(false);
   const [camPaused, setCamPaused] = useState(false);
   const [monitorMuted, setMonitorMuted] = useState(true);
-  const [manualAvOffsetMs, setManualAvOffsetMs] = useState(0);
-  const [syncTelemetry, setSyncTelemetry] = useState<RealtimeTelemetry | null>(null);
-  const [viewLayout, setViewLayout] = useState<StudioViewLayout>("pip");
+  const [viewLayout] = useState<StudioViewLayout>("pip");
   const [isRecordingOutput, setIsRecordingOutput] = useState(false);
   const [recordingDurationS, setRecordingDurationS] = useState(0);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [noticeBanner, setNoticeBanner] = useState<string | null>(null);
-  const [saveCharacterOpen, setSaveCharacterOpen] = useState(false);
-  const [characterDraft, setCharacterDraft] = useState<Partial<CreatePersonaInput> | null>(null);
 
   const hasVideo = config.mode === "video" || config.mode === "both";
   const hasVoice = config.mode === "voice" || config.mode === "both";
 
-  const hasLookInput = Boolean(config.refImageAssetId || config.prompt.trim());
+  const hasLookInput = Boolean(config.refImageAssetId);
   const hasVoiceInput = Boolean(config.refAudioAssetId);
   const missingLook = hasVideo && !hasLookInput;
   const missingVoice = hasVoice && !hasVoiceInput;
   const canGoLive = !missingLook && !missingVoice;
   const preflightHint =
     missingLook && missingVoice
-      ? "Pick a target photo (or style) and a voice clip to go live."
+      ? "Select a character with a photo and voice to go live."
       : missingLook
-        ? "Pick a target photo or add a style description to go live."
+        ? "Select a character with a photo to go live."
         : missingVoice
-          ? "Pick or record a target voice clip to go live."
+          ? "Select a character with a voice to go live."
           : null;
-
-  const isStyleDirty = Boolean(activeSession) && config.prompt.trim() !== appliedPrompt.trim();
 
   const isControllable =
     Boolean(activeSessionId) &&
@@ -192,7 +163,6 @@ export function StudioView() {
     micMuted,
     camPaused,
     monitorMuted,
-    manualAvOffsetMs,
     selectedMicId,
     selectedSpeakerId,
   });
@@ -200,28 +170,12 @@ export function StudioView() {
     micMuted,
     camPaused,
     monitorMuted,
-    manualAvOffsetMs,
     selectedMicId,
     selectedSpeakerId,
   };
 
   const patchConfig = useCallback((patch: Partial<StudioConfigState>) => {
     setConfig((prev) => ({ ...prev, ...patch }));
-  }, []);
-
-  // Hydrate persisted manual A/V sync offset on mount
-  useEffect(() => {
-    try {
-      const raw = window.localStorage.getItem(AV_OFFSET_STORAGE_KEY);
-      if (raw !== null) {
-        const parsed = Number(raw);
-        if (Number.isFinite(parsed)) {
-          setManualAvOffsetMs(clampManualAvOffset(parsed));
-        }
-      }
-    } catch {
-      // ignore unavailable storage
-    }
   }, []);
 
   // Enumerate connected media devices on mount
@@ -248,15 +202,19 @@ export function StudioView() {
     }
     const found = personas.find((p) => p.id === initialCharacterParam);
     if (found) {
-      const nextPrompt = resolvePromptForRefImage(found.prompt ?? "", found.refImageAssetId);
+      const nextMode = modeFromModalities(found.modalities);
+      const supportsVideo =
+        (nextMode === "video" || nextMode === "both") && characterSupportsMode(found, "video");
+      const nextPrompt = supportsVideo
+        ? found.prompt?.trim() || DEFAULT_VIDEO_PRESET.value
+        : (found.prompt ?? "");
       patchConfig({
-        mode: modeFromModalities(found.modalities),
+        mode: nextMode,
         personaId: found.id,
         prompt: nextPrompt,
         refImageAssetId: found.refImageAssetId ?? "",
         refAudioAssetId: found.refAudioAssetId ?? "",
       });
-      setAppliedPrompt(nextPrompt);
       setAppliedCharacterParam(true);
     }
   }, [appliedCharacterParam, initialCharacterParam, activeSessionId, personas, patchConfig]);
@@ -268,20 +226,16 @@ export function StudioView() {
     const found = personas.find((p) => p.id === activeSession.personaId);
     if (found) {
       const curr = configRef.current;
-      const nextRefImageAssetId = curr.refImageAssetId || found.refImageAssetId || "";
-      const nextPrompt = resolvePromptForRefImage(
-        curr.prompt || found.prompt || "",
-        nextRefImageAssetId,
-      );
+      const supportsVideo =
+        (curr.mode === "video" || curr.mode === "both") && characterSupportsMode(found, "video");
+      const nextPrompt =
+        curr.prompt || found.prompt?.trim() || (supportsVideo ? DEFAULT_VIDEO_PRESET.value : "");
       patchConfig({
         personaId: found.id,
         prompt: nextPrompt,
-        refImageAssetId: nextRefImageAssetId,
+        refImageAssetId: curr.refImageAssetId || found.refImageAssetId || "",
         refAudioAssetId: curr.refAudioAssetId || found.refAudioAssetId || "",
       });
-      if (!curr.prompt && nextPrompt) {
-        setAppliedPrompt(nextPrompt);
-      }
       hydratedSessionIdRef.current = activeSession.id;
     }
   }, [activeSession, personas, patchConfig]);
@@ -383,7 +337,7 @@ export function StudioView() {
   }, [stopOutputRecordingCleanup]);
 
   const connectEngine = useCallback(async (session: SessionDetail) => {
-    if (engineClientRef.current) return;
+    if (engineClientRef.current || stoppingSessionIdRef.current === session.id) return;
     autoConnectedSessionIdRef.current = session.id;
     micMonitorRef.current?.stop();
     micMonitorRef.current = null;
@@ -396,15 +350,12 @@ export function StudioView() {
         setStreamPhase(phase);
         if (phase === "streaming") {
           setErrorBanner(null);
-        } else if (phase === "disconnected" || phase === "error") {
-          setSyncTelemetry(null);
         }
       },
       onVideoActivityChange: (activity, reason) => {
         setVideoActivity(activity);
         setVideoActivityReason(reason ?? null);
       },
-      onTelemetry: setSyncTelemetry,
       onInputLevel: setInputLevel,
       onOutputLevel: setOutputLevel,
       onSpeechActive: setSpeechActive,
@@ -414,7 +365,6 @@ export function StudioView() {
         ),
       onStopped: (reason) => {
         engineClientRef.current = null;
-        setSyncTelemetry(null);
         if (!reason || reason === "Session stopped") {
           setStreamPhase("disconnected");
         }
@@ -424,6 +374,11 @@ export function StudioView() {
 
     try {
       const preferredVideoCodec = (await isWebCodecsH264Supported()) ? "h264" : "mjpeg";
+      if (stoppingSessionIdRef.current === session.id) {
+        engineClientRef.current?.stop();
+        engineClientRef.current = null;
+        return;
+      }
       await client.connect({
         videoEl: localVideoRef.current,
         renderCanvas: outputCanvasRef.current,
@@ -432,7 +387,6 @@ export function StudioView() {
         micMuted: m.micMuted,
         camPaused: m.camPaused,
         monitorMuted: m.monitorMuted,
-        manualAvOffsetMs: m.manualAvOffsetMs,
         preferredVideoCodec,
         initialOverrides: {
           prompt: session.modalities.includes("video") ? c.prompt.trim() || null : null,
@@ -440,7 +394,9 @@ export function StudioView() {
       });
     } catch (err) {
       engineClientRef.current = null;
-      setSyncTelemetry(null);
+      if (stoppingSessionIdRef.current === session.id) {
+        return;
+      }
       setStreamPhase("error");
       setErrorBanner(
         formatFriendlyError(err, "Could not connect to your live studio. Please try again."),
@@ -454,9 +410,9 @@ export function StudioView() {
     if (!activeSessionId || !session) {
       hydratedSessionIdRef.current = null;
       autoConnectedSessionIdRef.current = null;
+      stoppingSessionIdRef.current = null;
       setSessionStatus(null);
       setStreamPhase("disconnected");
-      setSyncTelemetry(null);
       setVideoActivity(null);
       setVideoActivityReason(null);
       stopOutputRecordingCleanup();
@@ -471,18 +427,12 @@ export function StudioView() {
     setSessionStatus(session.status);
 
     const curr = configRef.current;
-    const sessionPrompt = resolvePromptForRefImage(
-      session.initialConfig.prompt ?? "",
-      session.initialConfig.refImageUrl ? "session_ref_image" : "",
-    );
+    const sessionPrompt = session.initialConfig.prompt ?? "";
     patchConfig({
       mode: modeFromModalities(session.modalities),
       ...(session.personaId && !curr.personaId ? { personaId: session.personaId } : {}),
       ...(!curr.prompt && sessionPrompt ? { prompt: sessionPrompt } : {}),
     });
-    if (!curr.prompt && sessionPrompt) {
-      setAppliedPrompt(sessionPrompt);
-    }
 
     if (
       session.status === "ready" ||
@@ -497,15 +447,23 @@ export function StudioView() {
       (ev) => {
         if (ev.type === "session_status") {
           setSessionStatus(ev.status);
-          if ((ev.status === "ready" || ev.status === "active") && !engineClientRef.current) {
+          if (
+            (ev.status === "ready" || ev.status === "active") &&
+            !engineClientRef.current &&
+            stoppingSessionIdRef.current !== activeSessionId
+          ) {
             void getSession(activeSessionId)
               .then((fresh) => {
+                if (stoppingSessionIdRef.current === activeSessionId) return;
                 qc.setQueryData(queryKeys.activeSession, fresh);
                 void connectEngine(fresh);
               })
               .catch(() => {});
           }
           if (TERMINAL_SESSION_STATUSES.has(ev.status)) {
+            if (stoppingSessionIdRef.current === activeSessionId) {
+              stoppingSessionIdRef.current = null;
+            }
             stopOutputRecordingCleanup();
             engineClientRef.current?.stop();
             engineClientRef.current = null;
@@ -513,31 +471,41 @@ export function StudioView() {
           }
         } else if (ev.type === "session_ready") {
           setSessionStatus(ev.status);
-          if (!engineClientRef.current) {
+          if (!engineClientRef.current && stoppingSessionIdRef.current !== activeSessionId) {
             void getSession(activeSessionId)
               .then((fresh) => {
+                if (stoppingSessionIdRef.current === activeSessionId) return;
                 qc.setQueryData(queryKeys.activeSession, fresh);
                 void connectEngine(fresh);
               })
               .catch(() => {});
           }
         } else if (ev.type === "session_stopped") {
+          if (stoppingSessionIdRef.current === activeSessionId) {
+            stoppingSessionIdRef.current = null;
+          }
           stopOutputRecordingCleanup();
           engineClientRef.current?.stop();
           engineClientRef.current = null;
           setSessionStatus("stopped");
           qc.setQueryData(queryKeys.activeSession, null);
         } else if (ev.type === "session_failed") {
+          const wasUserStopping = stoppingSessionIdRef.current === activeSessionId;
+          if (wasUserStopping) {
+            stoppingSessionIdRef.current = null;
+          }
           stopOutputRecordingCleanup();
           engineClientRef.current?.stop();
           engineClientRef.current = null;
           setSessionStatus("failed");
-          setErrorBanner(
-            formatFriendlyError(
-              ev.reason,
-              "Your live session ended unexpectedly. Please try starting again.",
-            ),
-          );
+          if (!wasUserStopping) {
+            setErrorBanner(
+              formatFriendlyError(
+                ev.reason,
+                "Your live session ended unexpectedly. Please try starting again.",
+              ),
+            );
+          }
           qc.setQueryData(queryKeys.activeSession, null);
         }
       },
@@ -565,7 +533,8 @@ export function StudioView() {
         session.status === "active" ||
         session.status === "disconnect_grace") &&
       !engineClientRef.current &&
-      autoConnectedSessionIdRef.current !== session.id
+      autoConnectedSessionIdRef.current !== session.id &&
+      stoppingSessionIdRef.current !== session.id
     ) {
       void connectEngine(session);
     }
@@ -586,7 +555,6 @@ export function StudioView() {
         ...(hasVideo && config.refImageAssetId ? { refImageAssetId: config.refImageAssetId } : {}),
         ...(hasVoice && config.refAudioAssetId ? { refAudioAssetId: config.refAudioAssetId } : {}),
       });
-      setAppliedPrompt(hasVideo ? config.prompt.trim() : "");
     } catch (err) {
       if (err instanceof ApiError && err.status === 409 && err.existingSessionId) {
         try {
@@ -606,15 +574,17 @@ export function StudioView() {
 
   async function handleStopSession() {
     if (!activeSession) return;
+    stoppingSessionIdRef.current = activeSession.id;
+    setSessionStatus("stopping");
     setErrorBanner(null);
     setNoticeBanner(null);
-    setSyncTelemetry(null);
     stopOutputRecordingCleanup();
     engineClientRef.current?.stop();
     engineClientRef.current = null;
     try {
       await stopSessionMutation.mutateAsync(activeSession.id);
     } catch (err) {
+      stoppingSessionIdRef.current = null;
       setErrorBanner(formatFriendlyError(err, "Could not end the session. Please try again."));
     }
   }
@@ -631,7 +601,11 @@ export function StudioView() {
       const nextMode = characterSupportsMode(found, config.mode)
         ? config.mode
         : modeFromModalities(found.modalities);
-      const nextPrompt = resolvePromptForRefImage(found.prompt ?? "", found.refImageAssetId);
+      const applyLook =
+        (nextMode === "video" || nextMode === "both") && characterSupportsMode(found, "video");
+      const nextPrompt = applyLook
+        ? found.prompt?.trim() || DEFAULT_VIDEO_PRESET.value
+        : (found.prompt ?? "");
       patchConfig({
         mode: nextMode,
         personaId: found.id,
@@ -639,7 +613,6 @@ export function StudioView() {
         refImageAssetId: found.refImageAssetId ?? "",
         refAudioAssetId: found.refAudioAssetId ?? "",
       });
-      setAppliedPrompt(nextPrompt);
       return;
     }
 
@@ -649,8 +622,8 @@ export function StudioView() {
 
     const applyLook = hasVideo && characterSupportsMode(found, "video");
     const nextPrompt = applyLook
-      ? resolvePromptForRefImage(found.prompt ?? "", found.refImageAssetId)
-      : "";
+      ? found.prompt?.trim() || DEFAULT_VIDEO_PRESET.value
+      : (found.prompt ?? "");
 
     patchConfig({
       personaId: found.id,
@@ -662,9 +635,6 @@ export function StudioView() {
         : {}),
       ...(hasVoice && found.refAudioAssetId ? { refAudioAssetId: found.refAudioAssetId } : {}),
     });
-    if (applyLook) {
-      setAppliedPrompt(nextPrompt);
-    }
 
     if (isControllable) {
       setErrorBanner(null);
@@ -702,166 +672,16 @@ export function StudioView() {
         id: activeSession.id,
         body: { prompt: nextPrompt },
       });
-      setAppliedPrompt(nextPrompt);
     } catch (err) {
       setErrorBanner(formatFriendlyError(err, "Could not update your look. Please try again."));
     }
   }
 
   function handlePickStyleSuggestion(value: string) {
-    patchConfig({ prompt: value, personaId: "" });
+    patchConfig({ prompt: value });
     if (activeSession && isControllable) {
       void handleApplyPrompt(value);
     }
-  }
-
-  function applyRefImageState(assetId: string) {
-    const prevPrompt = configRef.current.prompt;
-    const nextPrompt = resolvePromptForRefImage(prevPrompt, assetId);
-    const promptChanged = nextPrompt !== prevPrompt;
-    patchConfig({
-      refImageAssetId: assetId,
-      personaId: "",
-      ...(promptChanged ? { prompt: nextPrompt } : {}),
-    });
-    return { nextPrompt, promptChanged };
-  }
-
-  async function handleClearRefImage() {
-    const { nextPrompt, promptChanged } = applyRefImageState("");
-    if (!activeSession || !isControllable) return;
-    setErrorBanner(null);
-    try {
-      await updateConfigMutation.mutateAsync({
-        id: activeSession.id,
-        body: {
-          clearRefImage: true,
-          ...(promptChanged ? { prompt: nextPrompt } : {}),
-        },
-      });
-      if (promptChanged) {
-        setAppliedPrompt(nextPrompt);
-      }
-    } catch (err) {
-      setErrorBanner(formatFriendlyError(err, "Could not clear the photo. Please try again."));
-    }
-  }
-
-  async function handleSelectRefImageAsset(assetId: string) {
-    const { nextPrompt, promptChanged } = applyRefImageState(assetId);
-    if (!activeSession || !isControllable) return;
-    setErrorBanner(null);
-    try {
-      await updateConfigMutation.mutateAsync({
-        id: activeSession.id,
-        body: {
-          ...(assetId ? { refImageAssetId: assetId } : { clearRefImage: true }),
-          ...(promptChanged ? { prompt: nextPrompt } : {}),
-        },
-      });
-      if (promptChanged) {
-        setAppliedPrompt(nextPrompt);
-      }
-    } catch (err) {
-      setErrorBanner(formatFriendlyError(err, "Could not switch the photo. Please try again."));
-    }
-  }
-
-  async function handleSelectRefAudioAsset(assetId: string) {
-    patchConfig({ refAudioAssetId: assetId, personaId: "" });
-    if (!activeSession || !isControllable || !assetId) return;
-    setErrorBanner(null);
-    try {
-      await updateConfigMutation.mutateAsync({
-        id: activeSession.id,
-        body: { refAudioAssetId: assetId },
-      });
-    } catch (err) {
-      setErrorBanner(
-        formatFriendlyError(err, "Could not switch the voice clip. Please try again."),
-      );
-    }
-  }
-
-  async function handleUploadRefImage(file: File) {
-    setErrorBanner(null);
-    try {
-      const asset = await uploadAssetMutation.mutateAsync({
-        kind: "ref_image",
-        name: file.name,
-        file,
-      });
-      const { nextPrompt, promptChanged } = applyRefImageState(asset.id);
-      if (activeSession && isControllable) {
-        try {
-          await updateConfigMutation.mutateAsync({
-            id: activeSession.id,
-            body: {
-              refImageAssetId: asset.id,
-              ...(promptChanged ? { prompt: nextPrompt } : {}),
-            },
-          });
-        } catch (err) {
-          if (isAssetFetchFallbackError(err)) {
-            const form = new FormData();
-            form.append("ref_image", file);
-            if (promptChanged) {
-              form.append("prompt", nextPrompt);
-            }
-            await uploadSessionAssetsMutation.mutateAsync({
-              id: activeSession.id,
-              formData: form,
-            });
-          } else {
-            throw err;
-          }
-        }
-        if (promptChanged) {
-          setAppliedPrompt(nextPrompt);
-        }
-      }
-    } catch (err) {
-      setErrorBanner(formatFriendlyError(err, "Could not upload that photo. Please try again."));
-    }
-  }
-
-  async function handleUploadRefAudio(file: File) {
-    setErrorBanner(null);
-    try {
-      const asset = await uploadAssetMutation.mutateAsync({
-        kind: "ref_audio",
-        name: file.name,
-        file,
-      });
-      patchConfig({ refAudioAssetId: asset.id, personaId: "" });
-      if (activeSession && isControllable) {
-        try {
-          await updateConfigMutation.mutateAsync({
-            id: activeSession.id,
-            body: { refAudioAssetId: asset.id },
-          });
-        } catch (err) {
-          if (isAssetFetchFallbackError(err)) {
-            const form = new FormData();
-            form.append("ref_audio", file);
-            await uploadSessionAssetsMutation.mutateAsync({
-              id: activeSession.id,
-              formData: form,
-            });
-          } else {
-            throw err;
-          }
-        }
-      }
-    } catch (err) {
-      setErrorBanner(
-        formatFriendlyError(err, "Could not upload that voice clip. Please try again."),
-      );
-    }
-  }
-
-  function handleClearRefAudio() {
-    patchConfig({ refAudioAssetId: "", personaId: "" });
   }
 
   async function handleToggleRecordOutput() {
@@ -909,31 +729,6 @@ export function StudioView() {
     }
   }
 
-  function handleManualAvOffsetChange(nextOffset: number) {
-    const clamped = clampManualAvOffset(nextOffset);
-    setManualAvOffsetMs(clamped);
-    engineClientRef.current?.setManualAvOffsetMs(clamped);
-    try {
-      window.localStorage.setItem(AV_OFFSET_STORAGE_KEY, String(clamped));
-    } catch {
-      // ignore unavailable storage
-    }
-  }
-
-  function handleOpenSaveCharacter() {
-    const modalities = modalitiesFromMode(config.mode);
-    setCharacterDraft({
-      name: "",
-      modalities,
-      prompt: hasVideo ? config.prompt.trim() || null : null,
-      refImageAssetId: hasVideo ? config.refImageAssetId || null : null,
-      refAudioAssetId: hasVoice ? config.refAudioAssetId || null : null,
-      videoConfig: null,
-      audioConfig: null,
-    });
-    setSaveCharacterOpen(true);
-  }
-
   return (
     <div className="flex flex-col gap-6">
       {noticeBanner ? (
@@ -975,8 +770,6 @@ export function StudioView() {
           selectedCameraId={selectedCameraId}
           selectedMicId={selectedMicId}
           selectedSpeakerId={selectedSpeakerId}
-          syncTelemetry={syncTelemetry}
-          manualAvOffsetMs={manualAvOffsetMs}
           isStarting={createSessionMutation.isPending}
           isStopping={stopSessionMutation.isPending}
           canGoLive={canGoLive}
@@ -996,7 +789,6 @@ export function StudioView() {
             setMonitorMuted(next);
             engineClientRef.current?.setMonitorMuted(next);
           }}
-          onToggleViewLayout={() => setViewLayout((prev) => (prev === "pip" ? "split" : "pip"))}
           onToggleRecordOutput={() => void handleToggleRecordOutput()}
           onCaptureOutputSnapshot={() => void handleCaptureOutputSnapshot()}
           onSelectCamera={setSelectedCameraId}
@@ -1008,7 +800,6 @@ export function StudioView() {
             setSelectedSpeakerId(id);
             void engineClientRef.current?.setSpeakerDevice(id);
           }}
-          onManualAvOffsetChange={handleManualAvOffsetChange}
           onStartSession={() => void handleStartSession()}
           onStopSession={() => void handleStopSession()}
         />
@@ -1017,35 +808,12 @@ export function StudioView() {
           config={config}
           isSessionActive={Boolean(activeSession)}
           isApplyingConfig={updateConfigMutation.isPending}
-          isUploadingAsset={uploadAssetMutation.isPending || uploadSessionAssetsMutation.isPending}
-          isStyleDirty={isStyleDirty}
           personas={personas}
-          imageAssets={imageAssets}
-          audioAssets={audioAssets}
           onChange={patchConfig}
           onSelectCharacter={(id) => void handleSelectCharacter(id)}
-          onApplyPrompt={() => void handleApplyPrompt()}
           onPickStyleSuggestion={handlePickStyleSuggestion}
-          onClearRefImage={() => void handleClearRefImage()}
-          onUploadRefImage={handleUploadRefImage}
-          onUploadRefAudio={handleUploadRefAudio}
-          onClearRefAudio={handleClearRefAudio}
-          onSelectRefImageAsset={(id) => void handleSelectRefImageAsset(id)}
-          onSelectRefAudioAsset={(id) => void handleSelectRefAudioAsset(id)}
-          onSaveAsCharacter={handleOpenSaveCharacter}
         />
       </div>
-
-      <CharacterDialog
-        open={saveCharacterOpen}
-        onOpenChange={setSaveCharacterOpen}
-        editingCharacter={null}
-        initialDraft={characterDraft}
-        onSaved={(saved) => {
-          patchConfig({ personaId: saved.id });
-          setNoticeBanner(`Saved character "${saved.name}".`);
-        }}
-      />
     </div>
   );
 }

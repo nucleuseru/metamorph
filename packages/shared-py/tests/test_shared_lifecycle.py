@@ -80,7 +80,7 @@ def test_disconnect_grace_timeout_and_reconnect_cancellation(
         shutdown_callback=_on_shutdown,
         webhook_transport=recorder,
     )
-    token = mint_jwt(jwks_signer, modalities=["voice", "video"])
+    token = mint_jwt(jwks_signer, modalities=["voice"])
 
     with TestClient(app) as client:
         with client.websocket_connect("/ws/session") as ws1:

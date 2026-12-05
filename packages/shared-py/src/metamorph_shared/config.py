@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -62,6 +63,7 @@ class BaseEngineSettings(BaseSettings):
     allowed_asset_hosts: str = ""
 
     # GPU / runtime defaults
+    backend: Literal["gpu", "mock"] = "gpu"
     device: str = "cuda"
     dtype: str = "bfloat16"
     warmup_on_startup: bool = True
@@ -72,9 +74,9 @@ class BaseEngineSettings(BaseSettings):
     stats_interval_s: float = Field(default=1.0, gt=0.1, le=60.0)
 
     @property
-    def enabled_modalities(self) -> tuple[Modality, ...]:
-        """Return tuple of enabled modalities on this instance."""
-        return ()
+    def modality(self) -> Modality:
+        """Return the single modality served by this engine instance."""
+        raise NotImplementedError("Engine settings must define `modality`.")
 
     @property
     def cors_origins_list(self) -> list[str]:

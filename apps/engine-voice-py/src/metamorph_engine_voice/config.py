@@ -42,9 +42,9 @@ class VoiceEngineSettings(BaseEngineSettings):
     voice_hift_left_context_s: float = Field(default=0.25, ge=0.05, le=2.0)
 
     @property
-    def enabled_modalities(self) -> tuple[Modality, ...]:
-        """Return voice-only modality tuple."""
-        return ("voice",)
+    def modality(self) -> Modality:
+        """Return voice modality."""
+        return "voice"
 
 
 @lru_cache(maxsize=1)

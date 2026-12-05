@@ -41,7 +41,7 @@ async def get_session_status(
         instance_id=settings.instance_id,
         user_id=lifecycle.active_user_id or claims.sub,
         lifecycle_state=str(lifecycle.state),
-        enabled_modalities=list(settings.enabled_modalities),
+        modality=settings.modality,
         connected=lifecycle.connected,
         active_session_id=active.session_id if active is not None else None,
         disconnect_countdown_s=lifecycle.disconnect_countdown_remaining_s(),
