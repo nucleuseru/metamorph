@@ -20,10 +20,10 @@ class AudioSessionConfig:
     output_codec: AudioCodec = AudioCodec.PCM_F32LE
     input_sample_rate: int = 22050
     output_sample_rate: int = 22050
-    diffusion_steps: int = 20
+    diffusion_steps: int = 30
     cfg_rate: float = 0.7
     block_time_s: float = 0.32
-    vad_threshold_db: float = -48.0
+    vad_threshold_db: float = -38.0
     passthrough: bool = False
 
 
@@ -336,13 +336,14 @@ class RmsHangoverVad:
 
     def __init__(
         self,
-        threshold_db: float = -45.0,
-        hangover_s: float = 0.3,
+        threshold_db: float = -38.0,
+        hangover_s: float = 0.25,
         *,
         subframe_ms: float = 20.0,
         adaptive_noise_floor: bool = False,
-        noise_margin_db: float = 10.0,
+        noise_margin_db: float = 14.0,
         max_noise_floor_db: float = -30.0,
+        highpass_hz: float = 80.0,
     ) -> None:
         self._threshold_db = threshold_db
         self._hangover_s = hangover_s
@@ -350,8 +351,12 @@ class RmsHangoverVad:
         self._adaptive_noise_floor = adaptive_noise_floor
         self._noise_margin_db = noise_margin_db
         self._max_noise_floor_db = max_noise_floor_db
+        self._highpass_hz = highpass_hz
         self._remaining_hangover_s = 0.0
         self._noise_floor_db: float | None = None
+        self._hp_sr: int | None = None
+        self._hp_len: int | None = None
+        self._hp_gain: np.ndarray | None = None
 
     @property
     def noise_floor_db(self) -> float | None:
@@ -362,19 +367,39 @@ class RmsHangoverVad:
         """Update base energy threshold dynamically."""
         self._threshold_db = threshold_db
 
+    def _highpass(self, samples: np.ndarray, sample_rate: int) -> np.ndarray:
+        """Remove DC offset and sub-80 Hz rumble via 2nd-order Butterworth frequency-domain HPF."""
+        arr = np.asarray(samples, dtype=np.float32)
+        centered = arr - float(np.mean(arr))
+        if self._highpass_hz <= 0.0 or centered.size < 4 or sample_rate <= 2.0 * self._highpass_hz:
+            return centered
+        if self._hp_sr != sample_rate or self._hp_len != centered.size or self._hp_gain is None:
+            freqs = np.fft.rfftfreq(centered.size, d=1.0 / float(sample_rate))
+            gain = np.zeros_like(freqs, dtype=np.float32)
+            nz = freqs > 0.0
+            gain[nz] = (1.0 / np.sqrt(1.0 + (self._highpass_hz / freqs[nz]) ** 4)).astype(
+                np.float32
+            )
+            self._hp_sr = sample_rate
+            self._hp_len = centered.size
+            self._hp_gain = gain
+        spec = np.fft.rfft(centered) * self._hp_gain
+        return np.fft.irfft(spec, n=centered.size).astype(np.float32, copy=False)
+
     def is_speech(self, samples: np.ndarray, sample_rate: int) -> bool:
         """Return True if any sub-frame exceeds threshold or within hangover tail."""
         if samples.size == 0 or sample_rate <= 0:
             return False
 
+        filtered = self._highpass(samples, sample_rate)
         frame_len = max(1, round(sample_rate * self._subframe_ms / 1000.0))
-        n_full = samples.shape[0] // frame_len
+        n_full = filtered.shape[0] // frame_len
         subframe_rms: list[float] = []
         if n_full > 0:
-            frames = samples[: n_full * frame_len].reshape(n_full, frame_len)
+            frames = filtered[: n_full * frame_len].reshape(n_full, frame_len)
             rms_arr = np.sqrt(np.mean(np.square(frames, dtype=np.float32), axis=1))
             subframe_rms.extend(float(v) for v in rms_arr)
-        rem = samples[n_full * frame_len :]
+        rem = filtered[n_full * frame_len :]
         if rem.size > 0:
             subframe_rms.append(float(np.sqrt(np.mean(np.square(rem, dtype=np.float32)))))
 

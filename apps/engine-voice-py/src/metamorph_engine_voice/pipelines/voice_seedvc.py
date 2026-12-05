@@ -340,6 +340,8 @@ class SeedVCVoiceSession(VoiceSession):
         self._out_seq = 0
         self._pending_in = np.zeros(0, dtype=np.float32)
         self._pending_start_pts_us: int | None = None
+        self._rms_in_ema: float | None = None
+        self._rms_out_ema: float | None = None
         self._resampler_in: StatefulAudioResampler | None = None
         self._resampler_in_sr: int | None = None
         self._resampler_out: StatefulAudioResampler | None = None
@@ -412,6 +414,8 @@ class SeedVCVoiceSession(VoiceSession):
             1, 1, self._sola_buffer_frame, device=device, dtype=torch.float32
         )
         self._sola_is_silent = True
+        self._rms_in_ema = None
+        self._rms_out_ema = None
         self._fade_in_window = (
             torch.sin(
                 0.5 * np.pi * torch.linspace(0.0, 1.0, steps=self._sola_buffer_frame, device=device)
@@ -571,6 +575,28 @@ class SeedVCVoiceSession(VoiceSession):
                     emitted_np = self._resample_outgoing(
                         emitted_tensor, self._config.output_sample_rate
                     )
+                    if (
+                        not self._config.passthrough
+                        and self._pipeline.has_reference_audio
+                        and emitted_np.size > 0
+                    ):
+                        in_rms = float(np.sqrt(np.mean(np.square(block, dtype=np.float32))))
+                        out_rms = float(np.sqrt(np.mean(np.square(emitted_np, dtype=np.float32))))
+                        if out_rms > 1e-5:
+                            if self._rms_in_ema is None or self._rms_out_ema is None:
+                                self._rms_in_ema = in_rms
+                                self._rms_out_ema = out_rms
+                            else:
+                                alpha = 0.25
+                                self._rms_in_ema = (1.0 - alpha) * self._rms_in_ema + alpha * in_rms
+                                self._rms_out_ema = (
+                                    1.0 - alpha
+                                ) * self._rms_out_ema + alpha * out_rms
+                        if self._rms_in_ema is not None and self._rms_out_ema is not None:
+                            gain = float(
+                                np.clip(self._rms_in_ema / max(self._rms_out_ema, 1e-5), 0.1, 1.5)
+                            )
+                            emitted_np = emitted_np * gain
                     emitted_np = soft_limit_audio(emitted_np)
 
         self._out_seq += 1

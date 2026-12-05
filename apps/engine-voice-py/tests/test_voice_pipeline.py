@@ -648,7 +648,7 @@ def test_seedvc_warmup_exercises_infer_window_and_vocoder_runs_outside_autocast(
     assert len(voiced_outs) == 1
     assert bool(voiced_outs[0].flags & FrameFlags.SPEECH_ACTIVE) is True
     assert state["cfm_calls"] == 2
-    assert state["diffusion_steps"] == [2, 20]
+    assert state["diffusion_steps"] == [2, 30]
     assert state["hift_autocast_depths"] == [0, 0]
     assert state["hift_dtypes"] == [np.float32, np.float32]
 
@@ -695,18 +695,18 @@ def test_prepare_reference_audio_trims_silence_removes_dc_and_normalizes() -> No
 def test_voice_engine_defaults_favor_high_clarity() -> None:
     """Verify balanced 20-step Seed-VC & fast startup parameters stay internally consistent."""
     settings = VoiceEngineSettings()
-    assert settings.voice_diffusion_steps == 20
+    assert settings.voice_diffusion_steps == 30
     assert settings.voice_warmup_diffusion_steps == 2
     assert settings.voice_model_dir == "/models"
     assert settings.voice_cfg_rate == 0.7
-    assert settings.voice_max_prompt_length_s == 8.0
-    assert settings.voice_extra_context_left_s == 3.0
-    assert settings.voice_extra_dit_context_left_s == 1.5
+    assert settings.voice_max_prompt_length_s == 12.0
+    assert settings.voice_extra_context_left_s == 6.0
+    assert settings.voice_extra_dit_context_left_s == 3.0
     assert settings.voice_extra_context_right_s == 0.12
     assert settings.voice_crossfade_s == 0.08
     assert settings.voice_block_time_s == 0.32
-    assert settings.voice_vad_hangover_s == 0.5
-    assert settings.voice_vad_threshold_db == -48.0
+    assert settings.voice_vad_hangover_s == 0.25
+    assert settings.voice_vad_threshold_db == -38.0
 
     session_cfg = AudioSessionConfig()
     assert session_cfg.diffusion_steps == settings.voice_diffusion_steps
@@ -1951,6 +1951,152 @@ def test_seedvc_accel_hoisted_euler_fast_lr_silence_sola_and_graph_fallback(
     # Subsequent consecutive silent blocks skip SOLA conv1d completely
     sess.push_audio(AudioChunkIn(silent_blk, 22050, AudioCodec.PCM_S16LE, seq=3, pts_us=640_000))
     assert conv_calls == after_first_silence
+
+
+def test_seedvc_session_matches_output_rms_to_input_rms() -> None:
+    """Verify SeedVCVoiceSession attenuates loud model output to match soft mic input."""
+    from metamorph_engine_voice.config import VoiceEngineSettings
+    from metamorph_engine_voice.pipelines.base import AudioChunkIn, AudioSessionConfig
+    from metamorph_engine_voice.pipelines.voice_seedvc import SeedVCVoiceSession
+    from metamorph_shared.protocol import AudioCodec
+
+    cpu_dev = types.SimpleNamespace(type="cpu")
+
+    class _MatTensor:
+        def __init__(self, arr: Any) -> None:
+            self.arr: Any = np.asarray(arr, dtype=np.float32)
+            self.device = cpu_dev
+
+        @property
+        def shape(self) -> tuple[int, ...]:
+            return tuple(self.arr.shape)
+
+        def clone(self) -> _MatTensor:
+            return _MatTensor(self.arr.copy())
+
+        def detach(self) -> _MatTensor:
+            return self
+
+        def cpu(self) -> _MatTensor:
+            return self
+
+        def to(self, _device: Any) -> _MatTensor:
+            return self
+
+        def numpy(self) -> np.ndarray:
+            return np.asarray(self.arr, dtype=np.float32)
+
+        def unsqueeze(self, dim: int) -> _MatTensor:
+            return _MatTensor(np.expand_dims(self.arr, axis=dim))
+
+        def squeeze(self, dim: int) -> _MatTensor:
+            return _MatTensor(np.squeeze(self.arr, axis=dim))
+
+        def numel(self) -> int:
+            return int(self.arr.size)
+
+        def item(self) -> float:
+            return float(self.arr.reshape(-1)[0])
+
+        def __getitem__(self, item: Any) -> _MatTensor:
+            return _MatTensor(self.arr[item])
+
+        def __setitem__(self, item: Any, val: Any) -> None:
+            v = val.arr if isinstance(val, _MatTensor) else val
+            self.arr[item] = v
+
+        def __pow__(self, p: float) -> _MatTensor:
+            return _MatTensor(self.arr**p)
+
+        def __mul__(self, other: Any) -> _MatTensor:
+            v = other.arr if isinstance(other, _MatTensor) else other
+            return _MatTensor(self.arr * v)
+
+        def __rmul__(self, other: Any) -> _MatTensor:
+            v = other.arr if isinstance(other, _MatTensor) else other
+            return _MatTensor(v * self.arr)
+
+        def __add__(self, other: Any) -> _MatTensor:
+            v = other.arr if isinstance(other, _MatTensor) else other
+            return _MatTensor(self.arr + v)
+
+        def __rsub__(self, other: Any) -> _MatTensor:
+            v = other.arr if isinstance(other, _MatTensor) else other
+            return _MatTensor(v - self.arr)
+
+        def __truediv__(self, other: Any) -> _MatTensor:
+            v = other.arr if isinstance(other, _MatTensor) else other
+            return _MatTensor(self.arr / v)
+
+    class _NullCtx:
+        def __enter__(self) -> None:
+            pass
+
+        def __exit__(self, *_a: object) -> None:
+            pass
+
+    sola_torch = types.SimpleNamespace(
+        float32=np.float32,
+        zeros=lambda *s, **_kw: _MatTensor(np.zeros(s, dtype=np.float32)),
+        ones=lambda *s, **_kw: _MatTensor(np.ones(s, dtype=np.float32)),
+        zeros_like=lambda t: _MatTensor(np.zeros_like(t.arr)),
+        from_numpy=lambda a: _MatTensor(a),
+        linspace=lambda a, b, steps=1, **_kw: _MatTensor(
+            np.linspace(a, b, steps, dtype=np.float32)
+        ),
+        sin=lambda t: _MatTensor(np.sin(t.arr)),
+        sqrt=lambda t: _MatTensor(np.sqrt(t.arr)),
+        argmax=lambda t, dim=0: _MatTensor(np.array([int(np.argmax(t.arr))])),
+        inference_mode=lambda: _NullCtx(),
+    )
+    sola_f = types.SimpleNamespace(
+        conv1d=lambda x, w: _MatTensor(
+            np.array(
+                [
+                    [
+                        [
+                            float(np.sum(x.arr[0, 0, i : i + w.shape[-1]] * w.arr[0, 0]))
+                            for i in range(x.shape[-1] - w.shape[-1] + 1)
+                        ]
+                    ]
+                ],
+                dtype=np.float32,
+            )
+        ),
+        pad=lambda t, p: _MatTensor(np.pad(t.arr, (p[0], p[1]))),
+    )
+    fake_ta = types.SimpleNamespace(
+        transforms=types.SimpleNamespace(
+            Resample=lambda **_kw: types.SimpleNamespace(to=lambda _d: lambda x: x)
+        )
+    )
+    loaded = types.SimpleNamespace(
+        torch=sola_torch,
+        torchaudio=fake_ta,
+        F=sola_f,
+        device=cpu_dev,
+        sr=22050,
+    )
+    loud_model_out = (0.8 * np.sin(2.0 * np.pi * 220.0 * np.arange(16000) / 22050.0)).astype(
+        np.float32
+    )
+    fake_pipe = types.SimpleNamespace(
+        settings=VoiceEngineSettings(voice_vad_backend="rms", voice_vad_hangover_s=0.0),
+        infer_lock=_NullCtx(),
+        cuda_stream=None,
+        has_reference_audio=True,
+        require_loaded=lambda: loaded,
+        infer_window=lambda **_kw: _MatTensor(loud_model_out.copy()),
+    )
+    sess = SeedVCVoiceSession(cast(Any, fake_pipe), AudioSessionConfig(vad_threshold_db=-38.0))
+    soft_in = (0.08 * np.sin(2.0 * np.pi * 220.0 * np.arange(7056) / 22050.0)).astype(np.float32)
+    outs = sess.push_audio(AudioChunkIn(soft_in, 22050, AudioCodec.PCM_F32LE, seq=1, pts_us=0))
+    assert len(outs) == 1
+    out_samples = np.frombuffer(outs[0].payload, dtype=np.float32)
+    in_rms = float(np.sqrt(np.mean(np.square(soft_in))))
+    out_rms = float(np.sqrt(np.mean(np.square(out_samples))))
+    assert out_rms < 0.15
+    assert abs(out_rms - in_rms) < 0.03
 
 
 def test_hift_conv_stft_istft_roundtrip_and_no_sync() -> None:

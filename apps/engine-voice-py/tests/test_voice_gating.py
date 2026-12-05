@@ -57,3 +57,11 @@ def test_rms_vad_hangover_handles_short_and_default_durations() -> None:
     assert default_vad.is_speech(voiced, sr) is True
     assert default_vad.is_speech(silent, sr) is True
     assert default_vad.is_speech(silent, sr) is False
+
+
+def test_rms_vad_rejects_dc_offset_and_sub_80hz_rumble() -> None:
+    """DC offset and low-frequency rumble below 80 Hz are attenuated before VAD."""
+    sr = 22050
+    rumble = _tone(0.03, 5292, sr=sr, freq=25.0) + 0.05
+    vad = RmsHangoverVad(threshold_db=-38.0, hangover_s=0.0)
+    assert vad.is_speech(rumble.astype(np.float32), sr) is False
