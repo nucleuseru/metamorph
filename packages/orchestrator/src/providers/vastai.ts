@@ -26,16 +26,56 @@ export interface VastAiConfig {
   readonly minCpuRamGb?: number | undefined;
   /** Minimum CUDA compute capability * 100 (default: 800 for Ampere sm_80+, required by PyTorch cu128 and native BF16). */
   readonly minComputeCap?: number | undefined;
+  /** Minimum remaining rental duration in seconds (default: 3600). Set to 0 to disable. */
+  readonly minDurationSec?: number | undefined;
+  /** Optional preferred country/region substrings (case-insensitive) matched against Vast.ai `geolocation`. */
+  readonly preferredGeolocations?: ReadonlyArray<string> | undefined;
+  /** Maximum number of candidate offers fetched per search tier for local scoring (default: 64). */
+  readonly offerPoolLimit?: number | undefined;
   /** Optional HTTPS/WSS reverse proxy base URL if Vast instances sit behind a TLS gateway. */
   readonly tlsProxyBaseUrl?: string | undefined;
 }
 
 const VastOffer = Schema.Struct({
   id: Schema.Int,
+  machine_id: Schema.optionalKey(Schema.NullOr(Schema.Int)),
+  host_id: Schema.optionalKey(Schema.NullOr(Schema.Int)),
   gpu_name: Schema.optionalKey(Schema.String),
   gpu_ram: Schema.optionalKey(Schema.Finite),
   dph_total: Schema.optionalKey(Schema.Finite),
+  dlperf: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  total_flops: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  gpu_mem_bw: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  pcie_bw: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  cpu_ram: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  cpu_cores_effective: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  disk_bw: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  inet_down: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  inet_up: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  inet_down_cost: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  inet_up_cost: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  storage_cost: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  reliability: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  duration: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  compute_cap: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  cuda_max_good: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  driver_version: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  geolocation: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  static_ip: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
+  direct_port_count: Schema.optionalKey(Schema.NullOr(Schema.Int)),
 });
+
+export type VastOfferInfo = typeof VastOffer.Type;
+
+export interface VastOfferScoreBreakdown {
+  readonly total: number;
+  readonly effectiveDphUsd: number;
+  readonly cost: number;
+  readonly compute: number;
+  readonly network: number;
+  readonly reliability: number;
+  readonly region: number;
+}
 
 const VastSearchResponse = Schema.Struct({
   offers: Schema.Array(VastOffer),
@@ -123,6 +163,124 @@ const extractInstanceIdFromLabel = (label: string | null | undefined): string | 
   return suffix === "" ? null : suffix;
 };
 
+const clamp01 = (value: number): number => Math.max(0, Math.min(1, value));
+
+const logNorm = (value: number | null | undefined, target: number, fallback = 0.35): number => {
+  if (value === null || value === undefined || !Number.isFinite(value) || value <= 0) {
+    return fallback;
+  }
+  return clamp01(Math.log1p(value) / Math.log1p(target));
+};
+
+const normReliability = (value: number | null | undefined, fallback = 0.5): number => {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return fallback;
+  }
+  // Map [0.90, 1.0] -> [0, 1] so differences between 0.95 and 0.999 are meaningful.
+  return clamp01((value - 0.9) / 0.1);
+};
+
+const matchesPreferredGeolocation = (
+  geolocation: string | null | undefined,
+  preferred: ReadonlyArray<string> | undefined,
+): number => {
+  if (!preferred || preferred.length === 0) return 1;
+  if (!geolocation) return 0;
+  const hay = geolocation.toLowerCase();
+  return preferred.some((token) => hay.includes(token.trim().toLowerCase())) ? 1 : 0;
+};
+
+const computeEffectiveDph = (offer: VastOfferInfo, request: ProvisionRequest): number => {
+  const baseDph = offer.dph_total ?? 2.0;
+  // storage_cost is $/GB/month (~730 hrs/month).
+  const storagePerHr = ((offer.storage_cost ?? 0) * request.hardware.diskGb) / 730;
+  // Amortize expected image + model + stream transfer over a 1-hour session.
+  const estDownloadGb = request.hardware.enableVideo ? 25 : 3;
+  const estUploadGb = request.hardware.enableVideo ? 1.0 : 0.12;
+  const netPerHr =
+    (offer.inet_down_cost ?? 0) * estDownloadGb + (offer.inet_up_cost ?? 0) * estUploadGb;
+  return baseDph + storagePerHr + netPerHr;
+};
+
+/**
+ * Scores a Vast.ai offer in `[0, 1]` using modality-specific weights across effective cost,
+ * compute/memory fit, network/disk speed, reliability/duration, and optional geolocation.
+ */
+export const scoreVastOffer = (
+  offer: VastOfferInfo,
+  request: ProvisionRequest,
+  config: Pick<VastAiConfig, "maxPricePerHrUsd" | "preferredGeolocations"> = {},
+): VastOfferScoreBreakdown => {
+  const effectiveDphUsd = computeEffectiveDph(offer, request);
+  const hasRegionPref = Boolean(config.preferredGeolocations?.length);
+  const region = matchesPreferredGeolocation(offer.geolocation, config.preferredGeolocations);
+
+  const reliabilityScore =
+    0.6 * normReliability(offer.reliability) +
+    0.25 * logNorm(offer.duration, 14400, 0.4) +
+    0.15 * (offer.static_ip ? 1 : 0.5);
+
+  if (request.hardware.enableVideo) {
+    const costCeiling = config.maxPricePerHrUsd ?? 2.5;
+    const cost = 1 - clamp01(effectiveDphUsd / Math.max(0.1, costCeiling));
+
+    const downloadAndDisk =
+      0.65 * logNorm(offer.inet_down, 2500) + 0.35 * logNorm(offer.disk_bw, 3000);
+    const upload = logNorm(offer.inet_up, 500);
+    const network = 0.72 * downloadAndDisk + 0.28 * upload;
+
+    const pcieAndRam =
+      0.5 * logNorm(offer.pcie_bw, 32) +
+      0.35 * logNorm(offer.cpu_ram, 96 * 1024) +
+      0.15 * logNorm(offer.cpu_cores_effective, 16);
+    const preferredGpuBonus =
+      request.hardware.gpuName &&
+      offer.gpu_name?.toLowerCase() === request.hardware.gpuName.toLowerCase()
+        ? 0.05
+        : 0;
+    const compute = clamp01(
+      0.5 * logNorm(offer.dlperf, 150) +
+        0.3 * logNorm(offer.gpu_mem_bw, 1800) +
+        0.2 * pcieAndRam +
+        preferredGpuBonus,
+    );
+
+    const wRegion = hasRegionPref ? 0.12 : 0.03;
+    const scale = (1 - wRegion) / 0.97;
+    const total = clamp01(
+      scale * (0.25 * cost + 0.35 * network + 0.24 * compute + 0.13 * reliabilityScore) +
+        wRegion * region,
+    );
+    return {
+      total,
+      effectiveDphUsd,
+      cost,
+      compute,
+      network,
+      reliability: reliabilityScore,
+      region,
+    };
+  }
+
+  // Voice modality: lightweight GPU/VRAM, model baked into image, sensitive to cost & stability.
+  const costCeiling = config.maxPricePerHrUsd ?? 0.8;
+  const cost = 1 - clamp01(effectiveDphUsd / Math.max(0.05, costCeiling));
+
+  const network = 0.5 * logNorm(offer.inet_down, 500) + 0.5 * logNorm(offer.inet_up, 200);
+  const compute =
+    0.5 * logNorm(offer.dlperf, 40) +
+    0.3 * logNorm(offer.cpu_cores_effective, 8) +
+    0.2 * logNorm(offer.cpu_ram, 32 * 1024);
+
+  const wRegion = hasRegionPref ? 0.15 : 0.03;
+  const scale = (1 - wRegion) / 0.97;
+  const total = clamp01(
+    scale * (0.4 * cost + 0.25 * reliabilityScore + 0.17 * network + 0.15 * compute) +
+      wRegion * region,
+  );
+  return { total, effectiveDphUsd, cost, compute, network, reliability: reliabilityScore, region };
+};
+
 /** Builds a Vast.ai REST v0 `GpuProvider` using the provided Effect `HttpClient`. */
 export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (config: VastAiConfig) {
   const baseUrl = (config.baseUrl ?? "https://console.vast.ai/api/v0").replace(/\/+$/, "");
@@ -140,8 +298,10 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
   const provision: GpuProvider["provision"] = Effect.fn("VastAiProvider.provision")(function* (
     request: ProvisionRequest,
   ) {
+    const offerPoolLimit = Math.max(1, config.offerPoolLimit ?? 64);
+    const minDurationSec = config.minDurationSec ?? 3600;
     const baseSearchQuery: Record<string, unknown> = {
-      limit: 20,
+      limit: offerPoolLimit,
       type: "on-demand",
       order: [["dph_total", "asc"]],
       rentable: { eq: true },
@@ -153,11 +313,17 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
       disk_space: { gte: request.hardware.diskGb },
       reliability: { gte: config.minReliability ?? 0.95 },
     };
+    if (minDurationSec > 0) {
+      baseSearchQuery["duration"] = { gte: minDurationSec };
+    }
     const minComputeCap = config.minComputeCap ?? 800;
     if (minComputeCap > 0) {
       baseSearchQuery["compute_cap"] = { gte: minComputeCap };
     }
-    if (request.hardware.gpuName) {
+    const applyGpuNameFilter =
+      request.hardware.gpuName &&
+      !(request.hardware.gpuName === "RTX 5090" && request.hardware.minVramGb > 32);
+    if (applyGpuNameFilter && request.hardware.gpuName) {
       baseSearchQuery["gpu_name"] = { eq: request.hardware.gpuName };
     }
     if (config.verifiedOnly ?? true) {
@@ -275,6 +441,7 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
     };
 
     const triedOfferIds = new Set<number>();
+    const failedMachineIds = new Set<number>();
     let anyOffersSeen = false;
     let lastMsg = "Failed to rent any Vast.ai offer.";
 
@@ -283,8 +450,30 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
       if (searchData.offers.length > 0) {
         anyOffersSeen = true;
       }
-      const candidates = searchData.offers.filter((offer) => !triedOfferIds.has(offer.id));
-      for (const offer of candidates.slice(0, 3)) {
+      const rankedCandidates = searchData.offers
+        .filter(
+          (offer) =>
+            !triedOfferIds.has(offer.id) &&
+            (offer.machine_id == null || !failedMachineIds.has(offer.machine_id)),
+        )
+        .map((offer) => ({
+          offer,
+          score: scoreVastOffer(offer, request, config),
+        }))
+        .sort((a, b) => {
+          if (Math.abs(b.score.total - a.score.total) > 1e-6) {
+            return b.score.total - a.score.total;
+          }
+          const aDph = a.offer.dph_total ?? Number.POSITIVE_INFINITY;
+          const bDph = b.offer.dph_total ?? Number.POSITIVE_INFINITY;
+          if (aDph !== bDph) return aDph - bDph;
+          return a.offer.id - b.offer.id;
+        });
+
+      for (const { offer, score } of rankedCandidates.slice(0, 5)) {
+        if (offer.machine_id != null && failedMachineIds.has(offer.machine_id)) {
+          continue;
+        }
         triedOfferIds.add(offer.id);
         const createResp = yield* HttpClientRequest.put(`/asks/${offer.id}/`).pipe(
           HttpClientRequest.bodyJsonUnsafe({
@@ -308,6 +497,9 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
         );
 
         if (createResp.status === 400 || createResp.status === 404 || createResp.status === 409) {
+          if (offer.machine_id != null) {
+            failedMachineIds.add(offer.machine_id);
+          }
           const text = yield* createResp.text.pipe(Effect.orElseSucceed(() => ""));
           lastMsg = `Vast.ai offer ${offer.id} unavailable (HTTP ${createResp.status}): ${text}`;
           continue;
@@ -342,6 +534,10 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
                 cause,
               }),
           ),
+        );
+
+        yield* Effect.logDebug(
+          `Selected Vast.ai offer ${offer.id} (${offer.gpu_name ?? "unknown"}, $${score.effectiveDphUsd.toFixed(3)}/hr eff, score=${score.total.toFixed(3)} [cost=${score.cost.toFixed(2)}, net=${score.network.toFixed(2)}, compute=${score.compute.toFixed(2)}, rel=${score.reliability.toFixed(2)}, region=${score.region.toFixed(2)}])`,
         );
 
         const contractId = String(created.new_contract);

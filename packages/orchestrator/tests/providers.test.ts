@@ -6,7 +6,7 @@ import { HttpClient, HttpClientResponse } from "effect/http";
 
 import { defaultOrchestratorConfig } from "../src/config.ts";
 import { makeProviderRegistry } from "../src/provider.ts";
-import { makeVastAiProvider } from "../src/providers/vastai.ts";
+import { makeVastAiProvider, scoreVastOffer } from "../src/providers/vastai.ts";
 import { resolveHardwareProfile } from "../src/sizing.ts";
 
 const makeEffectMockHttpClient = (
@@ -305,6 +305,214 @@ describe("GPU providers & failover", () => {
         assert.deepEqual(searchBodies[0]?.["inet_down"], { gte: 250 });
         assert.deepEqual(searchBodies[0]?.["inet_up"], { gte: 150 });
         assert.equal(provisioned.providerInstanceId, "66604");
+      }).pipe(Effect.provide(clientLayer)),
+    );
+  });
+
+  test("scoreVastOffer ranks fast, reliable video offers above slightly cheaper slow hosts", () => {
+    const videoHw = resolveHardwareProfile({
+      modality: "video",
+      quality: "standard",
+      config: defaultOrchestratorConfig,
+    });
+    const req = {
+      instanceId: "inst-score-vid",
+      userId: "user-1",
+      modality: "video" as const,
+      quality: "standard" as const,
+      hardware: videoHw,
+      env: {},
+    };
+
+    const cheapSlow = scoreVastOffer(
+      {
+        id: 1,
+        gpu_name: "RTX 5090",
+        gpu_ram: 32607,
+        dph_total: 0.72,
+        inet_down: 500,
+        inet_up: 100,
+        disk_bw: 400,
+        dlperf: 90,
+        pcie_bw: 12,
+        cpu_ram: 48 * 1024,
+        reliability: 0.95,
+        duration: 3600,
+      },
+      req,
+    );
+
+    const slightlyPricierFast = scoreVastOffer(
+      {
+        id: 2,
+        gpu_name: "RTX 5090",
+        gpu_ram: 32607,
+        dph_total: 0.82,
+        inet_down: 2500,
+        inet_up: 500,
+        disk_bw: 3000,
+        dlperf: 145,
+        gpu_mem_bw: 1790,
+        pcie_bw: 28,
+        cpu_ram: 96 * 1024,
+        cpu_cores_effective: 16,
+        reliability: 0.998,
+        duration: 86400,
+        static_ip: true,
+      },
+      req,
+    );
+
+    assert.ok(
+      slightlyPricierFast.total > cheapSlow.total,
+      `Expected fast reliable video offer (${slightlyPricierFast.total}) > cheap slow (${cheapSlow.total})`,
+    );
+  });
+
+  test("scoreVastOffer ranks cost-efficient reliable voice offers above overpriced GPUs", () => {
+    const voiceHw = resolveHardwareProfile({
+      modality: "voice",
+      quality: "standard",
+      config: defaultOrchestratorConfig,
+    });
+    const req = {
+      instanceId: "inst-score-voice",
+      userId: "user-1",
+      modality: "voice" as const,
+      quality: "standard" as const,
+      hardware: voiceHw,
+      env: {},
+    };
+
+    const cheapReliable = scoreVastOffer(
+      {
+        id: 10,
+        gpu_name: "RTX 3090",
+        gpu_ram: 24576,
+        dph_total: 0.16,
+        inet_down: 600,
+        inet_up: 250,
+        dlperf: 42,
+        cpu_cores_effective: 8,
+        cpu_ram: 32 * 1024,
+        reliability: 0.995,
+        duration: 86400,
+      },
+      req,
+    );
+
+    const expensiveOverkill = scoreVastOffer(
+      {
+        id: 11,
+        gpu_name: "H100 SXM",
+        gpu_ram: 81920,
+        dph_total: 2.1,
+        inet_down: 5000,
+        inet_up: 2000,
+        dlperf: 240,
+        cpu_cores_effective: 32,
+        cpu_ram: 256 * 1024,
+        reliability: 0.999,
+        duration: 86400,
+      },
+      req,
+    );
+
+    assert.ok(
+      cheapReliable.total > expensiveOverkill.total,
+      `Expected cheap reliable voice offer (${cheapReliable.total}) > expensive H100 (${expensiveOverkill.total})`,
+    );
+  });
+
+  test("Vast.ai skips offers on the same machine_id after 409 and avoids impossible 48GB RTX 5090 filter", async () => {
+    const searchBodies: Array<Record<string, unknown>> = [];
+    const rentedOfferIds: Array<string> = [];
+    const clientLayer = makeEffectMockHttpClient(({ method, url, bodyText }) => {
+      if (method === "POST" && url.endsWith("/bundles/")) {
+        if (bodyText) {
+          searchBodies.push(JSON.parse(bodyText) as Record<string, unknown>);
+        }
+        return new Response(
+          JSON.stringify({
+            offers: [
+              {
+                id: 1001,
+                machine_id: 55,
+                gpu_name: "RTX 6000 Ada",
+                gpu_ram: 49152,
+                dph_total: 0.95,
+                inet_down: 2000,
+                inet_up: 500,
+                disk_bw: 2500,
+                reliability: 0.995,
+              },
+              {
+                id: 1002,
+                machine_id: 55,
+                gpu_name: "RTX 6000 Ada",
+                gpu_ram: 49152,
+                dph_total: 0.96,
+                inet_down: 2000,
+                inet_up: 500,
+                disk_bw: 2500,
+                reliability: 0.995,
+              },
+              {
+                id: 1003,
+                machine_id: 77,
+                gpu_name: "RTX PRO 6000",
+                gpu_ram: 98304,
+                dph_total: 1.15,
+                inet_down: 1800,
+                inet_up: 450,
+                disk_bw: 2000,
+                reliability: 0.99,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (method === "PUT" && url.includes("/asks/")) {
+        const id = url.split("/asks/")[1]?.replace("/", "") ?? "";
+        rentedOfferIds.push(id);
+        if (id === "1001") {
+          return new Response("machine busy", { status: 409 });
+        }
+        return new Response(JSON.stringify({ success: true, new_contract: 55503 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const vastai = yield* makeVastAiProvider({
+          apiKey: "vast_test",
+          preferredGeolocations: ["US"],
+        });
+        const registry = makeProviderRegistry([vastai]);
+        const highVideoHw = resolveHardwareProfile({
+          modality: "video",
+          quality: "high",
+          config: defaultOrchestratorConfig,
+        });
+
+        const provisioned = yield* registry.provisionWithFailover({
+          instanceId: "inst-high-vid",
+          userId: "user-1",
+          modality: "video",
+          quality: "high",
+          hardware: highVideoHw,
+          env: {},
+        });
+
+        assert.equal("gpu_name" in (searchBodies[0] ?? {}), false);
+        assert.deepEqual(searchBodies[0]?.["gpu_ram"], { gte: 48000 });
+        assert.deepEqual(rentedOfferIds, ["1001", "1003"]);
+        assert.equal(provisioned.providerInstanceId, "55503");
       }).pipe(Effect.provide(clientLayer)),
     );
   });
