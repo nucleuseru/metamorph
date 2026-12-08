@@ -203,9 +203,10 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
        uv pip install --python /app/.venv/bin/python --no-build-isolation --no-deps /tmp/joyomni_ops \
     && rm -rf /tmp/cutlass /tmp/joyomni_ops
 
-# 3) SageAttention 2.2.0 for Ada/Hopper/Blackwell (sm_89+)
+# 3) SageAttention 2.2.0 for GeForce GPUs (sm_89 RTX 4090 / sm_120 RTX 5090; datacenter uses SDPA)
 ARG SAGE_EXT_PARALLEL=1
-ARG SAGE_CUDA_ARCH_LIST="8.9;9.0;10.0;12.0"
+ARG SAGE_NVCC_THREADS=1
+ARG SAGE_CUDA_ARCH_LIST="8.9;12.0"
 COPY vendor/JoyAI-Video-Edit/deploy/sageattention-cudagraph-stream.patch /tmp/sageattention-cudagraph-stream.patch
 
 RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
@@ -216,7 +217,7 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
     && MAX_JOBS="${MAX_JOBS}" \
        TORCH_CUDA_ARCH_LIST="${SAGE_CUDA_ARCH_LIST}" \
        EXT_PARALLEL="${SAGE_EXT_PARALLEL}" \
-       NVCC_APPEND_FLAGS="--threads ${MAX_JOBS}" \
+       NVCC_APPEND_FLAGS="--threads ${SAGE_NVCC_THREADS}" \
        uv pip install --python /app/.venv/bin/python --no-build-isolation --no-deps . \
     && cd /app \
     && rm -rf /tmp/SageAttention /tmp/sageattention-cudagraph-stream.patch

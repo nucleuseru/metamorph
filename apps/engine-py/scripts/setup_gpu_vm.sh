@@ -173,7 +173,7 @@ else
       git clone https://github.com/thu-ml/SageAttention.git /tmp/SageAttention
       git -C /tmp/SageAttention checkout d1a57a546c3d395b1ffcbeecc66d81db76f3b4b5
       git -C /tmp/SageAttention apply "${REPO_ROOT}/vendor/JoyAI-Video-Edit/deploy/sageattention-cudagraph-stream.patch"
-      MAX_JOBS="${BUILD_JOBS}" TORCH_CUDA_ARCH_LIST="${CC_MAJ}.${CC_MIN}" EXT_PARALLEL=1 NVCC_APPEND_FLAGS="--threads ${BUILD_JOBS}" \
+      MAX_JOBS="${BUILD_JOBS}" TORCH_CUDA_ARCH_LIST="${CC_MAJ}.${CC_MIN}" EXT_PARALLEL=1 NVCC_APPEND_FLAGS="--threads 1" \
         uv build --wheel --no-build-isolation --python "$PYTHON_BIN" --out-dir "$WHEEL_DIR" /tmp/SageAttention
       rm -rf /tmp/SageAttention
     fi
