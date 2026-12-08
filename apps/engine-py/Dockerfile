@@ -66,7 +66,7 @@ RUN --mount=type=bind,source=pyproject.toml,target=/app/pyproject.toml \
         uv pip install --python /app/.venv/bin/python --no-deps -r /tmp/workspace-reqs.txt; \
     fi \
     && rm -f /tmp/workspace-reqs.txt \
-    && (uv pip uninstall --python /app/.venv/bin/python triton nvidia-nccl-cu12 nvidia-nvshmem-cu12 nvidia-cufile-cu12 || true) \
+    && (uv pip uninstall --python /app/.venv/bin/python triton || true) \
     && rm -rf \
         /app/.venv/lib/python3.12/site-packages/torch/include \
         /app/.venv/lib/python3.12/site-packages/torch/test \
@@ -235,7 +235,7 @@ RUN --mount=type=bind,source=pyproject.toml,target=/app/pyproject.toml \
         uv pip install --python /app/.venv/bin/python --no-deps -r /tmp/workspace-reqs.txt; \
     fi \
     && rm -f /tmp/workspace-reqs.txt \
-    && (uv pip uninstall --python /app/.venv/bin/python setuptools wheel nvidia-nccl-cu12 nvidia-nvshmem-cu12 nvidia-cufile-cu12 || true) \
+    && (uv pip uninstall --python /app/.venv/bin/python setuptools wheel || true) \
     && rm -rf \
         /app/.venv/lib/python3.12/site-packages/torch/include \
         /app/.venv/lib/python3.12/site-packages/torch/test \
