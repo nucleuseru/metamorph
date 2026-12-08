@@ -103,7 +103,7 @@ Engines target ephemeral GPUs on **Google Colab** (`T4` / `G4`) and **Vast.ai** 
 
 `:full` video inference requires an NVIDIA **Ada / Hopper / Blackwell (`sm_89+`)** GPU with FP8 tensor cores, **≥ 32 GB VRAM**, and **CUDA 12.8+**.
 
-By default, `metamorph-engine` runs JoyAI DiT + xVAE at **480p @ 24 FPS** (`840x480` landscape or `480x840` portrait) and upscales on GPU via **SPAN 2x** (`span_x2.pth`) to **720p @ 24 FPS** (`1280x720` / `720x1280`) encoded at `8 Mbps` H.264. Only **B200** with `flash-attn-4` can run native `1248x720` DiT+xVAE at ≥ 24 FPS (up to 30 FPS).
+By default, `metamorph-engine` runs JoyAI DiT + xVAE at **480p @ 24 FPS** (`840x480` landscape or `480x840` portrait) and upscales on GPU via **SPAN 2x** (`span_x2.safetensors`) to **720p @ 24 FPS** (`1280x720` / `720x1280`) encoded at `8 Mbps` H.264. Only **B200** with `flash-attn-4` can run native `1248x720` DiT+xVAE at ≥ 24 FPS (up to 30 FPS).
 
 `JoyAIVideoPipeline.warmup()` (`_configure_gpu_joyomni_env()` in [`joyai.py`](../apps/engine-py/src/metamorph_engine/video/joyai.py)) auto-detects the GPU at startup and applies `JOYOMNI_*` defaults via `os.environ.setdefault`, so explicit environment variables always take precedence.
 

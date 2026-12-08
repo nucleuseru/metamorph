@@ -251,7 +251,7 @@ RUN --mount=type=bind,source=pyproject.toml,target=/app/pyproject.toml \
     && find /app/.venv/lib/python3.12/site-packages /opt/uv-python -type f -name '*.a' -delete \
     && find /app/.venv/lib/python3.12/site-packages /opt/uv-python -type d -name '__pycache__' -prune -exec rm -rf {} + \
     && find /app/.venv/lib/python3.12/site-packages /opt/uv-python -type f -name '*.pyc' -delete \
-    && python -c "import os, shutil; from huggingface_hub import hf_hub_download; os.makedirs('/models', exist_ok=True); src = hf_hub_download(repo_id='Phips/2xNomosUni_span_multijpg', filename='2xNomosUni_span_multijpg.pth'); shutil.copyfile(src, '/models/span_x2.pth')" \
+    && python -c "import os, shutil; from huggingface_hub import hf_hub_download; os.makedirs('/models', exist_ok=True); src = hf_hub_download(repo_id='Phips/2xNomosUni_span_multijpg', filename='2xNomosUni_span_multijpg.safetensors'); shutil.copyfile(src, '/models/span_x2.safetensors')" \
     && python -c "import torch, torchvision, torchaudio, joyomni_ops"
 
 # ==============================================================================
@@ -301,7 +301,7 @@ WORKDIR /app
 
 # Coldest / largest layers first
 COPY --from=voice-builder /models /models
-COPY --from=full-builder /models/span_x2.pth /models/span_x2.pth
+COPY --from=full-builder /models/span_x2.safetensors /models/span_x2.safetensors
 COPY --from=full-builder /opt/uv-python /opt/uv-python
 COPY --from=full-builder /app/.venv /app/.venv
 COPY vendor/seed-vc/modules ./vendor/seed-vc/modules

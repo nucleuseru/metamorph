@@ -201,10 +201,10 @@ if ! voice_models_ready; then
 fi
 
 if [[ "$MODE" == "full" ]]; then
-  SPAN_PATH="${CACHE_DIR}/span_x2.pth"
+  SPAN_PATH="${CACHE_DIR}/span_x2.safetensors"
   if [[ ! -f "$SPAN_PATH" ]]; then
     echo "==> Downloading SPAN 2x upscaler weights..."
-    "$PYTHON_BIN" -c "import shutil; from huggingface_hub import hf_hub_download; shutil.copyfile(hf_hub_download('Phips/2xNomosUni_span_multijpg', '2xNomosUni_span_multijpg.pth'), '${SPAN_PATH}')"
+    "$PYTHON_BIN" -c "import shutil; from huggingface_hub import hf_hub_download; shutil.copyfile(hf_hub_download('Phips/2xNomosUni_span_multijpg', '2xNomosUni_span_multijpg.safetensors'), '${SPAN_PATH}')"
   fi
   mkdir -p "$VIDEO_MODEL_DIR" "${CACHE_DIR}/compile-cache-sm${CUDA_ARCH}"
 fi
@@ -233,7 +233,7 @@ ENV_FILE="${VENV_DIR}/engine-${MODE}.env"
   [[ -n "$JWKS_URL" ]] && printf 'export ENGINE_JWT_JWKS_URL=%q\n' "$JWKS_URL"
   [[ -n "${HF_TOKEN:-}" ]] && printf 'export HF_TOKEN=%q\n' "$HF_TOKEN"
   if [[ "$MODE" == "full" ]]; then
-    printf 'export ENGINE_VIDEO_MODEL_DIR=%q\nexport ENGINE_VIDEO_UPSCALER_MODEL_PATH=%q\n' "$VIDEO_MODEL_DIR" "${CACHE_DIR}/span_x2.pth"
+    printf 'export ENGINE_VIDEO_MODEL_DIR=%q\nexport ENGINE_VIDEO_UPSCALER_MODEL_PATH=%q\n' "$VIDEO_MODEL_DIR" "${CACHE_DIR}/span_x2.safetensors"
     printf 'export ENGINE_VIDEO_CACHE_DIR=%q\nexport ENGINE_VIDEO_COMPILE_MODE=%q\n' "${CACHE_DIR}/compile-cache-sm${CUDA_ARCH}" "auto"
     printf 'export HF_XET_HIGH_PERFORMANCE=1\nexport JOYOMNI_PE_BACKEND=none\nexport JOYOMNI_FP8_IMG=1\nexport JOYOMNI_FP8_TXT=1\nexport JOYOMNI_CUDA_GRAPH=1\nexport PYTORCH_ALLOC_CONF=expandable_segments:True\n'
   fi

@@ -97,7 +97,7 @@ class EngineSettings(BaseSettings):
     video_upscale: bool = True
     video_output_width: int = Field(default=1280, ge=64, le=4096)
     video_output_height: int = Field(default=720, ge=64, le=4096)
-    video_upscaler_model_path: str = "/models/span_x2.pth"
+    video_upscaler_model_path: str = "/models/span_x2.safetensors"
     video_num_inference_steps: int = Field(default=2, ge=1, le=50)
     video_seed: int = 42
     video_output_quality: int = Field(default=75, ge=1, le=100)

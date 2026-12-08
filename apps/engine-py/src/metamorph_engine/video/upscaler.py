@@ -253,7 +253,11 @@ class SpanVideoUpscaler:
             )
             return None
 
-        raw = self._torch.load(str(self.model_path), map_location="cpu", weights_only=True)
+        if self.model_path.suffix.lower() == ".safetensors":
+            safetensors_torch = importlib.import_module("safetensors.torch")
+            raw = safetensors_torch.load_file(str(self.model_path), device="cpu")
+        else:
+            raw = self._torch.load(str(self.model_path), map_location="cpu", weights_only=True)
         sd = _unwrap_state_dict(raw)
 
         conv_cat_w = sd.get("conv_cat.weight")
