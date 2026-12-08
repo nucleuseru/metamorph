@@ -26,7 +26,6 @@ RUN --mount=type=cache,id=apt-debian-cache,target=/var/cache/apt,sharing=locked 
     --mount=type=cache,id=apt-debian-lists,target=/var/lib/apt/lists,sharing=locked \
     rm -f /etc/apt/apt.conf.d/docker-clean \
     && apt-get update && apt-get install -y --no-install-recommends \
-        binutils \
         ca-certificates
 
 WORKDIR /app
@@ -73,7 +72,6 @@ RUN --mount=type=bind,source=pyproject.toml,target=/app/pyproject.toml \
         /app/.venv/lib/python3.12/site-packages/torch/share \
         /app/.venv/lib/python3.12/site-packages/nvidia/*/include \
         /app/.venv/lib/python3.12/site-packages/nvidia/*/bin \
-    && find /app/.venv/lib/python3.12/site-packages -path '*/nvidia/*' -prune -o -type f -name '*.so*' -exec strip --strip-unneeded {} + 2>/dev/null || true \
     && find /app/.venv/lib/python3.12/site-packages -type f -name '*.a' -delete \
     && find /app/.venv/lib/python3.12/site-packages -type d -name '__pycache__' -prune -exec rm -rf {} + \
     && find /app/.venv/lib/python3.12/site-packages -type f -name '*.pyc' -delete \
@@ -247,7 +245,6 @@ RUN --mount=type=bind,source=pyproject.toml,target=/app/pyproject.toml \
         /opt/uv-python/*/lib/python3.12/idlelib \
         /opt/uv-python/*/lib/python3.12/tkinter \
         /opt/uv-python/*/lib/python3.12/ensurepip \
-    && find /app/.venv/lib/python3.12/site-packages -path '*/nvidia/*' -prune -o -type f -name '*.so*' -exec strip --strip-unneeded {} + 2>/dev/null || true \
     && find /app/.venv/lib/python3.12/site-packages /opt/uv-python -type f -name '*.a' -delete \
     && find /app/.venv/lib/python3.12/site-packages /opt/uv-python -type d -name '__pycache__' -prune -exec rm -rf {} + \
     && find /app/.venv/lib/python3.12/site-packages /opt/uv-python -type f -name '*.pyc' -delete \

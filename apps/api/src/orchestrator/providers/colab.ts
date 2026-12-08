@@ -564,7 +564,7 @@ export const makeColabProvider = Effect.fn("ColabProvider.make")(function* (
       }
       yield* Effect.sleep(pollIntervalMs);
       const opPath = op.name.startsWith("/") ? op.name : `/${op.name}`;
-      const resp = yield* colabRequest(HttpClientRequest.get(`${apiBaseUrl}/v1beta${opPath}`));
+      const resp = yield* colabRequest(HttpClientRequest.get(`${apiBaseUrl}/v1${opPath}`));
       op = yield* decodeProviderJson("colab", `Colab GET ${opPath}`, resp, decodeOperation);
     }
 

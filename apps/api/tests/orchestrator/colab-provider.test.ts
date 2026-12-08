@@ -156,7 +156,7 @@ describe("ColabProvider", () => {
           headers: { "content-type": "application/json" },
         });
       }
-      if (method === "GET" && url.endsWith("/v1beta/operations/op-1")) {
+      if (method === "GET" && url.endsWith("/v1/operations/op-1")) {
         operationPolls += 1;
         return new Response(
           JSON.stringify({
