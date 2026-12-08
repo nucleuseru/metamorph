@@ -1,13 +1,13 @@
 import { createServer } from "node:http";
 
 import { NodeCrypto, NodeHttpServer, NodeWS } from "@effect/platform-node";
-import { ReconcilerLayer } from "@metamorph/orchestrator";
 import { Config, Effect, Layer } from "effect";
 import { FetchHttpClient, HttpRouter } from "effect/http";
 import { HttpApiBuilder, HttpApiScalar } from "effect/http-api";
 
 import { Api } from "./api/index.ts";
 import { AuthMiddlewareLayer } from "./middleware/auth.ts";
+import { ReconcilerLayer } from "./orchestrator/index.ts";
 import {
   AssetRepository,
   DrizzleInstanceStoreLayer,
@@ -15,7 +15,6 @@ import {
   UsageRepository,
 } from "./repositories/index.ts";
 import { AssetContentRoute, AssetsHandlers } from "./routes/assets.ts";
-import { EngineCacheRoute } from "./routes/engine-cache.ts";
 import { PersonasHandlers } from "./routes/personas.ts";
 import { SessionsHandlers } from "./routes/sessions/index.ts";
 import { AccountHandlers, BetterAuthRoutes, SystemHandlers } from "./routes/system.ts";
@@ -55,7 +54,6 @@ export const AppRoutes = Layer.mergeAll(
   DocsRoute,
   BetterAuthRoutes,
   AssetContentRoute,
-  EngineCacheRoute,
   EngineWebhookRoute,
   SessionWsRelayRoute,
 );

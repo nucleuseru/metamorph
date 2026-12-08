@@ -1,0 +1,146 @@
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+
+import { defaultOrchestratorConfig } from "../../src/orchestrator/config.ts";
+import { buildEngineEnv, resolveHardwareProfile } from "../../src/orchestrator/sizing.ts";
+
+describe("Hardware sizing and engine env generation", () => {
+  test("selects :voice vs :full targets, scales VRAM/resolution with quality, and applies overrides", () => {
+    const voiceStd = resolveHardwareProfile({
+      modalities: ["voice"],
+      quality: "standard",
+      config: defaultOrchestratorConfig,
+    });
+    assert.equal(voiceStd.imageTarget, "voice");
+    assert.equal(voiceStd.image, "metamorph-engine:voice");
+    assert.equal(voiceStd.enableVoice, true);
+    assert.equal(voiceStd.enableVideo, false);
+    assert.equal(voiceStd.gpuName, undefined);
+
+    const videoStd = resolveHardwareProfile({
+      modalities: ["video"],
+      quality: "standard",
+      config: defaultOrchestratorConfig,
+    });
+    assert.equal(videoStd.imageTarget, "full");
+    assert.equal(videoStd.image, "metamorph-engine:full");
+    assert.equal(videoStd.enableVoice, false);
+    assert.equal(videoStd.enableVideo, true);
+    assert.ok(videoStd.minVramGb > voiceStd.minVramGb);
+    assert.ok(videoStd.diskGb > voiceStd.diskGb);
+
+    const dualHigh = resolveHardwareProfile({
+      modalities: ["voice", "video"],
+      quality: "high",
+      config: defaultOrchestratorConfig,
+      gpuTypeOverride: "H100 SXM",
+    });
+    assert.equal(dualHigh.imageTarget, "full");
+    assert.equal(dualHigh.gpuName, "H100 SXM");
+    assert.equal(dualHigh.enableVoice, true);
+    assert.equal(dualHigh.enableVideo, true);
+    assert.ok(dualHigh.minVramGb >= videoStd.minVramGb);
+    assert.ok(dualHigh.videoWidth > videoStd.videoWidth);
+    assert.ok(dualHigh.videoHeight > videoStd.videoHeight);
+  });
+
+  test("populates JWKS-only ENGINE_* environment variables isolated per modality", () => {
+    const hw = resolveHardwareProfile({
+      modalities: ["video"],
+      quality: "high",
+      config: {
+        ...defaultOrchestratorConfig,
+        jwtIssuer: "https://api.example.com",
+        jwtJwksUrl: "https://api.example.com/.well-known/engine-jwks.json",
+      },
+    });
+
+    const env = buildEngineEnv({
+      instanceId: "inst-123",
+      userId: "user-456",
+      hardware: hw,
+      webhookUrl: "https://api.example.com/internal/webhooks/engine/inst-123",
+      webhookSecret: "sec-789",
+      config: {
+        ...defaultOrchestratorConfig,
+        jwtIssuer: "https://api.example.com",
+        jwtJwksUrl: "https://api.example.com/.well-known/engine-jwks.json",
+        hfToken: "hf_test_token_123",
+        videoCompileMode: "default",
+      },
+      idleTimeoutS: 120,
+      disconnectTimeoutS: 30,
+      initialPrompt: "cyberpunk neon jacket",
+      initialRefImageUrl: "https://cdn.example.com/img.png",
+      initialRefAudioUrl: "https://cdn.example.com/voice.wav",
+    });
+
+    assert.equal(env["ENGINE_INSTANCE_ID"], "inst-123");
+    assert.equal(env["ENGINE_USER_ID"], "user-456");
+    assert.equal(env["ENGINE_JWT_AUDIENCE"], "inst-123");
+    assert.equal(
+      env["ENGINE_JWT_JWKS_URL"],
+      "https://api.example.com/.well-known/engine-jwks.json",
+    );
+    assert.equal(env["ENGINE_JWT_PUBLIC_KEY"], undefined);
+    assert.equal(env["ENGINE_ENABLE_VOICE"], "false");
+    assert.equal(env["ENGINE_ENABLE_VIDEO"], "true");
+    assert.equal(env["ENGINE_VIDEO_WIDTH"], String(hw.videoWidth));
+    assert.equal(env["ENGINE_VIDEO_HEIGHT"], String(hw.videoHeight));
+    assert.equal(env["ENGINE_VIDEO_COMPILE_MODE"], "default");
+    assert.equal(env["ENGINE_LIFECYCLE_WEBHOOK_SECRET"], "sec-789");
+    assert.equal(env["ENGINE_INITIAL_PROMPT"], "cyberpunk neon jacket");
+    assert.equal(env["ENGINE_INITIAL_REF_IMAGE_URL"], "https://cdn.example.com/img.png");
+    assert.equal(env["ENGINE_INITIAL_REF_AUDIO_URL"], undefined);
+    assert.equal(env["HF_TOKEN"], "hf_test_token_123");
+
+    const voiceOnlyHw = resolveHardwareProfile({
+      modalities: ["voice"],
+      quality: "standard",
+      config: defaultOrchestratorConfig,
+    });
+    const voiceEnv = buildEngineEnv({
+      instanceId: "inst-voice",
+      userId: "user-456",
+      hardware: voiceOnlyHw,
+      config: { ...defaultOrchestratorConfig, videoCompileMode: "default" },
+      idleTimeoutS: 120,
+      disconnectTimeoutS: 30,
+      initialPrompt: "ignored on voice",
+      initialRefImageUrl: "https://cdn.example.com/ignored.png",
+      initialRefAudioUrl: "https://cdn.example.com/voice.wav",
+    });
+    assert.equal(voiceEnv["ENGINE_VIDEO_COMPILE_MODE"], undefined);
+    assert.equal(voiceEnv["ENGINE_VIDEO_WIDTH"], undefined);
+    assert.equal(voiceEnv["ENGINE_INITIAL_PROMPT"], undefined);
+    assert.equal(voiceEnv["ENGINE_INITIAL_REF_IMAGE_URL"], undefined);
+    assert.equal(voiceEnv["ENGINE_INITIAL_REF_AUDIO_URL"], "https://cdn.example.com/voice.wav");
+    assert.equal(voiceEnv["HF_TOKEN"], undefined);
+  });
+
+  test("flips inference and 720p output dimensions for portrait orientation", () => {
+    const portraitHw = resolveHardwareProfile({
+      modalities: ["voice", "video"],
+      quality: "standard",
+      orientation: "portrait",
+      config: defaultOrchestratorConfig,
+    });
+    assert.equal(portraitHw.videoWidth, 480);
+    assert.equal(portraitHw.videoHeight, 840);
+    assert.equal(portraitHw.videoOutputWidth, 720);
+    assert.equal(portraitHw.videoOutputHeight, 1280);
+
+    const portraitEnv = buildEngineEnv({
+      instanceId: "inst-portrait",
+      userId: "user-1",
+      hardware: portraitHw,
+      config: defaultOrchestratorConfig,
+      idleTimeoutS: 120,
+      disconnectTimeoutS: 30,
+    });
+    assert.equal(portraitEnv["ENGINE_VIDEO_WIDTH"], "480");
+    assert.equal(portraitEnv["ENGINE_VIDEO_HEIGHT"], "840");
+    assert.equal(portraitEnv["ENGINE_VIDEO_OUTPUT_WIDTH"], "720");
+    assert.equal(portraitEnv["ENGINE_VIDEO_OUTPUT_HEIGHT"], "1280");
+  });
+});

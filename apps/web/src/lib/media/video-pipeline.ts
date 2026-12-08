@@ -1,32 +1,6 @@
-import { makeAVSyncEngine, type AVSyncEngine } from "@metamorph/av-sync";
-import { SyncedVideoPresenter, VideoCaptureClock } from "@metamorph/av-sync/web";
 import { FrameFlags, VideoCodec, type VideoCodec as VideoCodecType } from "@metamorph/shared";
 
-export async function isWebCodecsH264Supported(): Promise<boolean> {
-  if (
-    typeof window === "undefined" ||
-    typeof VideoEncoder === "undefined" ||
-    typeof VideoDecoder === "undefined"
-  ) {
-    return false;
-  }
-  try {
-    const encSupport = await VideoEncoder.isConfigSupported({
-      codec: "avc1.42001f",
-      width: 840,
-      height: 480,
-      bitrate: 1_500_000,
-      framerate: 24,
-      avc: { format: "annexb" },
-    });
-    const decSupport = await VideoDecoder.isConfigSupported({
-      codec: "avc1.42001f",
-    });
-    return Boolean(encSupport.supported && decSupport.supported);
-  } catch {
-    return false;
-  }
-}
+import { AVSyncEngine, SyncedVideoPresenter, VideoCaptureClock } from "./av-sync";
 
 function drawVideoCover(
   ctx: CanvasRenderingContext2D,
@@ -55,7 +29,9 @@ function drawVideoCover(
   ctx.drawImage(videoEl, sx, sy, sw, sh, 0, 0, targetW, targetH);
 }
 
-const VIDEO_CAPTURE_BACKPRESSURE_BYTES = 192 * 1024;
+const VIDEO_CAPTURE_BACKPRESSURE_BYTES = 512 * 1024;
+const VIDEO_UPLOAD_BITRATE = 4_000_000;
+const H264_PROFILE_CANDIDATES = ["avc1.64001f", "avc1.4d001f", "avc1.42001f"] as const;
 
 export interface VideoPipelineCallbacks {
   syncEngine?: AVSyncEngine<Uint8Array>;
@@ -77,19 +53,16 @@ export class VideoPipeline {
   private forceNextKeyframe = false;
   private encodingInFlight = false;
   private paused = false;
-  private inputCodec: VideoCodecType = VideoCodec.MJPEG;
-  private outputCodec: VideoCodecType = VideoCodec.MJPEG;
   private width = 840;
   private height = 480;
   private baseFps = 24;
   private effectiveFps = 24;
-  private jpegQuality = 0.58;
   private frameCounter = 0;
   private readonly callbacks: VideoPipelineCallbacks;
 
   constructor(callbacks: VideoPipelineCallbacks) {
     this.callbacks = callbacks;
-    this.syncEngine = callbacks.syncEngine ?? makeAVSyncEngine<Uint8Array>();
+    this.syncEngine = callbacks.syncEngine ?? new AVSyncEngine<Uint8Array>();
   }
 
   async start(options: {
@@ -98,9 +71,6 @@ export class VideoPipeline {
     width: number;
     height: number;
     fps: number;
-    inputCodec: VideoCodecType;
-    outputCodec: VideoCodecType;
-    captureQuality?: number;
     paused?: boolean;
   }): Promise<void> {
     this.videoEl = options.videoEl;
@@ -111,9 +81,6 @@ export class VideoPipeline {
     this.height = options.height;
     this.baseFps = Math.max(1, options.fps);
     this.effectiveFps = this.baseFps;
-    this.inputCodec = options.inputCodec;
-    this.outputCodec = options.outputCodec;
-    this.jpegQuality = Math.max(0.4, Math.min(0.9, options.captureQuality ?? 0.58));
     this.paused = options.paused ?? false;
     this.frameCounter = 0;
     this.forceNextKeyframe = false;
@@ -126,14 +93,11 @@ export class VideoPipeline {
     this.captureClock.reset(true);
     this.captureClock.attach(options.videoEl);
 
-    if (this.inputCodec === VideoCodec.H264_ANNEXB) {
-      this.setupH264Encoder();
-    }
+    await this.setupH264Encoder();
 
     this.presenter = new SyncedVideoPresenter({
       syncEngine: this.syncEngine,
       renderCanvas: options.renderCanvas,
-      outputCodec: this.outputCodec,
       onDecodedFrame: this.callbacks.onDecodedFrame,
       onKeyframeNeeded: () => this.requestKeyframe(),
     });
@@ -153,7 +117,28 @@ export class VideoPipeline {
     }, intervalMs);
   }
 
-  private setupH264Encoder(): void {
+  private async pickSupportedH264Profile(): Promise<string> {
+    for (const codec of H264_PROFILE_CANDIDATES) {
+      try {
+        const res = await VideoEncoder.isConfigSupported({
+          codec,
+          width: this.width,
+          height: this.height,
+          bitrate: VIDEO_UPLOAD_BITRATE,
+          framerate: this.baseFps,
+          latencyMode: "realtime",
+          avc: { format: "annexb" },
+        });
+        if (res.supported) return codec;
+      } catch {
+        // Try next profile
+      }
+    }
+    return "avc1.42001f";
+  }
+
+  private async setupH264Encoder(): Promise<void> {
+    const codec = await this.pickSupportedH264Profile();
     this.encoder = new VideoEncoder({
       output: (chunk) => {
         const bytes = new Uint8Array(chunk.byteLength);
@@ -167,10 +152,10 @@ export class VideoPipeline {
       },
     });
     this.encoder.configure({
-      codec: "avc1.42001f",
+      codec,
       width: this.width,
       height: this.height,
-      bitrate: 1_200_000,
+      bitrate: VIDEO_UPLOAD_BITRATE,
       framerate: this.baseFps,
       latencyMode: "realtime",
       avc: { format: "annexb" },
@@ -226,8 +211,7 @@ export class VideoPipeline {
       const ptsUs = this.captureClock.samplePtsUs();
       drawVideoCover(this.captureCtx, this.videoEl, this.width, this.height);
 
-      if (this.inputCodec === VideoCodec.H264_ANNEXB && this.encoder) {
-        if (this.encoder.encodeQueueSize > 2) return;
+      if (this.encoder && this.encoder.encodeQueueSize <= 2) {
         const frame = new VideoFrame(this.captureCanvas, {
           timestamp: Number(ptsUs),
         });
@@ -235,14 +219,6 @@ export class VideoPipeline {
         this.forceNextKeyframe = false;
         this.encoder.encode(frame, { keyFrame: isKey });
         frame.close();
-        this.frameCounter++;
-      } else {
-        const blob = await new Promise<Blob | null>((resolve) => {
-          this.captureCanvas?.toBlob((b) => resolve(b), "image/jpeg", this.jpegQuality);
-        });
-        if (!blob) return;
-        const bytes = new Uint8Array(await blob.arrayBuffer());
-        this.callbacks.onEncodedFrame(bytes, VideoCodec.MJPEG, ptsUs, FrameFlags.KEYFRAME);
         this.frameCounter++;
       }
     } finally {
@@ -252,12 +228,11 @@ export class VideoPipeline {
 
   async renderIncomingFrame(
     payload: Uint8Array,
-    codec: VideoCodecType,
     flags: number,
     ptsUs: bigint,
     seq = 0,
   ): Promise<void> {
-    this.presenter?.enqueueFrame(payload, codec, flags, ptsUs, seq);
+    this.presenter?.enqueueFrame(payload, flags, ptsUs, seq);
   }
 
   setPaused(paused: boolean): void {

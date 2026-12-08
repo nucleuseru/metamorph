@@ -1,0 +1,339 @@
+"""Pure-PyTorch SPAN 2x GPU super-resolution upscaler for JoyAI decoded frames."""
+
+from __future__ import annotations
+
+import contextlib
+import importlib
+import logging
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger("metamorph_engine.video.upscaler")
+
+
+def compute_aspect_crop_box(
+    src_w: int,
+    src_h: int,
+    dst_w: int,
+    dst_h: int,
+) -> tuple[int, int, int, int]:
+    """Return `(top, left, crop_h, crop_w)` to center-crop `src` to `dst`'s aspect ratio."""
+    if src_w <= 0 or src_h <= 0 or dst_w <= 0 or dst_h <= 0:
+        raise ValueError("Dimensions must be positive.")
+
+    src_aspect = src_w / src_h
+    dst_aspect = dst_w / dst_h
+    if abs(src_aspect - dst_aspect) < 1e-6:
+        return 0, 0, src_h, src_w
+
+    if src_aspect > dst_aspect:
+        # Source is wider than target: crop width
+        crop_w = max(2, min(src_w, round(src_h * dst_aspect) & ~1 or round(src_h * dst_aspect)))
+        crop_h = src_h
+        left = (src_w - crop_w) // 2
+        top = 0
+        return top, left, crop_h, crop_w
+
+    # Source is taller than target: crop height
+    crop_w = src_w
+    crop_h = max(2, min(src_h, round(src_w / dst_aspect) & ~1 or round(src_w / dst_aspect)))
+    left = 0
+    top = (src_h - crop_h) // 2
+    return top, left, crop_h, crop_w
+
+
+def _build_span_model(
+    torch_mod: Any,
+    *,
+    num_in_ch: int = 3,
+    num_out_ch: int = 3,
+    feature_channels: int = 48,
+    upscale: int = 2,
+    bias: bool = True,
+    norm: bool = True,
+    img_range: float = 255.0,
+    rgb_mean: tuple[float, float, float] = (0.4488, 0.4371, 0.4040),
+) -> Any:
+    """Construct a pure-PyTorch `SPAN` module matching `hongyuanyu/SPAN` / `neosr` checkpoints."""
+    nn = torch_mod.nn
+    f_mod = torch_mod.nn.functional
+
+    def _pad_1x1_to_3x3(kernel1x1: Any) -> Any:
+        if kernel1x1 is None:
+            return 0
+        return f_mod.pad(kernel1x1, [1, 1, 1, 1])
+
+    class Conv3XC(nn.Module):
+        def __init__(
+            self,
+            c_in: int,
+            c_out: int,
+            gain1: int = 1,
+            s: int = 1,
+            has_bias: bool = True,
+        ) -> None:
+            super().__init__()
+            self.weight_concat: Any = None
+            self.bias_concat: Any = None
+            self.stride = s
+            self.has_relu = False
+            self.sk = nn.Conv2d(c_in, c_out, kernel_size=1, padding=0, stride=s, bias=has_bias)
+            self.conv = nn.Sequential(
+                nn.Conv2d(c_in, c_in * gain1, kernel_size=1, padding=0, bias=has_bias),
+                nn.Conv2d(
+                    c_in * gain1, c_out * gain1, kernel_size=3, stride=s, padding=0, bias=has_bias
+                ),
+                nn.Conv2d(c_out * gain1, c_out, kernel_size=1, padding=0, bias=has_bias),
+            )
+            self.eval_conv = nn.Conv2d(
+                c_in, c_out, kernel_size=3, padding=1, stride=s, bias=has_bias
+            )
+            self.eval_conv.weight.requires_grad = False
+            if self.eval_conv.bias is not None:
+                self.eval_conv.bias.requires_grad = False
+
+        def fuse_eval_conv(self) -> None:
+            """Algebraically collapse `sk + conv` into `eval_conv` for zero-overhead inference."""
+            weight1 = self.conv[0].weight.data
+            weight2 = self.conv[1].weight.data
+            weight3 = self.conv[2].weight.data
+
+            # Collapse 1x1 -> 3x3 -> 1x1 into a single 3x3 kernel
+            w1_2d = weight1[:, :, 0, 0]
+            w12 = torch_mod.einsum("nmhw,mc->nchw", weight2, w1_2d)
+            w3_2d = weight3[:, :, 0, 0]
+            w123 = torch_mod.einsum("on,nchw->ochw", w3_2d, w12)
+
+            k_sk = _pad_1x1_to_3x3(self.sk.weight.data)
+            fused_weight = w123 + k_sk
+            self.eval_conv.weight.data.copy_(fused_weight)
+
+            if self.eval_conv.bias is not None:
+                b1 = self.conv[0].bias.data if self.conv[0].bias is not None else 0
+                b2 = self.conv[1].bias.data if self.conv[1].bias is not None else 0
+                b3 = self.conv[2].bias.data if self.conv[2].bias is not None else 0
+                b_sk = self.sk.bias.data if self.sk.bias is not None else 0
+
+                if isinstance(b1, int):
+                    b1_vec = torch_mod.zeros(
+                        weight1.shape[0], dtype=weight1.dtype, device=weight1.device
+                    )
+                else:
+                    b1_vec = b1
+                b12 = torch_mod.einsum("nmhw,m->n", weight2, b1_vec) + b2
+                if isinstance(b12, int):
+                    b12_vec = torch_mod.zeros(
+                        weight3.shape[1], dtype=weight3.dtype, device=weight3.device
+                    )
+                else:
+                    b12_vec = b12
+                b123 = torch_mod.einsum("on,n->o", weight3[:, :, 0, 0], b12_vec) + b3
+                self.eval_conv.bias.data.copy_(b123 + b_sk)
+
+        def forward(self, x: Any) -> Any:
+            return self.eval_conv(x)
+
+    class SPAB(nn.Module):
+        def __init__(
+            self, in_channels: int, mid_channels: int | None = None, has_bias: bool = True
+        ) -> None:
+            super().__init__()
+            mid = in_channels if mid_channels is None else mid_channels
+            self.c1_r = Conv3XC(in_channels, mid, gain1=2, s=1, has_bias=has_bias)
+            self.c2_r = Conv3XC(mid, mid, gain1=2, s=1, has_bias=has_bias)
+            self.c3_r = Conv3XC(mid, in_channels, gain1=2, s=1, has_bias=has_bias)
+            self.act1 = nn.SiLU(inplace=True)
+
+        def forward(self, x: Any) -> tuple[Any, Any, Any]:
+            out1 = self.c1_r(x)
+            out1_act = self.act1(out1)
+            out2 = self.c2_r(out1_act)
+            out2_act = self.act1(out2)
+            out3 = self.c3_r(out2_act)
+            sim_att = torch_mod.sigmoid(out3) - 0.5
+            out = (out3 + x) * sim_att
+            return out, out1, sim_att
+
+    class SPAN(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.img_range = img_range
+            self.mean = torch_mod.Tensor(rgb_mean).view(1, 3, 1, 1) if norm else None
+            if not norm:
+                self.register_buffer("no_norm", torch_mod.zeros(1))
+            self.conv_1 = Conv3XC(num_in_ch, feature_channels, gain1=2, s=1, has_bias=bias)
+            self.block_1 = SPAB(feature_channels, has_bias=bias)
+            self.block_2 = SPAB(feature_channels, has_bias=bias)
+            self.block_3 = SPAB(feature_channels, has_bias=bias)
+            self.block_4 = SPAB(feature_channels, has_bias=bias)
+            self.block_5 = SPAB(feature_channels, has_bias=bias)
+            self.block_6 = SPAB(feature_channels, has_bias=bias)
+            self.conv_cat = nn.Conv2d(
+                feature_channels * 4, feature_channels, kernel_size=1, bias=True
+            )
+            self.conv_2 = Conv3XC(feature_channels, feature_channels, gain1=2, s=1, has_bias=bias)
+            self.upsampler = nn.Sequential(
+                nn.Conv2d(feature_channels, num_out_ch * (upscale**2), kernel_size=3, padding=1),
+                nn.PixelShuffle(upscale),
+            )
+
+        def fuse_all(self) -> None:
+            for mod in self.modules():
+                if isinstance(mod, Conv3XC):
+                    mod.fuse_eval_conv()
+
+        def forward(self, x: Any) -> Any:
+            if self.mean is not None:
+                mean = self.mean.to(device=x.device, dtype=x.dtype)
+                x = (x - mean) * self.img_range
+            out_feature = self.conv_1(x)
+            out_b1, _, _ = self.block_1(out_feature)
+            out_b2, _, _ = self.block_2(out_b1)
+            out_b3, _, _ = self.block_3(out_b2)
+            out_b4, _, _ = self.block_4(out_b3)
+            out_b5, _, _ = self.block_5(out_b4)
+            out_b6, out_b5_2, _ = self.block_6(out_b5)
+            out_b6 = self.conv_2(out_b6)
+            out = self.conv_cat(torch_mod.cat([out_feature, out_b6, out_b1, out_b5_2], dim=1))
+            output = self.upsampler(out)
+            if self.mean is not None:
+                mean = self.mean.to(device=output.device, dtype=output.dtype)
+                output = output / self.img_range + mean
+            return output
+
+    return SPAN()
+
+
+def _unwrap_state_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        for key in ("params_ema", "params", "state_dict", "model"):
+            if key in raw and isinstance(raw[key], dict):
+                raw = raw[key]
+                break
+    return {(k.removeprefix("module.") if isinstance(k, str) else k): v for k, v in raw.items()}
+
+
+class SpanVideoUpscaler:
+    """Fast FP16 GPU 2x SPAN upscaler with center-crop + area downscale to target resolution."""
+
+    def __init__(
+        self,
+        *,
+        model_path: str | Path,
+        target_width: int,
+        target_height: int,
+        device: str = "cuda",
+    ) -> None:
+        self.model_path = Path(model_path)
+        self.target_width = int(target_width)
+        self.target_height = int(target_height)
+        try:
+            self._torch: Any = importlib.import_module("torch")
+        except ModuleNotFoundError:
+            self._torch = None
+            self._f: Any = None
+            self._device: Any = None
+            self._dtype: Any = None
+            self._model: Any | None = None
+            return
+        self._f = self._torch.nn.functional
+        self._device = self._torch.device(device)
+        self._dtype = (
+            self._torch.float16
+            if self._device.type == "cuda" and self._torch.cuda.is_available()
+            else self._torch.float32
+        )
+        self._model = self._load_model()
+
+    def _load_model(self) -> Any | None:
+        if not self.model_path.is_file():
+            logger.warning(
+                "SPAN upscaler checkpoint not found at %s; falling back to GPU bicubic resize.",
+                self.model_path,
+            )
+            return None
+
+        raw = self._torch.load(str(self.model_path), map_location="cpu", weights_only=True)
+        sd = _unwrap_state_dict(raw)
+
+        conv_cat_w = sd.get("conv_cat.weight")
+        feature_channels = int(conv_cat_w.shape[0]) if conv_cat_w is not None else 48
+        up_w = sd.get("upsampler.0.weight")
+        upscale = round((up_w.shape[0] // 3) ** 0.5) if up_w is not None else 2
+        norm = "no_norm" not in sd
+        has_eval_conv = "conv_1.eval_conv.weight" in sd
+
+        model = _build_span_model(
+            self._torch,
+            feature_channels=feature_channels,
+            upscale=upscale,
+            norm=norm,
+        )
+        model.load_state_dict(sd, strict=False)
+        if not has_eval_conv:
+            model.fuse_all()
+        model = model.to(device=self._device, dtype=self._dtype).eval()
+
+        # Warmup once on a tiny tensor so first live chunk avoids kernel-init jitter
+        with self._torch.no_grad():
+            dummy = self._torch.zeros((1, 3, 64, 64), device=self._device, dtype=self._dtype)
+            _ = model(dummy)
+
+        logger.info(
+            "Loaded SPAN %dx upscaler (ch=%d, norm=%s, dtype=%s, target=%dx%d) from %s",
+            upscale,
+            feature_channels,
+            norm,
+            self._dtype,
+            self.target_width,
+            self.target_height,
+            self.model_path,
+        )
+        return model
+
+    def upscale(self, rgb_01: Any) -> Any:
+        """Upscale `(T, 3, H, W)` float tensor in `[0, 1]` to `(T, 3, target_h, target_w)`."""
+        _, _, src_h, src_w = rgb_01.shape
+        if src_h > src_w:
+            target_w = min(self.target_width, self.target_height)
+            target_h = max(self.target_width, self.target_height)
+        else:
+            target_w = max(self.target_width, self.target_height)
+            target_h = min(self.target_width, self.target_height)
+
+        if src_h >= target_h and src_w >= target_w:
+            return rgb_01
+
+        with contextlib.nullcontext():
+            x = rgb_01
+            if x.device != self._device or x.dtype != self._dtype:
+                x = x.to(device=self._device, dtype=self._dtype)
+
+            sr = self._model(x).clamp_(0.0, 1.0) if self._model is not None else x
+
+            _, _, sr_h, sr_w = sr.shape
+            top, left, crop_h, crop_w = compute_aspect_crop_box(sr_w, sr_h, target_w, target_h)
+            if top != 0 or left != 0 or crop_h != sr_h or crop_w != sr_w:
+                sr = sr[:, :, top : top + crop_h, left : left + crop_w]
+
+            if crop_h == target_h and crop_w == target_w:
+                return sr
+
+            if crop_h >= target_h and crop_w >= target_w:
+                return self._f.interpolate(
+                    sr,
+                    size=(target_h, target_w),
+                    mode="area",
+                ).clamp_(0.0, 1.0)
+
+            return (
+                self._f.interpolate(
+                    sr.float(),
+                    size=(target_h, target_w),
+                    mode="bicubic",
+                    align_corners=False,
+                    antialias=True,
+                )
+                .to(dtype=self._dtype)
+                .clamp_(0.0, 1.0)
+            )

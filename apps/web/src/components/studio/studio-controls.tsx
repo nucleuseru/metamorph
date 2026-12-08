@@ -1,5 +1,6 @@
 "use client";
 
+import type { VideoOrientation } from "@metamorph/shared";
 import { PlusIcon, WaveformIcon } from "@phosphor-icons/react";
 import Link from "next/link";
 import { useId } from "react";
@@ -20,6 +21,7 @@ import { cn } from "@/lib/utils";
 
 export interface StudioConfigState {
   mode: StudioMode;
+  orientation: VideoOrientation;
   personaId: string;
   prompt: string;
   refImageAssetId: string;
@@ -46,6 +48,7 @@ export function StudioControls({
   onPickStyleSuggestion,
 }: StudioControlsProps) {
   const modeLabelId = useId();
+  const orientationLabelId = useId();
   const hasVideo = config.mode === "video" || config.mode === "both";
   const visibleCharacters = personas.filter((character) =>
     characterSupportsMode(character, config.mode),
@@ -103,6 +106,53 @@ export function StudioControls({
             <p className="text-xs text-muted-foreground">End session to change mode.</p>
           ) : null}
         </div>
+
+        {/* Orientation Picker */}
+        {hasVideo ? (
+          <div className="flex flex-col gap-2">
+            <span
+              id={orientationLabelId}
+              className="text-sm leading-5 font-semibold text-foreground"
+            >
+              Aspect ratio
+            </span>
+            <div
+              role="radiogroup"
+              aria-labelledby={orientationLabelId}
+              className="grid grid-cols-2 gap-1 rounded-full border border-border bg-surface p-1"
+            >
+              {(
+                [
+                  { value: "landscape", label: "Landscape 16:9" },
+                  { value: "portrait", label: "Portrait 9:16" },
+                ] as const
+              ).map((opt) => {
+                const selected = config.orientation === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    disabled={isSessionActive}
+                    onClick={() => onChange({ orientation: opt.value })}
+                    className={cn(
+                      "h-8 rounded-full px-2 text-xs font-semibold transition-colors disabled:opacity-50",
+                      selected
+                        ? "bg-primary text-primary-foreground"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+            {isSessionActive ? (
+              <p className="text-xs text-muted-foreground">End session to change orientation.</p>
+            ) : null}
+          </div>
+        ) : null}
 
         {/* Characters Quick-Switcher */}
         <div className="flex flex-col gap-2">

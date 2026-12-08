@@ -1,9 +1,3 @@
-import {
-  EngineOrchestrator,
-  OrchestratorConfig,
-  OrchestratorEventBus,
-  toStatusEvent,
-} from "@metamorph/orchestrator";
 import { TERMINAL_SESSION_STATUSES, type Modality, type SessionEvent } from "@metamorph/shared";
 import { Effect, Stream } from "effect";
 import type { HttpApiBuilder } from "effect/http-api";
@@ -18,8 +12,13 @@ import {
 } from "../../api/index.ts";
 import type { SessionsGroup } from "../../api/sessions.ts";
 import { CurrentSession } from "../../middleware/auth.ts";
+import {
+  EngineOrchestrator,
+  OrchestratorConfig,
+  OrchestratorEventBus,
+  toStatusEvent,
+} from "../../orchestrator/index.ts";
 import { PersonaRepository } from "../../repositories/index.ts";
-import { ObjectStorage } from "../../services/storage.ts";
 import type { SessionHelpers } from "./helpers.ts";
 
 export const makeSessionLifecycleHandlers = (
@@ -30,10 +29,9 @@ export const makeSessionLifecycleHandlers = (
     const orchestratorConfig = yield* OrchestratorConfig;
     const orchestrator = yield* EngineOrchestrator;
     const eventBus = yield* OrchestratorEventBus;
-    const storage = yield* ObjectStorage;
     const personas = yield* PersonaRepository;
 
-    const { resolveSignedAssetUrl, getOwnedSession, formatSession, mintShortLivedTokens } = helpers;
+    const { resolveSignedAssetUrl, getOwnedSession, formatSession, mintShortLivedToken } = helpers;
 
     return handlers
       .handle("create", ({ payload }) =>
@@ -88,41 +86,19 @@ export const makeSessionLifecycleHandlers = (
           const initialPrompt = hasVideo ? (payload.prompt ?? personaRecord?.prompt ?? null) : null;
 
           const quality = payload.quality ?? "standard";
-          let compileCacheUrl: string | undefined;
-          if (hasVideo) {
-            const width = quality === "high" ? 1248 : 840;
-            const height = quality === "high" ? 720 : 480;
-            const cacheKey = `engine-cache/rtx5090/${width}x${height}.tar.zst`;
-            compileCacheUrl = yield* storage.exists(cacheKey).pipe(
-              Effect.flatMap((present) =>
-                present
-                  ? storage.getSignedDownloadUrl({
-                      assetId: cacheKey,
-                      storageKey: cacheKey,
-                      expiresInSeconds: 1800,
-                    })
-                  : Effect.undefined,
-              ),
-              Effect.catch((err) =>
-                Effect.logWarning(
-                  `Failed resolving RTX 5090 compile cache URL: ${err.message}`,
-                ).pipe(Effect.as(undefined)),
-              ),
-            );
-          }
 
           const record = yield* orchestrator
             .provisionSession({
               userId: user.id,
               modalities: resolvedModalities,
               quality,
+              orientation: payload.orientation,
               personaId: personaRecord?.id ?? null,
               initialPrompt,
               initialRefImageUrl,
               initialRefAudioUrl,
               refImageAssetId,
               refAudioAssetId,
-              compileCacheUrl,
               providerOverride: payload.providerOverride,
               gpuTypeOverride: payload.gpuTypeOverride,
             })
@@ -163,7 +139,7 @@ export const makeSessionLifecycleHandlers = (
             .pipe(Effect.orDie);
           const sessions = yield* Effect.forEach(
             rows,
-            (row) => formatSession(row, { includeToken: false }),
+            (row) => formatSession(row, { includeToken: false, video: null, audio: null }),
             { concurrency: 6 },
           );
           return { sessions };
@@ -189,13 +165,16 @@ export const makeSessionLifecycleHandlers = (
           const { user } = yield* CurrentSession;
           const record = yield* getOwnedSession(params.id, user.id);
 
-          const engineTokens = !TERMINAL_SESSION_STATUSES.has(record.status)
-            ? yield* mintShortLivedTokens(user.id, record).pipe(Effect.orElseSucceed(() => ({})))
-            : {};
+          const engineToken = !TERMINAL_SESSION_STATUSES.has(record.status)
+            ? yield* mintShortLivedToken(user.id, record).pipe(
+                Effect.map((m) => m.token),
+                Effect.orElseSucceed(() => undefined),
+              )
+            : undefined;
 
           const stopped = yield* orchestrator
             .stopSession(record.id, user.id, {
-              engineTokens,
+              engineToken,
               reason: "user_requested_stop",
             })
             .pipe(

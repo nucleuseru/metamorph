@@ -1,6 +1,6 @@
-import { makeAVSyncEngine, type AVSyncEngine } from "@metamorph/av-sync";
-import { AudioCaptureClock, SyncedAudioPlayer } from "@metamorph/av-sync/web";
 import { AudioCodec, FrameFlags, type AudioCodec as AudioCodecType } from "@metamorph/shared";
+
+import { AudioCaptureClock, AVSyncEngine, SyncedAudioPlayer } from "./av-sync";
 
 const CAPTURE_WORKLET_SOURCE = `
 class MetamorphCaptureProcessor extends AudioWorkletProcessor {
@@ -143,7 +143,7 @@ export class AudioPipeline {
 
   constructor(callbacks: AudioPipelineCallbacks) {
     this.callbacks = callbacks;
-    this.syncEngine = callbacks.syncEngine ?? makeAVSyncEngine<Uint8Array>();
+    this.syncEngine = callbacks.syncEngine ?? new AVSyncEngine<Uint8Array>();
   }
 
   async start(options: {

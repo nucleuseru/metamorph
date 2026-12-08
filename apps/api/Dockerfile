@@ -70,9 +70,6 @@ COPY --from=builder --chown=metamorph:nodejs /app/node_modules ./node_modules
 COPY --from=builder --chown=metamorph:nodejs /app/packages/shared-ts/package.json ./packages/shared-ts/package.json
 COPY --from=builder --chown=metamorph:nodejs /app/packages/shared-ts/node_modules ./packages/shared-ts/node_modules
 COPY --from=builder --chown=metamorph:nodejs /app/packages/shared-ts/dist ./packages/shared-ts/dist
-COPY --from=builder --chown=metamorph:nodejs /app/packages/orchestrator/package.json ./packages/orchestrator/package.json
-COPY --from=builder --chown=metamorph:nodejs /app/packages/orchestrator/node_modules ./packages/orchestrator/node_modules
-COPY --from=builder --chown=metamorph:nodejs /app/packages/orchestrator/dist ./packages/orchestrator/dist
 COPY --from=builder --chown=metamorph:nodejs /app/apps/api/package.json ./apps/api/package.json
 COPY --from=builder --chown=metamorph:nodejs /app/apps/api/node_modules ./apps/api/node_modules
 COPY --from=builder --chown=metamorph:nodejs /app/apps/api/dist ./apps/api/dist

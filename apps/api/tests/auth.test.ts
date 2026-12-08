@@ -2,6 +2,11 @@ import assert from "node:assert/strict";
 import { after, describe, test } from "node:test";
 
 import { NodeCrypto, NodeWS } from "@effect/platform-node";
+import { memoryAdapter } from "better-auth/adapters/memory";
+import { Context, Layer } from "effect";
+import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http";
+
+import { createAuth } from "../src/auth.ts";
 import {
   EngineClient,
   EngineOrchestrator,
@@ -10,14 +15,7 @@ import {
   OrchestratorEventBus,
   ProviderRegistry,
   defaultOrchestratorConfig,
-} from "@metamorph/orchestrator";
-import { memoryAdapter } from "better-auth/adapters/memory";
-import { Context, Layer } from "effect";
-import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http";
-import { Pool } from "pg";
-
-import { createAuth, createDrizzleDatabase, isCrossSiteHttps } from "../src/auth.ts";
-import { schema } from "../src/db/schema.ts";
+} from "../src/orchestrator/index.ts";
 import { AssetRepository, PersonaRepository, UsageRepository } from "../src/repositories/index.ts";
 import { AppRoutes } from "../src/server.ts";
 import { AudioProcessor } from "../src/services/audio-processor.ts";
@@ -122,67 +120,69 @@ describe("HTTP routes", () => {
   });
 });
 
-describe("Drizzle schema and Better Auth adapter", () => {
-  test("exports all Better Auth and application tables", () => {
-    assert.ok(schema.user);
-    assert.ok(schema.session);
-    assert.ok(schema.account);
-    assert.ok(schema.verification);
-    assert.ok(schema.jwks);
-    assert.ok(schema.engineSigningKey);
-    assert.ok(schema.mediaAsset);
-    assert.ok(schema.persona);
-    assert.ok(schema.engineSession);
-  });
+async function requestSignInCookies(
+  auth: ReturnType<typeof createAuth>,
+  url: string,
+  origin: string,
+  callbackURL: string,
+): Promise<ReadonlyArray<string>> {
+  const response = await auth.handler(
+    new Request(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin },
+      body: JSON.stringify({ provider: "google", callbackURL }),
+    }),
+  );
+  assert.equal(response.status, 200);
+  return response.headers.getSetCookie();
+}
 
-  test("createDrizzleDatabase wires into createAuth without connecting eagerly", async () => {
-    const pool = new Pool({ connectionString: "postgresql://invalid:invalid@127.0.0.1:1/none" });
-    try {
-      const instance = createAuth({
-        database: createDrizzleDatabase(pool),
-        secret: "test-secret-test-secret-test-secret-123456",
-        baseUrl: "http://localhost:3001",
-        trustedOrigins: ["http://localhost:3000"],
-        jwtIssuer: "http://localhost:3001",
-        jwtAudience: "http://localhost:3001",
-        jwtExpirationTime: "15m",
-      });
-      assert.equal(typeof instance.handler, "function");
-    } finally {
-      await pool.end().catch(() => {});
-    }
-  });
-
-  test("enables SameSite=None Secure cookies only for cross-site HTTPS deployments", async () => {
-    assert.equal(
-      isCrossSiteHttps("https://d123.cloudfront.net", ["https://app.example.com"]),
-      true,
-    );
-    assert.equal(isCrossSiteHttps("http://localhost:3001", ["http://localhost:3000"]), false);
-    assert.equal(isCrossSiteHttps("https://api.example.com", ["https://api.example.com"]), false);
-
+describe("Cookie attributes for cross-site vs local deployments", () => {
+  test("sets SameSite=None; Secure cookies in HTTP responses only for cross-site HTTPS", async () => {
     const crossSiteAuth = createAuth({
       database: memoryAdapter({}),
       secret: "test-secret-test-secret-test-secret-123456",
       baseUrl: "https://d123.cloudfront.net",
       trustedOrigins: ["https://app.example.com"],
+      googleClientId: "google-id",
+      googleClientSecret: "google-secret",
       jwtIssuer: "https://d123.cloudfront.net",
       jwtAudience: "https://d123.cloudfront.net",
       jwtExpirationTime: "15m",
     });
-    const crossSiteCookies = crossSiteAuth.options.advanced?.defaultCookieAttributes;
-    assert.equal(crossSiteCookies?.sameSite, "none");
-    assert.equal(crossSiteCookies?.secure, true);
+    const crossSiteCookies = await requestSignInCookies(
+      crossSiteAuth,
+      "https://d123.cloudfront.net/api/auth/sign-in/social",
+      "https://app.example.com",
+      "https://app.example.com/",
+    );
+    assert.ok(crossSiteCookies.length > 0);
+    assert.ok(
+      crossSiteCookies.every((c) => /SameSite=None/i.test(c) && /;\s*Secure/i.test(c)),
+      `Expected SameSite=None; Secure on cross-site HTTPS cookies, got: ${crossSiteCookies.join(" | ")}`,
+    );
 
     const localAuth = createAuth({
       database: memoryAdapter({}),
       secret: "test-secret-test-secret-test-secret-123456",
       baseUrl: "http://localhost:3001",
       trustedOrigins: ["http://localhost:3000"],
+      googleClientId: "google-id",
+      googleClientSecret: "google-secret",
       jwtIssuer: "http://localhost:3001",
       jwtAudience: "http://localhost:3001",
       jwtExpirationTime: "15m",
     });
-    assert.equal(localAuth.options.advanced?.defaultCookieAttributes?.sameSite, undefined);
+    const localCookies = await requestSignInCookies(
+      localAuth,
+      "http://localhost:3001/api/auth/sign-in/social",
+      "http://localhost:3000",
+      "http://localhost:3000/",
+    );
+    assert.ok(localCookies.length > 0);
+    assert.ok(
+      localCookies.every((c) => !/SameSite=None/i.test(c)),
+      `Did not expect SameSite=None on localhost HTTP cookies, got: ${localCookies.join(" | ")}`,
+    );
   });
 });

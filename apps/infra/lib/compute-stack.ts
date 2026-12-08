@@ -77,7 +77,6 @@ export class ComputeStack extends cdk.Stack {
         "apps/infra",
         "apps/web",
         "apps/engine-py",
-        "packages/shared-py",
         "vendor",
         "docs",
         "pyproject.toml",

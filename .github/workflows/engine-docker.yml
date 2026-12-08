@@ -4,27 +4,22 @@ on:
   push:
     branches:
       - main
+      - development
     tags:
       - "engine-v*"
     paths:
-      - "apps/engine-voice-py/**"
-      - "apps/engine-video-py/**"
-      - "packages/shared-py/**"
+      - "apps/engine-py/**"
       - "pyproject.toml"
       - "uv.lock"
       - ".python-version"
-      - ".dockerignore"
       - "vendor/**"
       - ".github/workflows/engine-docker.yml"
   pull_request:
     paths:
-      - "apps/engine-voice-py/**"
-      - "apps/engine-video-py/**"
-      - "packages/shared-py/**"
+      - "apps/engine-py/**"
       - "pyproject.toml"
       - "uv.lock"
       - ".python-version"
-      - ".dockerignore"
       - "vendor/**"
       - ".github/workflows/engine-docker.yml"
   workflow_dispatch:
@@ -36,9 +31,9 @@ on:
         options:
           - all
           - voice
-          - video
+          - full
       max_jobs:
-        description: "Parallel CUDA compiler jobs (video target)"
+        description: "Parallel CUDA compiler jobs (full target)"
         type: string
         default: "2"
       push:
@@ -71,14 +66,14 @@ jobs:
           elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TARGETS" ] && [ "$INPUT_TARGETS" != "all" ]; then
             case "$INPUT_TARGETS" in
               voice)
-                echo 'matrix={"include":[{"name":"voice","dockerfile":"apps/engine-voice-py/Dockerfile","target":"gpu","tag":"voice"}]}' >> "$GITHUB_OUTPUT"
+                echo 'matrix={"include":[{"name":"voice","dockerfile":"apps/engine-py/Dockerfile","target":"voice","tag":"voice"}]}' >> "$GITHUB_OUTPUT"
                 ;;
-              video)
-                echo 'matrix={"include":[{"name":"video","dockerfile":"apps/engine-video-py/Dockerfile","target":"gpu","tag":"video"}]}' >> "$GITHUB_OUTPUT"
+              full)
+                echo 'matrix={"include":[{"name":"full","dockerfile":"apps/engine-py/Dockerfile","target":"full","tag":"full"}]}' >> "$GITHUB_OUTPUT"
                 ;;
             esac
           else
-            echo 'matrix={"include":[{"name":"voice","dockerfile":"apps/engine-voice-py/Dockerfile","target":"gpu","tag":"voice"},{"name":"video","dockerfile":"apps/engine-video-py/Dockerfile","target":"gpu","tag":"video"}]}' >> "$GITHUB_OUTPUT"
+            echo 'matrix={"include":[{"name":"voice","dockerfile":"apps/engine-py/Dockerfile","target":"voice","tag":"voice"},{"name":"full","dockerfile":"apps/engine-py/Dockerfile","target":"full","tag":"full"}]}' >> "$GITHUB_OUTPUT"
           fi
 
       - name: Checkout repository with submodules
@@ -169,9 +164,11 @@ jobs:
             echo "should_push=${should_push}"
             echo "image_repo=${full_repo}"
             if [ "$should_push" = "true" ]; then
+              echo "outputs=type=registry,compression=zstd,compression-level=9,force-compression=true,oci-mediatypes=true"
               echo "cache_from=type=registry,ref=${full_repo}:buildcache-${NAME}"
-              echo "cache_to=type=registry,ref=${full_repo}:buildcache-${NAME},mode=max"
+              echo "cache_to=type=registry,ref=${full_repo}:buildcache-${NAME},mode=max,compression=zstd,oci-mediatypes=true"
             else
+              echo "outputs="
               echo "cache_from=type=gha,scope=engine-${NAME}"
               echo "cache_to=type=gha,scope=engine-${NAME},mode=max"
             fi
@@ -201,10 +198,10 @@ jobs:
           images: ${{ steps.flags.outputs.image_repo }}
           tags: |
             type=raw,value=${{ matrix.tag }},enable=${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/engine-v') || github.event_name == 'workflow_dispatch' }}
-            type=raw,value=latest,enable=${{ matrix.name == 'video' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/engine-v')) }}
+            type=raw,value=latest,enable=${{ matrix.name == 'full' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/engine-v')) }}
             type=sha,prefix=${{ matrix.tag }}-,format=short
             type=match,pattern=^engine-v(.+)$,group=1,prefix=${{ matrix.tag }}-,enable=${{ startsWith(github.ref, 'refs/tags/engine-v') }}
-            type=match,pattern=^engine-v(.+)$,group=1,enable=${{ matrix.name == 'video' && startsWith(github.ref, 'refs/tags/engine-v') }}
+            type=match,pattern=^engine-v(.+)$,group=1,enable=${{ matrix.name == 'full' && startsWith(github.ref, 'refs/tags/engine-v') }}
 
       - name: Build and deploy Docker image
         uses: docker/build-push-action@v7
@@ -214,6 +211,7 @@ jobs:
           target: ${{ matrix.target }}
           platforms: linux/amd64
           push: ${{ steps.flags.outputs.should_push == 'true' }}
+          outputs: ${{ steps.flags.outputs.outputs }}
           provenance: false
           sbom: false
           tags: ${{ steps.meta.outputs.tags }}

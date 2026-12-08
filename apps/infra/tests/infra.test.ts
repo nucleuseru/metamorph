@@ -11,6 +11,16 @@ import { RunnerStack } from "../lib/runner-stack";
 
 const env = { account: "123456789012", region: "eu-north-1" };
 
+function assertNoAction(
+  stages: ReadonlyArray<{
+    readonly Actions?: ReadonlyArray<{ readonly Name?: string }>;
+  }>,
+  actionName: string,
+): void {
+  const names = stages.flatMap((s) => (s.Actions ?? []).map((a) => a.Name));
+  expect(names).not.toContain(actionName);
+}
+
 describe("Metamorph Infra", () => {
   test("Pipeline-Development and Pipeline-Production synthesize with expected approval gates", () => {
     const app = new cdk.App();
@@ -30,18 +40,28 @@ describe("Metamorph Infra", () => {
     const devTemplate = Template.fromStack(devPipeline);
     devTemplate.hasResourceProperties("AWS::CodePipeline::Pipeline", {
       Name: "Pipeline-development",
+      Stages: Match.arrayWith([
+        Match.objectLike({ Name: "Source" }),
+        Match.objectLike({ Name: "development" }),
+      ]),
     });
-    const devPipelines = devTemplate.findResources("AWS::CodePipeline::Pipeline");
-    const devStagesJson = JSON.stringify(Object.values(devPipelines)[0]);
-    expect(devStagesJson).not.toContain("PromoteToProduction");
+    const devPipelines = Object.values(devTemplate.findResources("AWS::CodePipeline::Pipeline"));
+    const devStages = (devPipelines[0]?.Properties?.["Stages"] ?? []) as ReadonlyArray<{
+      readonly Name?: string;
+      readonly Actions?: ReadonlyArray<{ readonly Name?: string }>;
+    }>;
+    assertNoAction(devStages, "PromoteToProduction");
 
     const prodTemplate = Template.fromStack(prodPipeline);
     prodTemplate.hasResourceProperties("AWS::CodePipeline::Pipeline", {
       Name: "Pipeline-production",
+      Stages: Match.arrayWith([
+        Match.objectLike({
+          Name: "production",
+          Actions: Match.arrayWith([Match.objectLike({ Name: "PromoteToProduction" })]),
+        }),
+      ]),
     });
-    const prodPipelines = prodTemplate.findResources("AWS::CodePipeline::Pipeline");
-    const prodStagesJson = JSON.stringify(Object.values(prodPipelines)[0]);
-    expect(prodStagesJson).toContain("PromoteToProduction");
   });
 
   test("AppStage provisions cost-effective network, storage, database, and HTTPS compute", () => {
@@ -109,11 +129,18 @@ describe("Metamorph Infra", () => {
       DeletionProtection: true,
       BackupRetentionPeriod: 14,
     });
-    dbTemplate.resourceCountIs("AWS::CloudWatch::Alarm", 1);
+    dbTemplate.hasResourceProperties("AWS::CloudWatch::Alarm", {
+      MetricName: "FreeStorageSpace",
+    });
 
     const computeStack = stage.node.findChild("ComputeStack") as cdk.Stack;
     const computeTemplate = Template.fromStack(computeStack);
-    computeTemplate.resourceCountIs("AWS::CloudWatch::Alarm", 2);
+    computeTemplate.hasResourceProperties("AWS::CloudWatch::Alarm", {
+      MetricName: "StatusCheckFailed_System",
+    });
+    computeTemplate.hasResourceProperties("AWS::CloudWatch::Alarm", {
+      MetricName: "CPUCreditBalance",
+    });
   });
 
   test("ApiImage Docker asset includes API workspaces and excludes vendor and web", () => {
@@ -145,7 +172,6 @@ describe("Metamorph Infra", () => {
       expect(fs.existsSync(path.join(stagedDir, "pnpm-lock.yaml"))).toBe(true);
       expect(fs.existsSync(path.join(stagedDir, "tsconfig.base.json"))).toBe(true);
       expect(fs.existsSync(path.join(stagedDir, "packages/shared-ts/package.json"))).toBe(true);
-      expect(fs.existsSync(path.join(stagedDir, "packages/orchestrator/package.json"))).toBe(true);
       expect(fs.existsSync(path.join(stagedDir, "vendor"))).toBe(false);
       expect(fs.existsSync(path.join(stagedDir, "apps/web"))).toBe(false);
     } finally {

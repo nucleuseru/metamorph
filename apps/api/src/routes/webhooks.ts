@@ -1,6 +1,7 @@
-import { EngineOrchestrator } from "@metamorph/orchestrator";
 import { Effect } from "effect";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+
+import { EngineOrchestrator } from "../orchestrator/index.ts";
 
 /** Receives HMAC-SHA256 signed lifecycle webhooks from `apps/engine-py`. */
 export const EngineWebhookRoute = HttpRouter.use((router) =>

@@ -4,6 +4,10 @@ import type { AddressInfo } from "node:net";
 import { after, describe, test } from "node:test";
 
 import { NodeCrypto, NodeHttpServer, NodeWS } from "@effect/platform-node";
+import { FrameFlags, Track, VideoCodec, packFrame, unpackFrame } from "@metamorph/shared";
+import { Effect, Exit, Layer, Scope } from "effect";
+import { FetchHttpClient, HttpRouter } from "effect/http";
+
 import {
   EngineClient,
   EngineOrchestrator,
@@ -14,11 +18,7 @@ import {
   defaultOrchestratorConfig,
   signWebhookPayload,
   type GpuProvider,
-} from "@metamorph/orchestrator";
-import { FrameFlags, Track, VideoCodec, packFrame, unpackFrame } from "@metamorph/shared";
-import { Effect, Exit, Layer, Scope } from "effect";
-import { FetchHttpClient, HttpRouter } from "effect/http";
-
+} from "../src/orchestrator/index.ts";
 import { AssetRepository, PersonaRepository, UsageRepository } from "../src/repositories/index.ts";
 import { AppRoutes } from "../src/server.ts";
 import { AudioProcessor } from "../src/services/audio-processor.ts";
@@ -42,6 +42,12 @@ const TEST_USERS: Readonly<
 > = {
   "user-1": { id: "user-1", email: "ada@example.com", name: "Ada" },
   "user-2": { id: "user-2", email: "bob@example.com", name: "Bob" },
+  "user-3": { id: "user-3", email: "carol@example.com", name: "Carol" },
+  "user-4": { id: "user-4", email: "dave@example.com", name: "Dave" },
+  "user-5": { id: "user-5", email: "eve@example.com", name: "Eve" },
+  "user-6": { id: "user-6", email: "frank@example.com", name: "Frank" },
+  "user-7": { id: "user-7", email: "grace@example.com", name: "Grace" },
+  "user-8": { id: "user-8", email: "heidi@example.com", name: "Heidi" },
 };
 
 function makeTestAuthLayer() {
@@ -101,7 +107,6 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
   let tokenServiceRef: EngineTokenService["Service"] | undefined;
   let mockEnginePort = 0;
   let apiPort = 0;
-  let nextTlsSupported = true;
   const terminatedPods: Array<string> = [];
 
   const mockEngineServer: Server = createServer(async (req, res) => {
@@ -115,14 +120,6 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
         tokenServiceRef.verifySessionToken(bearer).pipe(Effect.result),
       );
       if (result._tag !== "Success") return { ok: false, status: 401, detail: "Unauthorized" };
-      // Mirror real split voice/video Python engines: every instance enables only a single modality.
-      if (result.success.modalities.length !== 1) {
-        return {
-          ok: false,
-          status: 403,
-          detail: "Single-modality engine rejected multi-modality JWT.",
-        };
-      }
       return { ok: true, status: 200 };
     };
 
@@ -133,7 +130,7 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
           status: "ok",
           instance_id: "mock-engine",
           backend: "mock",
-          modality: "video",
+          enabled_modalities: ["voice", "video"],
         }),
       );
       return;
@@ -146,7 +143,7 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
           status: "ready",
           lifecycle_state: "ready_idle",
           instance_id: "mock-engine",
-          modality: "video",
+          enabled_modalities: ["voice", "video"],
         }),
       );
       return;
@@ -166,7 +163,7 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
           instance_id: "mock-engine",
           user_id: "user-1",
           lifecycle_state: "ready_idle",
-          modality: "video",
+          enabled_modalities: ["voice", "video"],
           connected: false,
           active_session_id: null,
           disconnect_countdown_s: null,
@@ -209,27 +206,6 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
       return;
     }
 
-    if (req.method === "POST" && url === "/session/assets") {
-      const bodyText = (await readNodeBody(req)).toString("utf8");
-      mockState.multipartUploads.push({ auth: authHeader, bodyText });
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          ok: true,
-          hot_swapped: true,
-          assets: {
-            has_prompt: true,
-            prompt_preview: "multipart",
-            has_ref_image: true,
-            has_ref_audio: false,
-            voice_ready: true,
-            video_ready: true,
-          },
-        }),
-      );
-      return;
-    }
-
     if (req.method === "POST" && url === "/session/shutdown") {
       mockState.shutdownCalls += 1;
       res.writeHead(200, { "content-type": "application/json" });
@@ -261,7 +237,7 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
                     user_id: verified.success.sub,
                     instance_id: verified.success.aud,
                     authorized_modalities: verified.success.modalities,
-                    modality: "video",
+                    enabled_modalities: ["voice", "video"],
                     assets: {
                       has_prompt: true,
                       has_ref_image: false,
@@ -322,14 +298,14 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
           hourlyRateUsd: 1.5,
           httpUrl: `http://127.0.0.1:${mockEnginePort}`,
           wsUrl: `ws://127.0.0.1:${mockEnginePort}/ws/session`,
-          tlsSupported: nextTlsSupported,
+          tlsSupported: false,
         }),
       getStatus: () =>
         Effect.succeed({
           status: "running",
           httpUrl: `http://127.0.0.1:${mockEnginePort}`,
           wsUrl: `ws://127.0.0.1:${mockEnginePort}/ws/session`,
-          tlsSupported: nextTlsSupported,
+          tlsSupported: false,
         }),
       terminate: (id) =>
         Effect.sync(() => {
@@ -396,11 +372,57 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
 
   const apiUrl = (path: string) => `http://127.0.0.1:${apiPort}${path}`;
 
-  let uploadedImageId = "";
-  let uploadedAudioId = "";
-  let createdPersonaId = "";
-  let activeSessionId = "";
-  let activeSessionToken = "";
+  async function uploadAsset(
+    userId: string,
+    kind: "ref_image" | "ref_audio",
+    bytes: Uint8Array<ArrayBuffer>,
+    filename: string,
+    mimeType: string,
+    name?: string,
+  ): Promise<{
+    id: string;
+    kind: string;
+    name: string;
+    byteSize: number;
+    downloadUrl: string;
+  }> {
+    const form = new FormData();
+    form.set("kind", kind);
+    if (name) form.set("name", name);
+    form.set("file", new Blob([bytes], { type: mimeType }), filename);
+    const res = await fetch(apiUrl("/assets"), {
+      method: "POST",
+      headers: { "x-test-user": userId },
+      body: form,
+    });
+    assert.equal(res.status, 201);
+    return (await res.json()) as {
+      id: string;
+      kind: string;
+      name: string;
+      byteSize: number;
+      downloadUrl: string;
+    };
+  }
+
+  async function waitForReadySession(userId: string, sessionId: string): Promise<void> {
+    const sseRes = await fetch(apiUrl(`/sessions/${sessionId}/events`), {
+      headers: { "x-test-user": userId, accept: "text/event-stream" },
+    });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let sseBuffer = "";
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      sseBuffer += decoder.decode(value, { stream: true });
+      if (sseBuffer.includes("session_ready")) break;
+    }
+    await reader.cancel();
+    assert.match(sseBuffer, /"type":"session_ready"/);
+  }
 
   test("1. Assets API: upload, MIME validation, list, signed download & tamper rejection, delete", async () => {
     await setupDone;
@@ -409,46 +431,22 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
     const unauth = await fetch(apiUrl("/assets"));
     assert.equal(unauth.status, 401);
 
-    // Upload ref_image
     const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
-    const imgForm = new FormData();
-    imgForm.set("kind", "ref_image");
-    imgForm.set("name", "Avatar Face");
-    imgForm.set("file", new Blob([pngBytes], { type: "image/png" }), "avatar.png");
-
-    const imgRes = await fetch(apiUrl("/assets"), {
-      method: "POST",
-      headers: { "x-test-user": "user-1" },
-      body: imgForm,
-    });
-    assert.equal(imgRes.status, 201);
-    const imgJson = (await imgRes.json()) as {
-      id: string;
-      kind: string;
-      name: string;
-      byteSize: number;
-      downloadUrl: string;
-    };
+    const imgJson = await uploadAsset(
+      "user-1",
+      "ref_image",
+      pngBytes,
+      "avatar.png",
+      "image/png",
+      "Avatar Face",
+    );
     assert.equal(imgJson.kind, "ref_image");
     assert.equal(imgJson.name, "Avatar Face");
     assert.equal(imgJson.byteSize, pngBytes.byteLength);
-    uploadedImageId = imgJson.id;
 
-    // Upload ref_audio
     const wavBytes = new Uint8Array([82, 73, 70, 70, 36, 0, 0, 0, 87, 65, 86, 69]);
-    const audForm = new FormData();
-    audForm.set("kind", "ref_audio");
-    audForm.set("file", new Blob([wavBytes], { type: "audio/wav" }), "voice.wav");
-
-    const audRes = await fetch(apiUrl("/assets"), {
-      method: "POST",
-      headers: { "x-test-user": "user-1" },
-      body: audForm,
-    });
-    assert.equal(audRes.status, 201);
-    const audJson = (await audRes.json()) as { id: string; kind: string };
+    const audJson = await uploadAsset("user-1", "ref_audio", wavBytes, "voice.wav", "audio/wav");
     assert.equal(audJson.kind, "ref_audio");
-    uploadedAudioId = audJson.id;
 
     // Reject unsupported MIME type
     const badForm = new FormData();
@@ -471,8 +469,7 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
     });
     assert.equal(listRes.status, 200);
     const listJson = (await listRes.json()) as { assets: Array<{ id: string }> };
-    assert.equal(listJson.assets.length, 1);
-    assert.equal(listJson.assets[0]!.id, uploadedImageId);
+    assert.ok(listJson.assets.some((a) => a.id === imgJson.id));
 
     // Signed download URL works
     const signedUrl = new URL(imgJson.downloadUrl);
@@ -488,23 +485,13 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
     assert.equal(tamperRes.status, 403);
 
     // User isolation
-    const otherRes = await fetch(apiUrl(`/assets/${uploadedImageId}`), {
+    const otherRes = await fetch(apiUrl(`/assets/${imgJson.id}`), {
       headers: { "x-test-user": "user-2" },
     });
     assert.equal(otherRes.status, 404);
 
     // Upload and delete temporary asset
-    const tmpForm = new FormData();
-    tmpForm.set("kind", "ref_image");
-    tmpForm.set("file", new Blob([pngBytes], { type: "image/png" }), "tmp.png");
-    const tmpCreated = (await (
-      await fetch(apiUrl("/assets"), {
-        method: "POST",
-        headers: { "x-test-user": "user-1" },
-        body: tmpForm,
-      })
-    ).json()) as { id: string };
-
+    const tmpCreated = await uploadAsset("user-1", "ref_image", pngBytes, "tmp.png", "image/png");
     const delRes = await fetch(apiUrl(`/assets/${tmpCreated.id}`), {
       method: "DELETE",
       headers: { "x-test-user": "user-1" },
@@ -518,15 +505,25 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
 
   test("2. Personas API: CRUD and asset kind/ownership validation", async () => {
     await setupDone;
+    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
+    const wavBytes = new Uint8Array([82, 73, 70, 70, 36, 0, 0, 0, 87, 65, 86, 69]);
+    const imgAsset = await uploadAsset(
+      "user-2",
+      "ref_image",
+      pngBytes,
+      "p-avatar.png",
+      "image/png",
+    );
+    const audAsset = await uploadAsset("user-2", "ref_audio", wavBytes, "p-voice.wav", "audio/wav");
 
     // Mismatched kind rejected (audio asset passed as refImageAssetId)
     const badKindRes = await fetch(apiUrl("/personas"), {
       method: "POST",
-      headers: { "content-type": "application/json", "x-test-user": "user-1" },
+      headers: { "content-type": "application/json", "x-test-user": "user-2" },
       body: JSON.stringify({
         name: "Invalid",
         modalities: ["voice", "video"],
-        refImageAssetId: uploadedAudioId,
+        refImageAssetId: audAsset.id,
       }),
     });
     assert.equal(badKindRes.status, 422);
@@ -534,7 +531,7 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
     // Missing asset rejected
     const missingAssetRes = await fetch(apiUrl("/personas"), {
       method: "POST",
-      headers: { "content-type": "application/json", "x-test-user": "user-1" },
+      headers: { "content-type": "application/json", "x-test-user": "user-2" },
       body: JSON.stringify({
         name: "Missing",
         modalities: ["video"],
@@ -546,14 +543,14 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
     // Create valid persona
     const createRes = await fetch(apiUrl("/personas"), {
       method: "POST",
-      headers: { "content-type": "application/json", "x-test-user": "user-1" },
+      headers: { "content-type": "application/json", "x-test-user": "user-2" },
       body: JSON.stringify({
         name: "Cyber Punk",
         description: "Neon avatar",
         modalities: ["voice", "video"],
         prompt: "Neon cyberpunk jacket",
-        refImageAssetId: uploadedImageId,
-        refAudioAssetId: uploadedAudioId,
+        refImageAssetId: imgAsset.id,
+        refAudioAssetId: audAsset.id,
       }),
     });
     assert.equal(createRes.status, 201);
@@ -563,14 +560,13 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
       refAudioUrl: string | null;
       prompt: string | null;
     };
-    assert.ok(created.refImageUrl?.includes(uploadedImageId));
-    assert.ok(created.refAudioUrl?.includes(uploadedAudioId));
-    createdPersonaId = created.id;
+    assert.ok(created.refImageUrl?.includes(imgAsset.id));
+    assert.ok(created.refAudioUrl?.includes(audAsset.id));
 
     // Update persona
-    const patchRes = await fetch(apiUrl(`/personas/${createdPersonaId}`), {
+    const patchRes = await fetch(apiUrl(`/personas/${created.id}`), {
       method: "PATCH",
-      headers: { "content-type": "application/json", "x-test-user": "user-1" },
+      headers: { "content-type": "application/json", "x-test-user": "user-2" },
       body: JSON.stringify({ prompt: "Updated cyberpunk suit" }),
     });
     assert.equal(patchRes.status, 200);
@@ -579,15 +575,37 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
 
     // List personas
     const listRes = await fetch(apiUrl("/personas"), {
-      headers: { "x-test-user": "user-1" },
+      headers: { "x-test-user": "user-2" },
     });
     assert.equal(listRes.status, 200);
     const listJson = (await listRes.json()) as { personas: Array<{ id: string }> };
-    assert.equal(listJson.personas.length, 1);
+    assert.ok(listJson.personas.some((p) => p.id === created.id));
   });
 
   test("3. Sessions, JWKS, override gating, 1-active-session conflict, and SSE readiness", async () => {
     await setupDone;
+    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
+    const imgAsset = await uploadAsset(
+      "user-3",
+      "ref_image",
+      pngBytes,
+      "s-avatar.png",
+      "image/png",
+    );
+    const personaRes = await fetch(apiUrl("/personas"), {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-test-user": "user-3" },
+      body: JSON.stringify({
+        name: "Session Persona",
+        modalities: ["voice", "video"],
+        prompt: "Updated cyberpunk suit",
+        refImageAssetId: imgAsset.id,
+        videoConfig: { num_inference_steps: 4, seed: 77 },
+        audioConfig: { diffusion_steps: 24, cfg_rate: 0.65 },
+      }),
+    });
+    assert.equal(personaRes.status, 201);
+    const persona = (await personaRes.json()) as { id: string };
 
     // Public engine JWKS
     const jwksRes = await fetch(apiUrl("/.well-known/engine-jwks.json"));
@@ -600,7 +618,7 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
     // Overrides disabled -> 403
     const overrideRes = await fetch(apiUrl("/sessions"), {
       method: "POST",
-      headers: { "content-type": "application/json", "x-test-user": "user-1" },
+      headers: { "content-type": "application/json", "x-test-user": "user-3" },
       body: JSON.stringify({
         modalities: ["voice"],
         providerOverride: "vastai",
@@ -611,9 +629,9 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
     // Create session from persona
     const createRes = await fetch(apiUrl("/sessions"), {
       method: "POST",
-      headers: { "content-type": "application/json", "x-test-user": "user-1" },
+      headers: { "content-type": "application/json", "x-test-user": "user-3" },
       body: JSON.stringify({
-        personaId: createdPersonaId,
+        personaId: persona.id,
         quality: "high",
       }),
     });
@@ -623,119 +641,119 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
       status: string;
       modalities: Array<string>;
       connection: { mode: string; wsUrl: string | null; token: string | null };
-      connections: {
-        voice?: { mode: string; wsUrl: string | null; relayWsUrl: string; token: string | null };
-        video?: { mode: string; wsUrl: string | null; relayWsUrl: string; token: string | null };
+      initialConfig: {
+        prompt: string | null;
+        refImageUrl: string | null;
+        video: { num_inference_steps?: number; seed?: number } | null;
+        audio: { diffusion_steps?: number; cfg_rate?: number } | null;
       };
-      initialConfig: { prompt: string | null; refImageUrl: string | null };
     };
     assert.deepEqual(session.modalities, ["voice", "video"]);
     assert.equal(session.connection.mode, "relay");
-    assert.equal(session.connection.wsUrl, session.connections.video!.relayWsUrl);
     assert.ok(session.connection.token);
-    assert.ok(session.connections.voice?.token);
-    assert.ok(session.connections.video?.token);
-    assert.match(session.connections.voice!.relayWsUrl, /\?modality=voice$/);
-    assert.match(session.connections.video!.relayWsUrl, /\?modality=video$/);
+    assert.match(session.connection.wsUrl!, /\/sessions\/[^/]+\/ws$/);
     assert.equal(session.initialConfig.prompt, "Updated cyberpunk suit");
-    assert.ok(session.initialConfig.refImageUrl?.includes(uploadedImageId));
-    activeSessionId = session.id;
-    activeSessionToken = session.connections.video!.token!;
+    assert.ok(session.initialConfig.refImageUrl?.includes(imgAsset.id));
+    assert.deepEqual(session.initialConfig.video, { num_inference_steps: 4, seed: 77 });
+    assert.deepEqual(session.initialConfig.audio, { diffusion_steps: 24, cfg_rate: 0.65 });
 
-    // Verify per-modality EdDSA JWT claims (single modality per engine instance)
-    const videoClaims = await Effect.runPromise(
-      tokenServiceRef!.verifySessionToken(
-        session.connections.video!.token!,
-        `${activeSessionId}-video`,
-      ),
+    // Verify unified EdDSA JWT claims
+    const claims = await Effect.runPromise(
+      tokenServiceRef!.verifySessionToken(session.connection.token!, session.id),
     );
-    assert.equal(videoClaims.sub, "user-1");
-    assert.equal(videoClaims.aud, `${activeSessionId}-video`);
-    assert.deepEqual(videoClaims.modalities, ["video"]);
-
-    const voiceClaims = await Effect.runPromise(
-      tokenServiceRef!.verifySessionToken(
-        session.connections.voice!.token!,
-        `${activeSessionId}-voice`,
-      ),
-    );
-    assert.equal(voiceClaims.sub, "user-1");
-    assert.equal(voiceClaims.aud, `${activeSessionId}-voice`);
-    assert.deepEqual(voiceClaims.modalities, ["voice"]);
+    assert.equal(claims.sub, "user-3");
+    assert.equal(claims.aud, session.id);
+    assert.deepEqual(claims.modalities, ["voice", "video"]);
 
     // Second concurrent session for same user -> 409 Conflict
     const conflictRes = await fetch(apiUrl("/sessions"), {
       method: "POST",
-      headers: { "content-type": "application/json", "x-test-user": "user-1" },
+      headers: { "content-type": "application/json", "x-test-user": "user-3" },
       body: JSON.stringify({ modalities: ["voice"] }),
     });
     assert.equal(conflictRes.status, 409);
 
-    // SSE stream delivers session_ready event
-    const sseRes = await fetch(apiUrl(`/sessions/${activeSessionId}/events`), {
-      headers: { "x-test-user": "user-1", accept: "text/event-stream" },
-    });
-    assert.equal(sseRes.status, 200);
-    const reader = sseRes.body!.getReader();
-    const decoder = new TextDecoder();
-    let sseBuffer = "";
-    const deadline = Date.now() + 3000;
-    while (Date.now() < deadline) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      sseBuffer += decoder.decode(value, { stream: true });
-      if (sseBuffer.includes("session_ready")) break;
-    }
-    await reader.cancel();
-    assert.match(sseBuffer, /"type":"session_ready"/);
+    await waitForReadySession("user-3", session.id);
 
-    // GET /sessions/active shows ready
+    // GET /sessions/active and GET /sessions/:id preserve persona video/audio configs
     const activeRes = await fetch(apiUrl("/sessions/active"), {
-      headers: { "x-test-user": "user-1" },
+      headers: { "x-test-user": "user-3" },
     });
     assert.equal(activeRes.status, 200);
-    const activeJson = (await activeRes.json()) as { status: string };
+    const activeJson = (await activeRes.json()) as typeof session;
     assert.equal(activeJson.status, "ready");
+    assert.deepEqual(activeJson.initialConfig.video, { num_inference_steps: 4, seed: 77 });
+    assert.deepEqual(activeJson.initialConfig.audio, { diffusion_steps: 24, cfg_rate: 0.65 });
+
+    const getRes = await fetch(apiUrl(`/sessions/${session.id}`), {
+      headers: { "x-test-user": "user-3" },
+    });
+    assert.equal(getRes.status, 200);
+    const getJson = (await getRes.json()) as typeof session;
+    assert.deepEqual(getJson.initialConfig.video, { num_inference_steps: 4, seed: 77 });
+    assert.deepEqual(getJson.initialConfig.audio, { diffusion_steps: 24, cfg_rate: 0.65 });
+
+    await fetch(apiUrl(`/sessions/${session.id}`), {
+      method: "DELETE",
+      headers: { "x-test-user": "user-3" },
+    });
   });
 
-  test("4. Engine HTTP proxying: status, PATCH /config, and POST /assets multipart hot-swap", async () => {
+  test("4. Engine HTTP proxying: status and PATCH /config hot-swap", async () => {
     await setupDone;
+    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
+    const imgAsset = await uploadAsset("user-4", "ref_image", pngBytes, "cfg.png", "image/png");
+    const personaRes = await fetch(apiUrl("/personas"), {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-test-user": "user-4" },
+      body: JSON.stringify({
+        name: "Cfg Persona",
+        modalities: ["voice", "video"],
+        refImageAssetId: imgAsset.id,
+      }),
+    });
+    const persona = (await personaRes.json()) as { id: string };
+    const sess = (await (
+      await fetch(apiUrl("/sessions"), {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-test-user": "user-4" },
+        body: JSON.stringify({ personaId: persona.id }),
+      })
+    ).json()) as { id: string };
+    await waitForReadySession("user-4", sess.id);
 
-    // GET /sessions/:id/status
-    const statusRes = await fetch(apiUrl(`/sessions/${activeSessionId}/status`), {
-      headers: { "x-test-user": "user-1" },
+    const statusRes = await fetch(apiUrl(`/sessions/${sess.id}/status`), {
+      headers: { "x-test-user": "user-4" },
     });
     assert.equal(statusRes.status, 200);
     const statusJson = (await statusRes.json()) as { lifecycle_state: string };
     assert.equal(statusJson.lifecycle_state, "ready_idle");
 
-    // PATCH /sessions/:id/config resolving asset ID -> signed URL
-    const cfgRes = await fetch(apiUrl(`/sessions/${activeSessionId}/config`), {
+    const beforeCount = mockState.configPatches.length;
+    const cfgRes = await fetch(apiUrl(`/sessions/${sess.id}/config`), {
       method: "PATCH",
-      headers: { "content-type": "application/json", "x-test-user": "user-1" },
+      headers: { "content-type": "application/json", "x-test-user": "user-4" },
       body: JSON.stringify({
         prompt: "Anime cel shading",
-        refImageAssetId: uploadedImageId,
+        refImageAssetId: imgAsset.id,
       }),
     });
     assert.equal(cfgRes.status, 200);
     const cfgJson = (await cfgRes.json()) as { ok: boolean; hot_swapped: boolean };
     assert.equal(cfgJson.ok, true);
     assert.equal(cfgJson.hot_swapped, true);
-    assert.equal(mockState.configPatches.length, 1);
-    const forwarded = mockState.configPatches[0]!.body as {
+    const forwarded = mockState.configPatches[beforeCount]!.body as {
       prompt?: string;
       ref_image_url?: string;
     };
     assert.equal(forwarded.prompt, "Anime cel shading");
-    assert.ok(forwarded.ref_image_url?.includes(uploadedImageId));
+    assert.ok(forwarded.ref_image_url?.includes(imgAsset.id));
 
-    // PATCH /sessions/:id/config with personaId + clearRefImage / refImageBase64 omits ref_image_url
-    const clearPatchRes = await fetch(apiUrl(`/sessions/${activeSessionId}/config`), {
+    const clearPatchRes = await fetch(apiUrl(`/sessions/${sess.id}/config`), {
       method: "PATCH",
-      headers: { "content-type": "application/json", "x-test-user": "user-1" },
+      headers: { "content-type": "application/json", "x-test-user": "user-4" },
       body: JSON.stringify({
-        personaId: createdPersonaId,
+        personaId: persona.id,
         clearRefImage: true,
       }),
     });
@@ -748,11 +766,11 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
     assert.equal(clearVideoPatch.clear_ref_image, true);
     assert.equal(clearVideoPatch.ref_image_url, undefined);
 
-    const b64PatchRes = await fetch(apiUrl(`/sessions/${activeSessionId}/config`), {
+    const b64PatchRes = await fetch(apiUrl(`/sessions/${sess.id}/config`), {
       method: "PATCH",
-      headers: { "content-type": "application/json", "x-test-user": "user-1" },
+      headers: { "content-type": "application/json", "x-test-user": "user-4" },
       body: JSON.stringify({
-        personaId: createdPersonaId,
+        personaId: persona.id,
         refImageBase64: "AQID",
       }),
     });
@@ -765,47 +783,43 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
     assert.equal(b64VideoPatch.ref_image_base64, "AQID");
     assert.equal(b64VideoPatch.ref_image_url, undefined);
 
-    // POST /sessions/:id/assets multipart hot-swap
-    const form = new FormData();
-    form.set("prompt", "Studio portrait");
-    form.set("ref_image", new Blob([new Uint8Array([1, 2, 3])], { type: "image/png" }), "face.png");
-    const upRes = await fetch(apiUrl(`/sessions/${activeSessionId}/assets`), {
-      method: "POST",
-      headers: { "x-test-user": "user-1" },
-      body: form,
+    await fetch(apiUrl(`/sessions/${sess.id}`), {
+      method: "DELETE",
+      headers: { "x-test-user": "user-4" },
     });
-    assert.equal(upRes.status, 200);
-    const upJson = (await upRes.json()) as { hot_swapped: boolean };
-    assert.equal(upJson.hot_swapped, true);
-    assert.equal(mockState.multipartUploads.length, 1);
-    assert.match(mockState.multipartUploads[0]!.bodyText, /Studio portrait/);
   });
 
-  test("5. WebSocket relay (/sessions/:id/ws) preserves text JSON & binary !BBHIQ frames", async () => {
+  test("5. WebSocket relay (/sessions/:id/ws) preserves frames and enforces auth/status/upstream errors", async () => {
     await setupDone;
+    const created = (await (
+      await fetch(apiUrl("/sessions"), {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-test-user": "user-5" },
+        body: JSON.stringify({ modalities: ["voice", "video"] }),
+      })
+    ).json()) as { id: string; connection: { token: string } };
+    await waitForReadySession("user-5", created.id);
 
-    const wsUrl = `ws://127.0.0.1:${apiPort}/sessions/${activeSessionId}/ws?modality=video&token=${encodeURIComponent(activeSessionToken)}`;
+    // Happy-path binary & JSON relay
+    const wsUrl = `ws://127.0.0.1:${apiPort}/sessions/${created.id}/ws?token=${encodeURIComponent(created.connection.token)}`;
     const ws = new NodeWS.WebSocket(wsUrl);
-
     await new Promise<void>((resolve, reject) => {
       ws.once("open", () => resolve());
       ws.once("error", reject);
     });
 
-    // Send JSON auth message (text frame)
     const authReplyPromise = new Promise<{ text: string; isBinary: boolean }>((resolve) => {
       ws.once("message", (data, isBinary) => {
         resolve({ text: data.toString("utf8"), isBinary });
       });
     });
-    ws.send(JSON.stringify({ type: "auth", token: activeSessionToken }));
+    ws.send(JSON.stringify({ type: "auth", token: created.connection.token }));
     const authReply = await authReplyPromise;
     assert.equal(authReply.isBinary, false);
     const authJson = JSON.parse(authReply.text) as { type: string; user_id: string };
     assert.equal(authJson.type, "auth_ok");
-    assert.equal(authJson.user_id, "user-1");
+    assert.equal(authJson.user_id, "user-5");
 
-    // Send 16-byte binary media frame
     const mediaPayload = new Uint8Array([0xaa, 0xbb, 0xcc, 0xdd]);
     const packed = packFrame({
       track: Track.VIDEO,
@@ -815,7 +829,6 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
       ptsUs: 90_000n,
       payload: mediaPayload,
     });
-
     const binaryReplyPromise = new Promise<{ data: Uint8Array; isBinary: boolean }>((resolve) => {
       ws.once("message", (data, isBinary) => {
         const bytes =
@@ -834,63 +847,148 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
     assert.equal(unpacked.header.seq, 8);
     assert.equal(unpacked.header.ptsUs, 90_000n);
     assert.deepEqual([...unpacked.payload], [...mediaPayload]);
-    assert.deepEqual(mockState.wsBinarySeqs, [7]);
 
     ws.close(1000, "done");
     await new Promise<void>((resolve) => ws.once("close", () => resolve()));
+
+    // Error paths over HTTP before upgrade
+    const unauthRes = await fetch(apiUrl(`/sessions/${created.id}/ws`));
+    assert.equal(unauthRes.status, 401);
+
+    const wrongUserRes = await fetch(apiUrl(`/sessions/${created.id}/ws`), {
+      headers: { "x-test-user": "user-1" },
+    });
+    assert.equal(wrongUserRes.status, 404);
+
+    // Seed an unreachable ready session -> 502 Bad Gateway
+    await Effect.runPromise(
+      instanceStoreRef!.create({
+        id: "sess-unreachable",
+        userId: "user-6",
+        personaId: null,
+        status: "ready",
+        modalities: ["voice"],
+        quality: "standard",
+        provider: "local",
+        providerInstanceId: "mock-unreachable",
+        gpuType: "NVIDIA RTX 5090",
+        image: "metamorph-engine:voice",
+        hourlyRateUsd: 1,
+        httpUrl: "http://127.0.0.1:1",
+        wsUrl: "ws://127.0.0.1:1/ws/session",
+        tlsSupported: false,
+        webhookSecret: "sec-unreach",
+        idleTimeoutS: 120,
+        disconnectTimeoutS: 30,
+        maxDurationS: 7200,
+        initialPrompt: null,
+        refImageAssetId: null,
+        refAudioAssetId: null,
+      }),
+    );
+    const badGatewayRes = await fetch(apiUrl("/sessions/sess-unreachable/ws"), {
+      headers: { "x-test-user": "user-6" },
+    });
+    assert.equal(badGatewayRes.status, 502);
+
+    // Stop user-5 session -> subsequent WS upgrade yields 409 Conflict
+    await fetch(apiUrl(`/sessions/${created.id}`), {
+      method: "DELETE",
+      headers: { "x-test-user": "user-5" },
+    });
+    const stoppedWsRes = await fetch(
+      apiUrl(`/sessions/${created.id}/ws?token=${encodeURIComponent(created.connection.token)}`),
+    );
+    assert.equal(stoppedWsRes.status, 409);
   });
 
-  test("6. Signed lifecycle webhooks, stop, relay connection mode & usage summary", async () => {
+  test("6. Signed lifecycle webhooks, validation guards, stop & usage summary", async () => {
     await setupDone;
-    const record = await Effect.runPromise(instanceStoreRef!.getById(activeSessionId));
-    assert.ok(record);
-    const videoInst = record.instances.find((i) => i.modality === "video")!;
-    assert.ok(videoInst);
+    const sess = (await (
+      await fetch(apiUrl("/sessions"), {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-test-user": "user-7" },
+        body: JSON.stringify({ modalities: ["voice"] }),
+      })
+    ).json()) as { id: string };
+    await waitForReadySession("user-7", sess.id);
 
-    // Unsigned webhook rejected
-    const noSig = await fetch(apiUrl(`/internal/webhooks/engine/${videoInst.instanceId}`), {
+    const record = await Effect.runPromise(instanceStoreRef!.getById(sess.id));
+    assert.ok(record);
+
+    // Unknown instanceId -> 404
+    const missingHook = await fetch(apiUrl("/internal/webhooks/engine/does-not-exist"), {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ event: "connected", instance_id: videoInst.instanceId, timestamp: 1 }),
+      body: JSON.stringify({ event: "connected", instance_id: "does-not-exist", timestamp: 1 }),
+    });
+    assert.equal(missingHook.status, 404);
+
+    // Unsigned webhook -> 401
+    const noSig = await fetch(apiUrl(`/internal/webhooks/engine/${record.id}`), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ event: "connected", instance_id: record.id, timestamp: 1 }),
     });
     assert.equal(noSig.status, 401);
+
+    // Signed webhook with mismatched event.instance_id -> 401
+    const mismatchBody = new TextEncoder().encode(
+      JSON.stringify({ event: "connected", instance_id: "wrong-id", timestamp: 1 }),
+    );
+    const mismatchSig = await Effect.runPromise(
+      signWebhookPayload(mismatchBody, record.webhookSecret).pipe(Effect.provide(NodeCrypto.layer)),
+    );
+    const mismatchRes = await fetch(apiUrl(`/internal/webhooks/engine/${record.id}`), {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-metamorph-signature": mismatchSig },
+      body: mismatchBody,
+    });
+    assert.equal(mismatchRes.status, 401);
 
     // Valid signed 'connected' webhook -> active
     const connBody = new TextEncoder().encode(
       JSON.stringify({
         event: "connected",
-        instance_id: videoInst.instanceId,
+        instance_id: record.id,
         timestamp: 2,
-        user_id: "user-1",
+        user_id: "user-7",
       }),
     );
     const connSig = await Effect.runPromise(
-      signWebhookPayload(connBody, videoInst.webhookSecret).pipe(Effect.provide(NodeCrypto.layer)),
+      signWebhookPayload(connBody, record.webhookSecret).pipe(Effect.provide(NodeCrypto.layer)),
     );
-    const connRes = await fetch(apiUrl(`/internal/webhooks/engine/${videoInst.instanceId}`), {
+    const connRes = await fetch(apiUrl(`/internal/webhooks/engine/${record.id}`), {
       method: "POST",
       headers: { "content-type": "application/json", "x-metamorph-signature": connSig },
       body: connBody,
     });
     assert.equal(connRes.status, 200);
-    const connJson = (await connRes.json()) as { status: string };
-    assert.equal(connJson.status, "active");
+    assert.equal(((await connRes.json()) as { status: string }).status, "active");
 
-    // DELETE /sessions/:id calls shutdown + terminates BOTH voice and video provider pods
-    const stopRes = await fetch(apiUrl(`/sessions/${activeSessionId}`), {
+    // DELETE /sessions/:id calls shutdown + terminates the provider pod
+    const beforeShutdowns = mockState.shutdownCalls;
+    const stopRes = await fetch(apiUrl(`/sessions/${sess.id}`), {
       method: "DELETE",
-      headers: { "x-test-user": "user-1" },
+      headers: { "x-test-user": "user-7" },
     });
     assert.equal(stopRes.status, 200);
-    const stopJson = (await stopRes.json()) as { status: string };
-    assert.equal(stopJson.status, "stopped");
-    assert.equal(mockState.shutdownCalls, 2);
-    assert.ok(terminatedPods.includes(`mock-pod-${activeSessionId}-voice`));
-    assert.ok(terminatedPods.includes(`mock-pod-${activeSessionId}-video`));
+    assert.equal(((await stopRes.json()) as { status: string }).status, "stopped");
+    assert.equal(mockState.shutdownCalls, beforeShutdowns + 1);
+    assert.ok(terminatedPods.includes(`mock-pod-${sess.id}`));
 
-    // Usage summary reflects stopped session
+    // Subsequent webhook on already-terminal session is idempotent (keeps stopped)
+    const lateRes = await fetch(apiUrl(`/internal/webhooks/engine/${record.id}`), {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-metamorph-signature": connSig },
+      body: connBody,
+    });
+    assert.equal(lateRes.status, 200);
+    assert.equal(((await lateRes.json()) as { status: string }).status, "stopped");
+
+    // Usage summary reflects stopped session for user-7
     const usageRes = await fetch(apiUrl("/usage/summary"), {
-      headers: { "x-test-user": "user-1" },
+      headers: { "x-test-user": "user-7" },
     });
     assert.equal(usageRes.status, 200);
     const usageJson = (await usageRes.json()) as {
@@ -902,14 +1000,12 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
     assert.equal(usageJson.activeSessionCount, 0);
     assert.equal(usageJson.byProvider["local"]?.sessions, 1);
 
-    // Verify relay mode when tlsSupported=false (e.g. Vast.ai direct IP)
-    // and verify voice-only session with dual-modality persona omits video initialConfig
-    nextTlsSupported = false;
+    // Voice-only session with dual-modality persona omits video initialConfig
     const voicePersonaRes = await fetch(apiUrl("/personas"), {
       method: "POST",
-      headers: { "content-type": "application/json", "x-test-user": "user-2" },
+      headers: { "content-type": "application/json", "x-test-user": "user-8" },
       body: JSON.stringify({
-        name: "Dual For User2",
+        name: "Dual For User8",
         modalities: ["voice", "video"],
         prompt: "Neon suit",
       }),
@@ -919,7 +1015,7 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
 
     const relayCreate = await fetch(apiUrl("/sessions"), {
       method: "POST",
-      headers: { "content-type": "application/json", "x-test-user": "user-2" },
+      headers: { "content-type": "application/json", "x-test-user": "user-8" },
       body: JSON.stringify({ modalities: ["voice"], personaId: voicePersona.id }),
     });
     assert.equal(relayCreate.status, 201);
@@ -933,22 +1029,20 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
     assert.equal(relaySession.initialConfig.prompt, null);
     assert.equal(relaySession.initialConfig.refImageUrl, null);
 
-    // Mint restricted-modality token rejection check
     const badModToken = await fetch(apiUrl(`/sessions/${relaySession.id}/token`), {
       method: "POST",
-      headers: { "content-type": "application/json", "x-test-user": "user-2" },
+      headers: { "content-type": "application/json", "x-test-user": "user-8" },
       body: JSON.stringify({ modalities: ["video"] }),
     });
     assert.equal(badModToken.status, 403);
 
-    // Clean up user-2 session via shutting_down webhook
     const rec2 = await Effect.runPromise(instanceStoreRef!.getById(relaySession.id));
     const shutBody = new TextEncoder().encode(
       JSON.stringify({
         event: "shutting_down",
         instance_id: relaySession.id,
         timestamp: 3,
-        user_id: "user-2",
+        user_id: "user-8",
         reason: "idle",
       }),
     );
@@ -962,76 +1056,5 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
     });
     assert.equal(shutRes.status, 200);
     assert.equal(((await shutRes.json()) as { status: string }).status, "stopped");
-  });
-
-  test("6. Engine prewarm cache upload-url endpoint enforces secret and returns presigned URL", async () => {
-    await setupDone;
-
-    // Main test server has ENGINE_PREWARM_SECRET unset -> 503
-    const unconfiguredRes = await fetch(apiUrl("/internal/engine/cache/upload-url"), {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: "Bearer test-secret" },
-      body: JSON.stringify({ width: 840, height: 480 }),
-    });
-    assert.equal(unconfiguredRes.status, 503);
-
-    // Configured instance with ENGINE_PREWARM_SECRET
-    const { ConfigProvider } = await import("effect");
-    const { EngineCacheRoute } = await import("../src/routes/engine-cache.ts");
-
-    const cacheServer = createServer();
-    const cacheScope = Scope.makeUnsafe();
-    const cacheLayer = HttpRouter.serve(EngineCacheRoute).pipe(
-      Layer.provide(ObjectStorage.layerMemory().pipe(Layer.provide(NodeCrypto.layer))),
-      Layer.provide(
-        ConfigProvider.layer(
-          ConfigProvider.fromUnknown({ ENGINE_PREWARM_SECRET: "prewarm-secret-123" }),
-        ),
-      ),
-      Layer.provide(NodeHttpServer.layer(() => cacheServer, { host: "127.0.0.1", port: 0 })),
-    );
-    await Effect.runPromise(Layer.buildWithScope(cacheLayer, cacheScope));
-    const cachePort = (cacheServer.address() as AddressInfo).port;
-    const cacheUrl = (path: string) => `http://127.0.0.1:${cachePort}${path}`;
-
-    try {
-      const unauthRes = await fetch(cacheUrl("/internal/engine/cache/upload-url"), {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: "Bearer wrong-secret" },
-        body: JSON.stringify({ width: 840, height: 480 }),
-      });
-      assert.equal(unauthRes.status, 401);
-
-      const badBodyRes = await fetch(cacheUrl("/internal/engine/cache/upload-url"), {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: "Bearer prewarm-secret-123",
-        },
-        body: JSON.stringify({ width: 10, height: 480 }),
-      });
-      assert.equal(badBodyRes.status, 400);
-
-      const okRes = await fetch(cacheUrl("/internal/engine/cache/upload-url"), {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: "Bearer prewarm-secret-123",
-        },
-        body: JSON.stringify({ width: 840, height: 480 }),
-      });
-      assert.equal(okRes.status, 200);
-      const okJson = (await okRes.json()) as {
-        uploadUrl: string;
-        storageKey: string;
-        expiresInSeconds: number;
-      };
-      assert.equal(okJson.storageKey, "engine-cache/rtx5090/840x480.tar.zst");
-      assert.equal(okJson.expiresInSeconds, 1800);
-      assert.ok(okJson.uploadUrl.includes("engine-cache%2Frtx5090%2F840x480.tar.zst"));
-    } finally {
-      await Effect.runPromise(Scope.close(cacheScope, Exit.void));
-      await new Promise<void>((resolve) => cacheServer.close(() => resolve()));
-    }
   });
 });

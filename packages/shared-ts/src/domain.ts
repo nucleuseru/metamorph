@@ -1,16 +1,14 @@
 import { Schema } from "effect";
 
-import {
-  BootstrapStatus,
-  EngineConfigUpdateResponse,
-  Modality,
-  SyncTelemetry,
-} from "./engine-schemas.ts";
+import { EngineConfigUpdateResponse, EngineSessionStatusResponse } from "./engine-schemas.ts";
 
 export const QualityTier = Schema.Literals(["standard", "high"]);
 export type QualityTier = typeof QualityTier.Type;
 
-export const ProviderName = Schema.Literals(["vastai", "local"]);
+export const VideoOrientation = Schema.Literals(["landscape", "portrait"]);
+export type VideoOrientation = typeof VideoOrientation.Type;
+
+export const ProviderName = Schema.Literals(["colab", "vastai", "local"]);
 export type ProviderName = typeof ProviderName.Type;
 
 export const OrchestratedSessionStatus = Schema.Literals([
@@ -86,19 +84,8 @@ export const SessionEvent = Schema.Union([
 ]);
 export type SessionEvent = typeof SessionEvent.Type;
 
-export const SessionEngineStatusResponse = Schema.Struct({
-  instance_id: Schema.String,
-  user_id: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  lifecycle_state: Schema.String,
-  enabled_modalities: Schema.Array(Modality),
-  connected: Schema.Boolean,
-  active_session_id: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  disconnect_countdown_s: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
-  idle_countdown_s: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
-  assets: BootstrapStatus,
-  sync: SyncTelemetry,
-});
-export type SessionEngineStatusResponse = typeof SessionEngineStatusResponse.Type;
+export const SessionEngineStatusResponse = EngineSessionStatusResponse;
+export type SessionEngineStatusResponse = EngineSessionStatusResponse;
 
 export const TERMINAL_SESSION_STATUSES: ReadonlySet<OrchestratedSessionStatus> = new Set([
   "stopped",

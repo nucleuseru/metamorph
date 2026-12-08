@@ -9,9 +9,11 @@ dependencies = []
 dev = ["httpx2>=2.16.0", "pytest>=8.3.0", "pytest-asyncio>=0.25.0", "ruff", "ty"]
 
 [tool.pytest.ini_options]
+addopts = ["--import-mode=importlib"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-testpaths = ["packages/shared-py/tests", "apps/engine-voice-py/tests", "apps/engine-video-py/tests"]
+pythonpath = ["apps/engine-py/tests"]
+testpaths = ["apps/engine-py/tests"]
 
 [tool.turbo]
 name = "metamorph-python"

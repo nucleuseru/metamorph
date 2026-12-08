@@ -5,6 +5,9 @@ import * as os from "node:os";
 import { after, describe, test } from "node:test";
 
 import { NodeCrypto, NodeWS } from "@effect/platform-node";
+import { ConfigProvider, Effect, Exit, Layer, Context } from "effect";
+import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http";
+
 import {
   EngineClient,
   EngineOrchestrator,
@@ -13,10 +16,7 @@ import {
   OrchestratorEventBus,
   ProviderRegistry,
   defaultOrchestratorConfig,
-} from "@metamorph/orchestrator";
-import { Effect, Exit, Layer, Context } from "effect";
-import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http";
-
+} from "../src/orchestrator/index.ts";
 import { AssetRepository, PersonaRepository, UsageRepository } from "../src/repositories/index.ts";
 import { AppRoutes } from "../src/server.ts";
 import { AudioProcessingError, AudioProcessor } from "../src/services/audio-processor.ts";
@@ -246,22 +246,11 @@ describe("AudioProcessor", () => {
     }
 
     assert.ok(Exit.isFailure(exit));
-    const result = await Effect.runPromise(
-      Effect.flip(
-        Effect.gen(function* () {
-          const processor = yield* AudioProcessor;
-          return yield* processor.denoiseRefAudio({
-            bytes: new Uint8Array([0, 1, 2, 3]),
-            filename: "broken.mp3",
-            mimeType: "audio/mpeg",
-          });
-        }).pipe(Effect.provide(AudioProcessor.layer)),
-      ),
-    );
-    assert.ok(result instanceof AudioProcessingError);
+    const err = exit.cause.reasons.find((r) => r._tag === "Fail")?.error ?? undefined;
+    assert.ok(err instanceof AudioProcessingError);
   });
 
-  test("layerNoop passes audio bytes and metadata through unchanged", async () => {
+  test("AudioProcessor.layer passes audio through unchanged when AUDIO_DENOISE_ENABLED=false", async () => {
     const raw = new Uint8Array([1, 2, 3, 4]);
     const processed = await Effect.runPromise(
       Effect.gen(function* () {
@@ -271,7 +260,15 @@ describe("AudioProcessor", () => {
           filename: "clip.mp3",
           mimeType: "audio/mpeg",
         });
-      }).pipe(Effect.provide(AudioProcessor.layerNoop)),
+      }).pipe(
+        Effect.provide(
+          AudioProcessor.layer.pipe(
+            Layer.provide(
+              ConfigProvider.layer(ConfigProvider.fromUnknown({ AUDIO_DENOISE_ENABLED: "false" })),
+            ),
+          ),
+        ),
+      ),
     );
 
     assert.deepEqual(processed.bytes, raw);
@@ -281,41 +278,13 @@ describe("AudioProcessor", () => {
 });
 
 describe("HTTP reference audio noise cancellation", () => {
-  const capturedUploads: Array<{
-    readonly filename?: string | undefined;
-    readonly mimeType?: string | undefined;
-    readonly bytes?: Uint8Array | undefined;
-  }> = [];
-
   const mockEngineClient = Layer.succeed(
     EngineClient,
     EngineClient.of({
-      health: () => Effect.die("unused"),
       ready: () => Effect.die("unused"),
       updateConfig: () => Effect.die("unused"),
       getStatus: () => Effect.die("unused"),
       shutdown: () => Effect.die("unused"),
-      uploadAssets: (_url, _id, _token, assets) => {
-        if (assets.refAudio) {
-          capturedUploads.push({
-            filename: assets.refAudio.filename,
-            mimeType: assets.refAudio.mimeType,
-            bytes: assets.refAudio.bytes,
-          });
-        }
-        return Effect.succeed({
-          ok: true,
-          hot_swapped: true,
-          assets: {
-            has_prompt: false,
-            prompt_preview: null,
-            has_ref_image: false,
-            has_ref_audio: true,
-            voice_ready: true,
-            video_ready: false,
-          },
-        });
-      },
     }),
   );
 
@@ -346,61 +315,8 @@ describe("HTTP reference audio noise cancellation", () => {
     Layer.provideMerge(usageLayer),
   );
 
-  let readySessionId = "";
-
-  const setupLayer = Layer.effectDiscard(
-    Effect.gen(function* () {
-      const store = yield* InstanceStore;
-      readySessionId = "sess-audio-denoise";
-      yield* store.create({
-        id: readySessionId,
-        userId: "user-1",
-        personaId: null,
-        status: "ready",
-        modalities: ["voice"],
-        quality: "standard",
-        provider: "local",
-        providerInstanceId: "local-1",
-        gpuType: "NVIDIA RTX 4090",
-        image: "metamorph-engine:voice",
-        hourlyRateUsd: 1,
-        httpUrl: "http://127.0.0.1:8000",
-        wsUrl: "ws://127.0.0.1:8000/ws/session",
-        tlsSupported: false,
-        webhookSecret: "hook-secret",
-        idleTimeoutS: 120,
-        disconnectTimeoutS: 30,
-        maxDurationS: 7200,
-        initialPrompt: null,
-        refImageAssetId: null,
-        refAudioAssetId: null,
-        instances: [
-          {
-            instanceId: readySessionId,
-            modality: "voice",
-            status: "ready",
-            provider: "local",
-            providerInstanceId: "local-1",
-            gpuType: "NVIDIA RTX 4090",
-            image: "metamorph-engine:voice",
-            httpUrl: "http://127.0.0.1:8000",
-            wsUrl: "ws://127.0.0.1:8000/ws/session",
-            tlsSupported: false,
-            webhookSecret: "hook-secret",
-            hourlyRateUsd: 1,
-            failureReason: null,
-            readyAt: null,
-            connectedAt: null,
-            disconnectedAt: null,
-            endedAt: null,
-          },
-        ],
-      });
-    }),
-  );
-
   const { handler, dispose } = HttpRouter.toWebHandler(
-    Layer.mergeAll(AppRoutes, setupLayer).pipe(Layer.provide(orchestratorLayer)),
+    AppRoutes.pipe(Layer.provide(orchestratorLayer)),
     { disableLogger: true },
   );
   const callApi = (request: Request) => handler(request, authServices);
@@ -479,49 +395,6 @@ describe("HTTP reference audio noise cancellation", () => {
     );
     const badRes = await callApi(
       new Request("http://localhost:3001/assets", {
-        method: "POST",
-        headers: { "x-test-user": "user-1" },
-        body: badForm,
-      }),
-    );
-    assert.equal(badRes.status, 422);
-  });
-
-  test("POST /sessions/:id/assets denoises ref_audio before forwarding to engine", async () => {
-    const { wav, inputNoiseRms } = makeNoisyVoiceClipWav();
-    const form = new FormData();
-    form.set("ref_audio", new Blob([wav], { type: "audio/wav" }), "live-take.wav");
-
-    const res = await callApi(
-      new Request(`http://localhost:3001/sessions/${readySessionId}/assets`, {
-        method: "POST",
-        headers: { "x-test-user": "user-1" },
-        body: form,
-      }),
-    );
-    assert.equal(res.status, 200);
-    assert.equal(capturedUploads.length, 1);
-
-    const forwarded = capturedUploads[0]!;
-    assert.equal(forwarded.mimeType, "audio/wav");
-    assert.equal(forwarded.filename, "live-take.wav");
-    const decoded = decodePcm16Wav(forwarded.bytes!);
-    assert.equal(decoded.sampleRate, 22_050);
-    assert.equal(decoded.channels, 1);
-    const outputNoiseRms = segmentRms(decoded.samples, decoded.sampleRate, 0.15, 0.9);
-    assert.ok(
-      outputNoiseRms < inputNoiseRms / 2.5,
-      `Expected POST /sessions/:id/assets noise RMS to drop >=2.5x (in=${inputNoiseRms.toFixed(4)}, out=${outputNoiseRms.toFixed(4)})`,
-    );
-
-    const badForm = new FormData();
-    badForm.set(
-      "ref_audio",
-      new Blob([new Uint8Array([9, 8, 7, 6])], { type: "audio/wav" }),
-      "bad.wav",
-    );
-    const badRes = await callApi(
-      new Request(`http://localhost:3001/sessions/${readySessionId}/assets`, {
         method: "POST",
         headers: { "x-test-user": "user-1" },
         body: badForm,

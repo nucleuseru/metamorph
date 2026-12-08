@@ -32,17 +32,14 @@ import {
   enumerateMediaDevices,
   type MediaDeviceOption,
 } from "@/lib/media/devices";
-import {
-  RealtimeSessionClient,
-  type EngineStreamPhase,
-  type VideoActivityState,
-} from "@/lib/media/session-engine-client";
+import { RealtimeSessionClient, type EngineStreamPhase } from "@/lib/media/session-engine-client";
 
 import { StudioControls, type StudioConfigState } from "./studio-controls";
 import { StudioStage, type StudioViewLayout } from "./studio-stage";
 
 const DEFAULT_CONFIG: StudioConfigState = {
   mode: "both",
+  orientation: "landscape",
   personaId: "",
   prompt: "",
   refImageAssetId: "",
@@ -111,8 +108,6 @@ export function StudioView() {
   // Live session state
   const [sessionStatus, setSessionStatus] = useState<OrchestratedSessionStatus | null>(null);
   const [streamPhase, setStreamPhase] = useState<EngineStreamPhase>("disconnected");
-  const [videoActivity, setVideoActivity] = useState<VideoActivityState>(null);
-  const [videoActivityReason, setVideoActivityReason] = useState<string | null>(null);
   const [inputLevel, setInputLevel] = useState(0);
   const [outputLevel, setOutputLevel] = useState(0);
   const [speechActive, setSpeechActive] = useState(false);
@@ -351,10 +346,6 @@ export function StudioView() {
           setErrorBanner(null);
         }
       },
-      onVideoActivityChange: (activity, reason) => {
-        setVideoActivity(activity);
-        setVideoActivityReason(reason ?? null);
-      },
       onInputLevel: setInputLevel,
       onOutputLevel: setOutputLevel,
       onSpeechActive: setSpeechActive,
@@ -372,7 +363,6 @@ export function StudioView() {
     engineClientRef.current = client;
 
     try {
-      const preferredVideoCodec = "mjpeg";
       if (stoppingSessionIdRef.current === session.id) {
         engineClientRef.current?.stop();
         engineClientRef.current = null;
@@ -386,7 +376,6 @@ export function StudioView() {
         micMuted: m.micMuted,
         camPaused: m.camPaused,
         monitorMuted: m.monitorMuted,
-        preferredVideoCodec,
         initialOverrides: {
           prompt: session.modalities.includes("video") ? c.prompt.trim() || null : null,
         },
@@ -412,8 +401,6 @@ export function StudioView() {
       stoppingSessionIdRef.current = null;
       setSessionStatus(null);
       setStreamPhase("disconnected");
-      setVideoActivity(null);
-      setVideoActivityReason(null);
       stopOutputRecordingCleanup();
       if (engineClientRef.current) {
         engineClientRef.current.stop();
@@ -441,23 +428,32 @@ export function StudioView() {
       void connectEngine(session);
     }
 
+    const refreshAndConnect = () => {
+      if (engineClientRef.current || stoppingSessionIdRef.current === activeSessionId) return;
+      void getSession(activeSessionId)
+        .then((fresh) => {
+          if (stoppingSessionIdRef.current === activeSessionId) return;
+          const merged: SessionDetail = {
+            ...fresh,
+            initialConfig: {
+              ...fresh.initialConfig,
+              video: fresh.initialConfig.video ?? session.initialConfig.video,
+              audio: fresh.initialConfig.audio ?? session.initialConfig.audio,
+            },
+          };
+          qc.setQueryData(queryKeys.activeSession, merged);
+          void connectEngine(merged);
+        })
+        .catch(() => {});
+    };
+
     const unsubscribe = subscribeSessionEvents(
       activeSessionId,
       (ev) => {
         if (ev.type === "session_status") {
           setSessionStatus(ev.status);
-          if (
-            (ev.status === "ready" || ev.status === "active") &&
-            !engineClientRef.current &&
-            stoppingSessionIdRef.current !== activeSessionId
-          ) {
-            void getSession(activeSessionId)
-              .then((fresh) => {
-                if (stoppingSessionIdRef.current === activeSessionId) return;
-                qc.setQueryData(queryKeys.activeSession, fresh);
-                void connectEngine(fresh);
-              })
-              .catch(() => {});
+          if (ev.status === "ready" || ev.status === "active") {
+            refreshAndConnect();
           }
           if (TERMINAL_SESSION_STATUSES.has(ev.status)) {
             if (stoppingSessionIdRef.current === activeSessionId) {
@@ -470,15 +466,7 @@ export function StudioView() {
           }
         } else if (ev.type === "session_ready") {
           setSessionStatus(ev.status);
-          if (!engineClientRef.current && stoppingSessionIdRef.current !== activeSessionId) {
-            void getSession(activeSessionId)
-              .then((fresh) => {
-                if (stoppingSessionIdRef.current === activeSessionId) return;
-                qc.setQueryData(queryKeys.activeSession, fresh);
-                void connectEngine(fresh);
-              })
-              .catch(() => {});
-          }
+          refreshAndConnect();
         } else if (ev.type === "session_stopped") {
           if (stoppingSessionIdRef.current === activeSessionId) {
             stoppingSessionIdRef.current = null;
@@ -549,6 +537,7 @@ export function StudioView() {
       await createSessionMutation.mutateAsync({
         modalities,
         quality: "standard",
+        ...(hasVideo ? { orientation: config.orientation } : {}),
         ...(config.personaId ? { personaId: config.personaId } : {}),
         ...(hasVideo && config.prompt.trim() ? { prompt: config.prompt.trim() } : {}),
         ...(hasVideo && config.refImageAssetId ? { refImageAssetId: config.refImageAssetId } : {}),
@@ -748,12 +737,11 @@ export function StudioView() {
           outputCanvasRef={outputCanvasRef}
           hasVideo={hasVideo}
           hasVoice={hasVoice}
+          orientation={config.orientation}
           activeSession={activeSession ?? null}
           sessionStatus={sessionStatus}
           engineStatus={engineStatus ?? null}
           streamPhase={streamPhase}
-          videoActivity={videoActivity}
-          videoActivityReason={videoActivityReason}
           inputLevel={inputLevel}
           outputLevel={outputLevel}
           speechActive={speechActive}

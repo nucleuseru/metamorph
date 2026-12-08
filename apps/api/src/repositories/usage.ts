@@ -1,9 +1,9 @@
-import { InstanceStore, type EngineInstanceRecord } from "@metamorph/orchestrator";
 import { TERMINAL_SESSION_STATUSES } from "@metamorph/shared";
 import { eq } from "drizzle-orm";
 import { Clock, Context, Effect, Layer } from "effect";
 
 import { engineSession } from "../db/schema.ts";
+import { InstanceStore, type EngineInstanceRecord } from "../orchestrator/index.ts";
 import { Database } from "../services/db.ts";
 import { toEngineInstanceRecord } from "./instances.ts";
 import { RepositoryError } from "./shared.ts";

@@ -7,7 +7,7 @@ file). `cdk.json` tells the CDK Toolkit how to run the app.
 ## Read the construct library docs before writing code
 
 AWS CDK service documentation ships inside the aws-cdk-lib package. After you
-install dependencies with `npm install` (so `node_modules/aws-cdk-lib` exists)
+install dependencies with `pnpm install` (so `node_modules/aws-cdk-lib` exists)
 and before you write your CDK constructs, find the service READMEs once:
 
 ```
@@ -28,11 +28,11 @@ read a whole README into context or re-read a section you have already read.
 
 ## Check your work
 
-- `npm run build` — type-check the project.
-- `npm run test` — run the jest unit tests.
-- `npx cdk synth` — synthesize the CloudFormation template.
-- `npx cdk diff` — compare against the deployed stack.
-- `npx cdk deploy` changes a real AWS account. Ask the user first.
+- `pnpm --filter @metamorph/infra build` — type-check and build the project.
+- `pnpm --filter @metamorph/infra test` — run the jest unit tests.
+- `pnpm --filter @metamorph/infra dlx cdk synth` — synthesize the CloudFormation template.
+- `pnpm --filter @metamorph/infra dlx cdk diff` — compare against the deployed stack.
+- `pnpm --filter @metamorph/infra dlx cdk deploy` changes a real AWS account. Ask the user first.
 
 ## More resources
 

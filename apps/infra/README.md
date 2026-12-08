@@ -22,7 +22,7 @@ Set environment variables (or update defaults in `lib/config.ts`):
 - `ALERT_EMAIL`: Optional email address for CloudWatch / EC2 recovery SNS alerts
 - `DEV_CLIENT_ORIGIN` / `PROD_CLIENT_ORIGIN`: Allowed CORS/Better Auth origins
 
-Runtime application secrets are read from AWS Secrets Manager at `metamorph/api/secrets/development` and `metamorph/api/secrets/production` (e.g. `BETTER_AUTH_SECRET`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `VASTAI_API_KEY`, `ENGINE_JWT_PRIVATE_KEY`, `ENGINE_PREWARM_SECRET`).
+Runtime application secrets are read from AWS Secrets Manager at `metamorph/api/secrets/development` and `metamorph/api/secrets/production` (e.g. `BETTER_AUTH_SECRET`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `COLAB_OAUTH_*`, `COLAB_REPO_URL`, `VASTAI_API_KEY`, `ENGINE_JWT_PRIVATE_KEY`).
 
 ## Commands
 

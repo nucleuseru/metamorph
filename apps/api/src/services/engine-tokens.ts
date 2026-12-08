@@ -101,6 +101,11 @@ function derivePublicSpkiFromPkcs8(pkcs8Pem: string): string {
   return pub.export({ type: "spki", format: "pem" });
 }
 
+function trimNonEmpty(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed && trimmed !== "" ? trimmed : undefined;
+}
+
 function parseDurationSeconds(raw: string): number {
   const trimmed = raw.trim().toLowerCase();
   const match = /^(\d+)\s*([smhd])?$/.exec(trimmed);
@@ -257,14 +262,16 @@ export class EngineTokenService extends Context.Service<
       const db = yield* Database;
       const signature = yield* Signature.Signature;
 
-      const baseUrl = yield* Config.String("BETTER_AUTH_URL").pipe(
-        Config.withDefault("http://localhost:3001"),
+      const betterAuthUrl = trimNonEmpty(
+        Option.getOrUndefined(yield* Config.option(Config.String("BETTER_AUTH_URL"))),
+      )?.replace(/\/+$/, "");
+      const apiPublicUrl = trimNonEmpty(
+        Option.getOrUndefined(yield* Config.option(Config.String("API_PUBLIC_URL"))),
+      )?.replace(/\/+$/, "");
+      const explicitIssuer = trimNonEmpty(
+        Option.getOrUndefined(yield* Config.option(Config.String("JWT_ISSUER"))),
       );
-      const issuerOpt = yield* Config.option(Config.String("JWT_ISSUER"));
-      const issuer = Option.match(issuerOpt, {
-        onNone: () => baseUrl,
-        onSome: (v) => (v.trim() === "" ? baseUrl : v.trim()),
-      });
+      const issuer = explicitIssuer ?? betterAuthUrl ?? apiPublicUrl ?? "http://localhost:3001";
       const expOpt = yield* Config.String("JWT_EXPIRATION_TIME").pipe(Config.withDefault("15m"));
       const defaultTtlSeconds = parseDurationSeconds(expOpt);
 

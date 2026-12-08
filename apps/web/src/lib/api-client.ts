@@ -2,7 +2,6 @@ import type {
   AssetKind,
   AudioStartConfig,
   EngineConfigUpdateResponse,
-  EngineWsServerMessage,
   Modality,
   OrchestratedSessionStatus,
   ProviderName,
@@ -10,16 +9,9 @@ import type {
   SessionConnectionMode,
   SessionEngineStatusResponse,
   SessionEvent,
+  VideoOrientation,
   VideoStartConfig,
 } from "@metamorph/shared";
-
-export type ExtendedEngineWsServerMessage =
-  | EngineWsServerMessage
-  | { readonly type: "session_reset"; readonly reason?: string | null };
-
-export function isAssetFetchFallbackError(err: unknown): boolean {
-  return err instanceof ApiError && (err.status === 422 || err.status === 502);
-}
 
 export const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:3001";
 
@@ -133,13 +125,13 @@ export interface SessionDetail {
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly connection: SessionConnectionInfo;
-  readonly connections?: Partial<Record<Modality, SessionConnectionInfo>>;
   readonly initialConfig: SessionInitialConfig;
 }
 
 export interface CreateSessionInput {
   readonly modalities?: ReadonlyArray<Modality>;
   readonly quality?: QualityTier;
+  readonly orientation?: VideoOrientation;
   readonly personaId?: string;
   readonly prompt?: string;
   readonly refImageAssetId?: string;
@@ -347,16 +339,6 @@ export async function updateSessionConfig(
   return apiFetch<EngineConfigUpdateResponse>(`/sessions/${encodeURIComponent(id)}/config`, {
     method: "PATCH",
     body: JSON.stringify(body),
-  });
-}
-
-export async function uploadSessionAssets(
-  id: string,
-  formData: FormData,
-): Promise<EngineConfigUpdateResponse> {
-  return apiFetch<EngineConfigUpdateResponse>(`/sessions/${encodeURIComponent(id)}/assets`, {
-    method: "POST",
-    body: formData,
   });
 }
 

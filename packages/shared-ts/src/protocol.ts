@@ -11,7 +11,6 @@ export type Track = (typeof Track)[keyof typeof Track];
 
 export const VideoCodec = {
   H264_ANNEXB: 1,
-  MJPEG: 2,
 } as const;
 export type VideoCodec = (typeof VideoCodec)[keyof typeof VideoCodec];
 
@@ -67,15 +66,14 @@ const MAX_UINT64 = 0xffffffffffffffffn;
 const isValidTrack = (value: number): value is Track =>
   value === Track.VIDEO || value === Track.AUDIO;
 
-const isValidVideoCodec = (value: number): value is VideoCodec =>
-  value === VideoCodec.H264_ANNEXB || value === VideoCodec.MJPEG;
+const isValidVideoCodec = (value: number): value is VideoCodec => value === VideoCodec.H264_ANNEXB;
 
 const isValidAudioCodec = (value: number): value is AudioCodec =>
   value === AudioCodec.PCM_S16LE || value === AudioCodec.PCM_F32LE;
 
 /**
  * Serialize a 16-byte big-endian `!BBHIQ` header and raw media payload into a single Uint8Array.
- * Matches `apps/engine-py/src/metamorph_engine/protocol.py:pack_frame`.
+ * Matches `apps/engine-py/src/metamorph_engine/server/protocol.py:pack_frame`.
  */
 export function packFrame(input: PackFrameInput): Uint8Array {
   const { track, codec, seq, payload } = input;
@@ -122,7 +120,7 @@ export function packFrame(input: PackFrameInput): Uint8Array {
 
 /**
  * Parse a 16-byte big-endian `!BBHIQ` header and return `{ header, payload }` with a zero-copy payload view.
- * Matches `apps/engine-py/src/metamorph_engine/protocol.py:unpack_frame`.
+ * Matches `apps/engine-py/src/metamorph_engine/server/protocol.py:unpack_frame`.
  */
 export function unpackFrame(data: Uint8Array): UnpackedFrame {
   if (data.byteLength < HEADER_SIZE) {
@@ -185,8 +183,7 @@ export const unpackFrameEffect = (data: Uint8Array): Effect.Effect<UnpackedFrame
       cause instanceof ProtocolError ? cause : new ProtocolError({ message: String(cause) }),
   });
 
-export const videoCodecFromName = (name: "h264" | "mjpeg"): VideoCodec =>
-  name === "h264" ? VideoCodec.H264_ANNEXB : VideoCodec.MJPEG;
+export const videoCodecFromName = (_name: "h264"): VideoCodec => VideoCodec.H264_ANNEXB;
 
 export const audioCodecFromName = (name: "pcm_s16le" | "pcm_f32le"): AudioCodec =>
   name === "pcm_s16le" ? AudioCodec.PCM_S16LE : AudioCodec.PCM_F32LE;

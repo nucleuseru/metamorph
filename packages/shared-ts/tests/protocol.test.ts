@@ -9,10 +9,8 @@ import {
   ProtocolError,
   Track,
   VideoCodec,
-  audioCodecFromName,
   packFrame,
   unpackFrame,
-  videoCodecFromName,
 } from "../src/protocol.ts";
 
 describe("16-byte binary engine wire protocol (!BBHIQ)", () => {
@@ -73,11 +71,24 @@ describe("16-byte binary engine wire protocol (!BBHIQ)", () => {
     assert.deepEqual([...decoded], [...payload]);
   });
 
-  test("maps codec string names accurately", () => {
-    assert.equal(videoCodecFromName("h264"), VideoCodec.H264_ANNEXB);
-    assert.equal(videoCodecFromName("mjpeg"), VideoCodec.MJPEG);
-    assert.equal(audioCodecFromName("pcm_s16le"), AudioCodec.PCM_S16LE);
-    assert.equal(audioCodecFromName("pcm_f32le"), AudioCodec.PCM_F32LE);
+  test("preserves payload when unpacking from a Uint8Array view with non-zero byteOffset", () => {
+    const payload = new Uint8Array([0x10, 0x20, 0x30, 0x40]);
+    const packed = packFrame({
+      track: Track.AUDIO,
+      codec: AudioCodec.PCM_S16LE,
+      flags: FrameFlags.NONE,
+      seq: 7,
+      ptsUs: 12_345n,
+      payload,
+    });
+    const padded = new Uint8Array(packed.byteLength + 10);
+    padded.set(packed, 6);
+    const slicedView = padded.subarray(6, 6 + packed.byteLength);
+
+    const { header, payload: decoded } = unpackFrame(slicedView);
+    assert.equal(header.seq, 7);
+    assert.equal(header.ptsUs, 12_345n);
+    assert.deepEqual([...decoded], [...payload]);
   });
 
   test("rejects malformed frames with ProtocolError", () => {
@@ -119,9 +130,33 @@ describe("16-byte binary engine wire protocol (!BBHIQ)", () => {
       () =>
         packFrame({
           track: Track.VIDEO,
-          codec: AudioCodec.PCM_S16LE as never,
+          codec: VideoCodec.H264_ANNEXB,
+          seq: 0x1_0000_0000,
+          ptsUs: 0,
+          payload: new Uint8Array(),
+        }),
+      ProtocolError,
+    );
+
+    assert.throws(
+      () =>
+        packFrame({
+          track: Track.AUDIO,
+          codec: AudioCodec.PCM_S16LE,
           seq: 0,
-          ptsUs: -1n,
+          ptsUs: 0x1_0000_0000_0000_0000n,
+          payload: new Uint8Array(),
+        }),
+      ProtocolError,
+    );
+
+    assert.throws(
+      () =>
+        packFrame({
+          track: Track.VIDEO,
+          codec: AudioCodec.PCM_F32LE as never,
+          seq: 0,
+          ptsUs: 0n,
           payload: new Uint8Array(),
         }),
       ProtocolError,

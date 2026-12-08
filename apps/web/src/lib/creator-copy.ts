@@ -20,22 +20,22 @@ export const STYLE_SUGGESTIONS: ReadonlyArray<{
   {
     label: "Character only",
     value:
-      "Replace the person in the video with the character from the reference image, preserving their facial features, hair, and build, while retaining the original video's outfit, background, facial expressions, eye movements, and natural lip-syncing including mouth, lips, and tongue motion.",
+      "Replace the person's face, hair, and visible skin tone with the subject from the reference image, keeping the original clothing and background unchanged while preserving the source motion, gestures, facial expressions, eye and mouth movement, and camera framing.",
   },
   {
     label: "Character + Outfit",
     value:
-      "Replace the person in the video with the character from the reference image, preserving their appearance, outfit, hair, and build, while retaining the original video's background, facial expressions, eye movements, and natural lip-syncing including mouth, lips, and tongue motion.",
+      "Replace the person in the video with the subject from the reference image, matching the reference face, hair, body design, and outfit, keeping the original background unchanged while preserving the source motion, gestures, facial expressions, eye and mouth movement, and camera framing.",
   },
   {
     label: "Character + Background",
     value:
-      "Replace the person in the video with the character from the reference image and adopt the background from the reference image, preserving their facial features, hair, and build, while retaining the original video's outfit, facial expressions, eye movements, and natural lip-syncing including mouth, lips, and tongue motion.",
+      "Replace the person's face, hair, and visible skin tone with the subject from the reference image and replace the background with the environment from the reference image, keeping the original clothing unchanged while preserving the source motion, gestures, facial expressions, eye and mouth movement, and camera framing.",
   },
   {
     label: "Full Reference",
     value:
-      "Replace the person in the video with the character from the reference image and adopt the background from the reference image, preserving their appearance, outfit, hair, and build, while retaining the original video's facial expressions, eye movements, and natural lip-syncing including mouth, lips, and tongue motion.",
+      "Replace the person in the video with the subject from the reference image, matching the reference face, hair, body design, and outfit, and replace the background with the environment from the reference image while preserving the source motion, gestures, facial expressions, eye and mouth movement, and camera framing.",
   },
 ];
 

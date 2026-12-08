@@ -1,16 +1,21 @@
+import type { ProviderName } from "@metamorph/shared";
+import { Config, Effect, Layer, Option, Redacted } from "effect";
+
 import {
   EngineClient,
   EngineOrchestrator,
   OrchestratorConfig,
   OrchestratorEventBus,
   ProviderRegistry,
+  makeColabProvider,
   makeLocalProvider,
   makeProviderRegistry,
   makeVastAiProvider,
+  resolveColabCredentials,
+  type CacheUrlResolver,
   type GpuProvider,
-} from "@metamorph/orchestrator";
-import type { ProviderName } from "@metamorph/shared";
-import { Config, Effect, Layer, Option, Redacted } from "effect";
+} from "../orchestrator/index.ts";
+import { ObjectStorage } from "./storage.ts";
 
 const parseCsv = (raw: string): ReadonlyArray<string> =>
   raw
@@ -24,39 +29,47 @@ const cleanOption = (opt: Option.Option<string>): string | undefined => {
   return trimmed === "" ? undefined : trimmed;
 };
 
-/**
- * Wraps `OrchestratorConfig.layer` so `webhookBaseUrl`, `jwtJwksUrl`, and `jwtIssuer`
- * default from `API_PUBLIC_URL` / `BETTER_AUTH_URL` when unset.
- */
-const AppOrchestratorConfigLayer = Layer.effect(
-  OrchestratorConfig,
-  Effect.gen(function* () {
-    const base = yield* OrchestratorConfig;
-    const apiPublicUrl = cleanOption(
-      yield* Config.option(Config.String("API_PUBLIC_URL")),
-    )?.replace(/\/+$/, "");
-    const betterAuthUrl = cleanOption(
-      yield* Config.option(Config.String("BETTER_AUTH_URL")),
-    )?.replace(/\/+$/, "");
-    const fallback = apiPublicUrl ?? betterAuthUrl;
-
-    return OrchestratorConfig.of({
-      ...base,
-      webhookBaseUrl: base.webhookBaseUrl ?? fallback,
-      jwtJwksUrl:
-        base.jwtJwksUrl ?? (fallback ? `${fallback}/.well-known/engine-jwks.json` : undefined),
-      jwtIssuer: base.jwtIssuer ?? betterAuthUrl ?? fallback,
-    });
-  }),
-).pipe(Layer.provide(OrchestratorConfig.layer));
-
 /** Builds the ordered `ProviderRegistry` from environment configuration. */
 const AppProviderRegistryLayer = Layer.effect(
   ProviderRegistry,
   Effect.gen(function* () {
     const orderRaw = yield* Config.String("ORCHESTRATOR_PROVIDERS").pipe(
-      Config.withDefault("vastai"),
+      Config.withDefault("colab,vastai"),
     );
+    const storage = yield* ObjectStorage;
+    const resolveCacheUrl: CacheUrlResolver = (key, contentType) =>
+      Effect.gen(function* () {
+        const present = yield* storage.exists(key);
+        if (present) {
+          const downloadUrl = yield* storage.getSignedDownloadUrl({
+            assetId: key,
+            storageKey: key,
+            expiresInSeconds: 3600,
+          });
+          return { downloadUrl };
+        }
+        const uploadUrl = yield* storage.getSignedUploadUrl({
+          storageKey: key,
+          contentType,
+          expiresInSeconds: 3600,
+        });
+        return { uploadUrl };
+      }).pipe(
+        Effect.catch((err) =>
+          Effect.logWarning(`S3 engine cache resolution skipped for '${key}': ${err.message}`).pipe(
+            Effect.as({}),
+          ),
+        ),
+      );
+
+    const colabClientIdOpt = yield* Config.option(Config.String("COLAB_OAUTH_CLIENT_ID"));
+    const colabClientSecretOpt = yield* Config.option(Config.Redacted("COLAB_OAUTH_CLIENT_SECRET"));
+    const colabRefreshTokenOpt = yield* Config.option(Config.Redacted("COLAB_OAUTH_REFRESH_TOKEN"));
+    const colabCredsPathOpt = yield* Config.option(Config.String("COLAB_CREDENTIALS_PATH"));
+    const colabApiUrlOpt = yield* Config.option(Config.String("COLAB_API_URL"));
+    const colabRepoUrlOpt = yield* Config.option(Config.String("COLAB_REPO_URL"));
+    const colabRepoRefOpt = yield* Config.option(Config.String("COLAB_REPO_REF"));
+    const colabGitTokenOpt = yield* Config.option(Config.Redacted("COLAB_GIT_TOKEN"));
 
     const vastKeyOpt = yield* Config.option(Config.Redacted("VASTAI_API_KEY"));
     const vastBaseOpt = yield* Config.option(Config.String("VASTAI_API_URL"));
@@ -66,7 +79,6 @@ const AppProviderRegistryLayer = Layer.effect(
     const vastMinPcieBwOpt = yield* Config.option(Config.Number("VASTAI_MIN_PCIE_BW_GBPS"));
     const vastMinCpuRamOpt = yield* Config.option(Config.Number("VASTAI_MIN_CPU_RAM_GB"));
     const vastMinComputeCapOpt = yield* Config.option(Config.Number("VASTAI_MIN_COMPUTE_CAP"));
-    const vastTlsProxyOpt = yield* Config.option(Config.String("VASTAI_TLS_PROXY_BASE_URL"));
 
     const localUvBinOpt = yield* Config.option(Config.String("LOCAL_ENGINE_UV_BIN"));
     const localCwdOpt = yield* Config.option(Config.String("LOCAL_ENGINE_CWD"));
@@ -77,7 +89,35 @@ const AppProviderRegistryLayer = Layer.effect(
     const seen = new Set<ProviderName>();
 
     for (const token of parseCsv(orderRaw)) {
-      if (token === "local" && !seen.has("local")) {
+      if (token === "colab" && !seen.has("colab")) {
+        const repoUrl = cleanOption(colabRepoUrlOpt);
+        const creds = resolveColabCredentials({
+          oauthClientId: cleanOption(colabClientIdOpt),
+          oauthClientSecret: Option.isSome(colabClientSecretOpt)
+            ? Redacted.value(colabClientSecretOpt.value)
+            : undefined,
+          oauthRefreshToken: Option.isSome(colabRefreshTokenOpt)
+            ? Redacted.value(colabRefreshTokenOpt.value)
+            : undefined,
+          credentialsPath: cleanOption(colabCredsPathOpt),
+        });
+        if (repoUrl && creds) {
+          const provider = yield* makeColabProvider({
+            oauthClientId: creds.clientId,
+            oauthClientSecret: creds.clientSecret,
+            oauthRefreshToken: creds.refreshToken,
+            apiBaseUrl: cleanOption(colabApiUrlOpt),
+            repoUrl,
+            repoRef: cleanOption(colabRepoRefOpt),
+            gitToken: Option.isSome(colabGitTokenOpt)
+              ? Redacted.value(colabGitTokenOpt.value).trim() || undefined
+              : undefined,
+            resolveCacheUrl,
+          });
+          providers.push(provider);
+          seen.add("colab");
+        }
+      } else if (token === "local" && !seen.has("local")) {
         const backendRaw = cleanOption(localBackendOpt)?.toLowerCase();
         const backend = backendRaw === "gpu" ? "gpu" : "mock";
         const provider = yield* makeLocalProvider({
@@ -99,7 +139,7 @@ const AppProviderRegistryLayer = Layer.effect(
             minPcieBwGbps: Option.getOrUndefined(vastMinPcieBwOpt),
             minCpuRamGb: Option.getOrUndefined(vastMinCpuRamOpt),
             minComputeCap: Option.getOrUndefined(vastMinComputeCapOpt),
-            tlsProxyBaseUrl: cleanOption(vastTlsProxyOpt),
+            resolveCacheUrl,
           });
           providers.push(provider);
           seen.add("vastai");
@@ -113,7 +153,7 @@ const AppProviderRegistryLayer = Layer.effect(
 
 /** Composed orchestrator layer requiring `InstanceStore`, `HttpClient`, and `Mac`. */
 export const AppOrchestratorLayer = EngineOrchestrator.layer.pipe(
-  Layer.provideMerge(AppOrchestratorConfigLayer),
+  Layer.provideMerge(OrchestratorConfig.layer),
   Layer.provideMerge(AppProviderRegistryLayer),
   Layer.provideMerge(EngineClient.layer),
   Layer.provideMerge(OrchestratorEventBus.layer),

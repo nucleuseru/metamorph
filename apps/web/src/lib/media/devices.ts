@@ -157,6 +157,7 @@ export class LiveOutputRecorder {
     this.chunks = [];
     const recorderOptions: MediaRecorderOptions = {
       audioBitsPerSecond: 192_000,
+      ...(this.isVideo ? { videoBitsPerSecond: 8_000_000 } : {}),
       ...(mimeType ? { mimeType } : {}),
     };
     this.recorder = new MediaRecorder(combined, recorderOptions);

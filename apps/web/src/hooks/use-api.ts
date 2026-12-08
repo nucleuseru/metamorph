@@ -19,7 +19,6 @@ import {
   updatePersona,
   updateSessionConfig,
   uploadAsset,
-  uploadSessionAssets,
   type CreatePersonaInput,
   type CreateSessionInput,
   type HotSwapConfigInput,
@@ -179,17 +178,6 @@ export function useUpdateSessionConfig() {
   return useMutation({
     mutationFn: ({ id, body }: { id: string; body: HotSwapConfigInput }) =>
       updateSessionConfig(id, body),
-    onSuccess: (_res, vars) => {
-      void qc.invalidateQueries({ queryKey: queryKeys.sessionEngineStatus(vars.id) });
-    },
-  });
-}
-
-export function useUploadSessionAssets() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: ({ id, formData }: { id: string; formData: FormData }) =>
-      uploadSessionAssets(id, formData),
     onSuccess: (_res, vars) => {
       void qc.invalidateQueries({ queryKey: queryKeys.sessionEngineStatus(vars.id) });
     },

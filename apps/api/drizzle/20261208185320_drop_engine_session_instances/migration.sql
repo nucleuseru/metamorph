@@ -1,0 +1,1 @@
+ALTER TABLE "engine_session" DROP COLUMN "instances";

@@ -1,34 +1,22 @@
 import {
-  makeAVSyncEngine,
-  type AVSyncEngine,
-  type SyncMode,
-  type TrackState,
-} from "@metamorph/av-sync";
-import {
   AudioCodec,
   FrameFlags,
   Track,
-  VideoCodec,
   audioCodecFromName,
   packFrame,
   unpackFrame,
-  videoCodecFromName,
   type AudioStartConfig,
   type BootstrapStatus,
   type EngineWsClientMessage,
+  type EngineWsServerMessage,
   type Modality,
-  type VideoCodecName,
   type VideoStartConfig,
 } from "@metamorph/shared";
 
-import {
-  mintSessionToken,
-  type ExtendedEngineWsServerMessage,
-  type SessionConnectionInfo,
-  type SessionDetail,
-} from "@/lib/api-client";
+import { mintSessionToken, type SessionConnectionInfo, type SessionDetail } from "@/lib/api-client";
 
 import { AudioPipeline } from "./audio-pipeline";
+import { AVSyncEngine } from "./av-sync";
 import { VideoPipeline } from "./video-pipeline";
 
 export type EngineStreamPhase =
@@ -40,43 +28,10 @@ export type EngineStreamPhase =
   | "reconnecting"
   | "error";
 
-export type VideoActivityState = "editing" | "session_reset" | null;
-
-export interface RealtimeTelemetry {
-  readonly syncActive: boolean;
-  readonly syncMode: SyncMode;
-  readonly videoState: TrackState;
-  readonly audioState: TrackState;
-  readonly videoLatencyMs: number;
-  readonly audioLatencyMs: number;
-  readonly videoJitterMs: number;
-  readonly audioJitterMs: number;
-  readonly targetLatencyMs: number;
-  readonly offsetMs: number;
-  readonly avOffsetMs: number;
-  readonly audioDriftMs: number;
-  readonly audioPlaybackRate: number;
-  readonly audioOutputLatencyMs: number;
-  readonly manualOffsetMs: number;
-  readonly audioHoldMs: number;
-  readonly videoHoldMs: number;
-  readonly videoQueueLength: number;
-  readonly audioBufferedMs: number;
-  readonly droppedVideoFrames: number;
-  readonly audioUnderruns: number;
-  readonly rttMs: number | null;
-  readonly framesInVideo: number;
-  readonly framesOutVideo: number;
-  readonly framesInAudio: number;
-  readonly framesOutAudio: number;
-}
-
 export interface RealtimeSessionCallbacks {
   onPhaseChange?: (phase: EngineStreamPhase) => void;
   onConnectionModeChange?: (mode: "relay") => void;
-  onVideoActivityChange?: (activity: VideoActivityState, reason?: string | null) => void;
   onDroppedFrame?: () => void;
-  onTelemetry?: (telemetry: RealtimeTelemetry) => void;
   onBootstrapUpdate?: (assets: BootstrapStatus) => void;
   onInputLevel?: (rms: number) => void;
   onOutputLevel?: (rms: number) => void;
@@ -85,8 +40,7 @@ export interface RealtimeSessionCallbacks {
   onStopped?: (reason?: string) => void;
 }
 
-interface ModalitySocketState {
-  readonly modality: Modality;
+interface SocketState {
   ws: WebSocket | null;
   phase: EngineStreamPhase;
   hasSentInitialStart: boolean;
@@ -101,11 +55,9 @@ interface ModalitySocketState {
 
 const INITIAL_CONNECT_BACKOFF_MS = [1_500, 2_500, 4_000, 5_000, 6_000, 6_000] as const;
 const RECONNECT_BACKOFF_MS = [1_000, 2_000, 4_000, 6_000] as const;
-const TELEMETRY_INTERVAL_MS = 250;
 
-function makeSocketState(modality: Modality): ModalitySocketState {
+function makeSocketState(): SocketState {
   return {
-    modality,
     ws: null,
     phase: "disconnected",
     hasSentInitialStart: false,
@@ -121,20 +73,12 @@ function makeSocketState(modality: Modality): ModalitySocketState {
 
 export class RealtimeSessionClient {
   private readonly activeModalities: ReadonlyArray<Modality>;
-  private readonly sockets = new Map<Modality, ModalitySocketState>();
+  private readonly socket: SocketState = makeSocketState();
   private audioPipeline: AudioPipeline | null = null;
   private videoPipeline: VideoPipeline | null = null;
-  private audioBlockTimeMs = 400;
-  private readonly syncEngine: AVSyncEngine<Uint8Array> = makeAVSyncEngine<Uint8Array>();
-  private telemetryTimer: number | null = null;
+  private readonly syncEngine: AVSyncEngine<Uint8Array> = new AVSyncEngine<Uint8Array>();
   private videoSeq = 0;
   private audioSeq = 0;
-  private latestFrames = {
-    inVideo: 0,
-    outVideo: 0,
-    inAudio: 0,
-    outAudio: 0,
-  };
   private bootstrapAssets: BootstrapStatus = {
     has_prompt: false,
     prompt_preview: null,
@@ -152,8 +96,6 @@ export class RealtimeSessionClient {
   private micMuted = false;
   private camPaused = false;
   private monitorMuted = true;
-  private manualAvOffsetMs = 0;
-  private preferredVideoCodec: VideoCodecName = "mjpeg";
   private initialOverrides: {
     prompt?: string | null;
     ref_image_url?: string | null;
@@ -173,9 +115,6 @@ export class RealtimeSessionClient {
       if (!unique.includes(m)) unique.push(m);
     }
     this.activeModalities = unique.length > 0 ? unique : ["video"];
-    for (const m of this.activeModalities) {
-      this.sockets.set(m, makeSocketState(m));
-    }
   }
 
   async connect(options: {
@@ -186,8 +125,6 @@ export class RealtimeSessionClient {
     micMuted?: boolean;
     camPaused?: boolean;
     monitorMuted?: boolean;
-    manualAvOffsetMs?: number;
-    preferredVideoCodec?: VideoCodecName;
     initialOverrides?: {
       prompt?: string | null;
       ref_image_url?: string | null;
@@ -203,41 +140,22 @@ export class RealtimeSessionClient {
     this.micMuted = options.micMuted ?? false;
     this.camPaused = options.camPaused ?? false;
     this.monitorMuted = options.monitorMuted ?? true;
-    this.setManualAvOffsetMs(options.manualAvOffsetMs ?? 0);
-    this.preferredVideoCodec = options.preferredVideoCodec ?? "mjpeg";
     this.initialOverrides = options.initialOverrides ?? {};
 
     this.intentionalStop = false;
-    for (const state of this.sockets.values()) {
-      state.hasAuthenticatedOnce = false;
-      state.initialConnectAttempts = 0;
-      state.reconnectAttempts = 0;
-      state.phase = "connecting";
-    }
-    this.emitAggregatePhase();
+    this.socket.hasAuthenticatedOnce = false;
+    this.socket.initialConnectAttempts = 0;
+    this.socket.reconnectAttempts = 0;
+    this.setPhase("connecting");
 
-    await Promise.all(
-      this.activeModalities.map((modality) => this.openSocket(modality, { isReconnect: false })),
-    );
+    await this.openSocket({ isReconnect: false });
   }
 
-  private getConnectionInfo(modality: Modality): SessionConnectionInfo {
-    return this.session.connections?.[modality] ?? this.session.connection;
-  }
-
-  private emitAggregatePhase(): void {
-    const phases = [...this.sockets.values()].map((s) => s.phase);
-    let next: EngineStreamPhase = "disconnected";
-    if (phases.includes("error")) next = "error";
-    else if (phases.every((p) => p === "streaming")) next = "streaming";
-    else if (phases.includes("reconnecting")) next = "reconnecting";
-    else if (phases.includes("starting")) next = "starting";
-    else if (phases.includes("authenticating")) next = "authenticating";
-    else if (phases.includes("connecting")) next = "connecting";
-
-    if (next !== this.lastEmittedPhase) {
-      this.lastEmittedPhase = next;
-      this.callbacks.onPhaseChange?.(next);
+  private setPhase(phase: EngineStreamPhase): void {
+    this.socket.phase = phase;
+    if (phase !== this.lastEmittedPhase) {
+      this.lastEmittedPhase = phase;
+      this.callbacks.onPhaseChange?.(phase);
     }
   }
 
@@ -258,22 +176,22 @@ export class RealtimeSessionClient {
     );
   }
 
-  private async openSocket(modality: Modality, opts: { isReconnect: boolean }): Promise<void> {
+  private async openSocket(opts: { isReconnect: boolean }): Promise<void> {
     if (this.intentionalStop) return;
-    const state = this.sockets.get(modality);
-    if (!state) return;
+    const state = this.socket;
 
-    state.phase = opts.isReconnect ? "reconnecting" : "connecting";
-    this.emitAggregatePhase();
+    this.setPhase(opts.isReconnect ? "reconnecting" : "connecting");
 
-    const conn = this.getConnectionInfo(modality);
+    const conn = this.session.connection;
     let token = !opts.isReconnect ? conn.token : null;
     let tokenExpiresAt = !opts.isReconnect ? conn.tokenExpiresAt : null;
     const expiresAtMs = tokenExpiresAt ? Date.parse(tokenExpiresAt) : Number.NaN;
     const tokenNearExpiry = Number.isNaN(expiresAtMs) || expiresAtMs - Date.now() < 60_000;
     if (!token || tokenNearExpiry) {
       try {
-        const minted = await mintSessionToken(this.session.id, { modalities: [modality] });
+        const minted = await mintSessionToken(this.session.id, {
+          modalities: [...this.activeModalities],
+        });
         token = minted.token;
         tokenExpiresAt = minted.expiresAt;
       } catch (err) {
@@ -295,18 +213,17 @@ export class RealtimeSessionClient {
 
     ws.addEventListener("open", () => {
       if (state.ws !== ws) return;
-      state.phase = "authenticating";
-      this.emitAggregatePhase();
-      this.sendJson(state, { type: "auth", token });
-      this.scheduleTokenRefresh(state, tokenExpiresAt);
+      this.setPhase("authenticating");
+      this.sendJson({ type: "auth", token });
+      this.scheduleTokenRefresh(tokenExpiresAt);
     });
 
     ws.addEventListener("message", (event) => {
       if (state.ws !== ws) return;
       if (typeof event.data === "string") {
-        let parsed: ExtendedEngineWsServerMessage | null = null;
+        let parsed: EngineWsServerMessage | null = null;
         try {
-          parsed = JSON.parse(event.data) as ExtendedEngineWsServerMessage;
+          parsed = JSON.parse(event.data) as EngineWsServerMessage;
         } catch {
           return;
         }
@@ -315,7 +232,7 @@ export class RealtimeSessionClient {
           state.initialConnectAttempts = 0;
           state.reconnectAttempts = 0;
         }
-        this.handleTextMessage(state, parsed);
+        this.handleTextMessage(parsed);
       } else if (event.data instanceof ArrayBuffer) {
         this.handleBinaryMessage(new Uint8Array(event.data));
       }
@@ -329,13 +246,14 @@ export class RealtimeSessionClient {
       if (canRetry) {
         return; // let close handler execute backoff retry
       }
-      this.callbacks.onError?.(`WebSocket connection error (${modality}).`);
+      this.callbacks.onError?.("WebSocket connection error.");
     });
 
     ws.addEventListener("close", (ev) => {
       if (state.ws !== ws) return;
-      this.clearSocketTimers(state);
-      this.teardownModalityPipeline(modality);
+      this.clearSocketTimers();
+      this.teardownModalityPipeline("video");
+      this.teardownModalityPipeline("voice");
       state.ws = null;
 
       if (this.intentionalStop) {
@@ -357,11 +275,10 @@ export class RealtimeSessionClient {
         if (state.initialConnectAttempts < INITIAL_CONNECT_BACKOFF_MS.length) {
           const delayMs = INITIAL_CONNECT_BACKOFF_MS[state.initialConnectAttempts] ?? 6_000;
           state.initialConnectAttempts++;
-          state.phase = "connecting";
-          this.emitAggregatePhase();
+          this.setPhase("connecting");
           state.reconnectTimer = window.setTimeout(() => {
             state.reconnectTimer = null;
-            void this.openSocket(modality, { isReconnect: false }).catch((err) =>
+            void this.openSocket({ isReconnect: false }).catch((err) =>
               this.handleAsyncOpenFailure(err),
             );
           }, delayMs);
@@ -379,11 +296,10 @@ export class RealtimeSessionClient {
       if (state.reconnectAttempts < RECONNECT_BACKOFF_MS.length) {
         const delayMs = RECONNECT_BACKOFF_MS[state.reconnectAttempts] ?? 6_000;
         state.reconnectAttempts++;
-        state.phase = "reconnecting";
-        this.emitAggregatePhase();
+        this.setPhase("reconnecting");
         state.reconnectTimer = window.setTimeout(() => {
           state.reconnectTimer = null;
-          void this.openSocket(modality, { isReconnect: true }).catch((err) =>
+          void this.openSocket({ isReconnect: true }).catch((err) =>
             this.handleAsyncOpenFailure(err),
           );
         }, delayMs);
@@ -397,7 +313,8 @@ export class RealtimeSessionClient {
     });
   }
 
-  private clearSocketTimers(state: ModalitySocketState): void {
+  private clearSocketTimers(): void {
+    const state = this.socket;
     if (state.pingTimer !== null) {
       window.clearInterval(state.pingTimer);
       state.pingTimer = null;
@@ -417,7 +334,8 @@ export class RealtimeSessionClient {
     return `${conn.relayWsUrl}${sep}token=${encodeURIComponent(token)}`;
   }
 
-  private scheduleTokenRefresh(state: ModalitySocketState, expiresAtIso: string | null): void {
+  private scheduleTokenRefresh(expiresAtIso: string | null): void {
+    const state = this.socket;
     if (state.refreshTimer !== null) {
       window.clearTimeout(state.refreshTimer);
       state.refreshTimer = null;
@@ -427,10 +345,12 @@ export class RealtimeSessionClient {
     state.refreshTimer = window.setTimeout(async () => {
       if (this.intentionalStop) return;
       try {
-        const minted = await mintSessionToken(this.session.id, { modalities: [state.modality] });
+        const minted = await mintSessionToken(this.session.id, {
+          modalities: [...this.activeModalities],
+        });
         if (this.intentionalStop) return;
-        this.sendJson(state, { type: "auth_refresh", token: minted.token });
-        this.scheduleTokenRefresh(state, minted.expiresAt);
+        this.sendJson({ type: "auth_refresh", token: minted.token });
+        this.scheduleTokenRefresh(minted.expiresAt);
       } catch (err) {
         if (this.intentionalStop) return;
         this.callbacks.onError?.(
@@ -440,137 +360,107 @@ export class RealtimeSessionClient {
     }, delayMs);
   }
 
-  private sendJson(state: ModalitySocketState, msg: EngineWsClientMessage): void {
-    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-      state.ws.send(JSON.stringify(msg));
+  private sendJson(msg: EngineWsClientMessage): void {
+    const ws = this.socket.ws;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(msg));
     }
   }
 
-  private mergeAndEmitBootstrap(modality: Modality, assets: BootstrapStatus): void {
-    if (modality === "video") {
-      this.bootstrapAssets = {
-        ...this.bootstrapAssets,
-        has_prompt: assets.has_prompt,
-        prompt_preview: assets.prompt_preview ?? null,
-        has_ref_image: assets.has_ref_image,
-        video_ready: assets.video_ready,
-      };
-    } else {
-      this.bootstrapAssets = {
-        ...this.bootstrapAssets,
-        has_ref_audio: assets.has_ref_audio,
-        voice_ready: assets.voice_ready,
-      };
-    }
+  private updateBootstrap(assets: BootstrapStatus): void {
+    this.bootstrapAssets = assets;
     this.callbacks.onBootstrapUpdate?.(this.bootstrapAssets);
   }
 
-  private handleTextMessage(state: ModalitySocketState, msg: ExtendedEngineWsServerMessage): void {
+  private handleTextMessage(msg: EngineWsServerMessage): void {
     switch (msg.type) {
       case "auth_ok": {
-        this.mergeAndEmitBootstrap(state.modality, msg.assets);
+        this.updateBootstrap(msg.assets);
         // Critical fix: auth_refresh also replies with auth_ok; never re-send start if already sent!
-        if (state.hasSentInitialStart) {
+        if (this.socket.hasSentInitialStart) {
           return;
         }
-        state.hasSentInitialStart = true;
-        state.phase = "starting";
-        this.emitAggregatePhase();
+        this.socket.hasSentInitialStart = true;
+        this.setPhase("starting");
 
-        if (state.modality === "video") {
-          const refImageUrl =
-            this.initialOverrides.ref_image_url ??
+        const hasVideo = this.activeModalities.includes("video");
+        const hasVoice = this.activeModalities.includes("voice");
+
+        const refImageUrl = hasVideo
+          ? (this.initialOverrides.ref_image_url ??
             (!msg.assets.has_ref_image ? this.session.initialConfig.refImageUrl : null) ??
-            undefined;
-          const prompt =
-            this.initialOverrides.prompt ??
+            undefined)
+          : undefined;
+        const prompt = hasVideo
+          ? (this.initialOverrides.prompt ??
             (!msg.assets.has_prompt ? this.session.initialConfig.prompt : null) ??
-            undefined;
-
-          this.sendJson(state, {
-            type: "start",
-            session_id: this.session.id,
-            ...(prompt !== undefined ? { prompt } : {}),
-            ...(refImageUrl !== undefined ? { ref_image_url: refImageUrl } : {}),
-            video: {
-              enabled: true,
-              input_codec: this.preferredVideoCodec,
-              output_codec: this.preferredVideoCodec,
-              ...this.session.initialConfig.video,
-              ...this.initialOverrides.video,
-            },
-          });
-        } else {
-          const refAudioUrl =
-            this.initialOverrides.ref_audio_url ??
+            undefined)
+          : undefined;
+        const refAudioUrl = hasVoice
+          ? (this.initialOverrides.ref_audio_url ??
             (!msg.assets.has_ref_audio ? this.session.initialConfig.refAudioUrl : null) ??
-            undefined;
+            undefined)
+          : undefined;
 
-          this.sendJson(state, {
-            type: "start",
-            session_id: this.session.id,
-            ...(refAudioUrl !== undefined ? { ref_audio_url: refAudioUrl } : {}),
-            audio: {
-              enabled: true,
-              input_codec: "pcm_f32le",
-              output_codec: "pcm_f32le",
-              ...this.session.initialConfig.audio,
-              ...this.initialOverrides.audio,
-            },
-          });
-        }
+        this.sendJson({
+          type: "start",
+          session_id: this.session.id,
+          ...(prompt !== undefined ? { prompt } : {}),
+          ...(refImageUrl !== undefined ? { ref_image_url: refImageUrl } : {}),
+          ...(refAudioUrl !== undefined ? { ref_audio_url: refAudioUrl } : {}),
+          ...(hasVideo
+            ? {
+                video: {
+                  enabled: true,
+                  input_codec: "h264",
+                  output_codec: "h264",
+                  ...this.session.initialConfig.video,
+                  ...this.initialOverrides.video,
+                },
+              }
+            : {}),
+          ...(hasVoice
+            ? {
+                audio: {
+                  enabled: true,
+                  input_codec: "pcm_f32le",
+                  output_codec: "pcm_f32le",
+                  ...this.session.initialConfig.audio,
+                  ...this.initialOverrides.audio,
+                },
+              }
+            : {}),
+        });
         break;
       }
 
       case "started": {
-        this.mergeAndEmitBootstrap(state.modality, msg.assets);
-        state.phase = "streaming";
-        this.emitAggregatePhase();
-        void this.startModalityPipeline(state, msg).catch((err: unknown) => {
+        this.updateBootstrap(msg.assets);
+        this.setPhase("streaming");
+        void this.startPipelines(msg).catch((err: unknown) => {
           if (this.intentionalStop) return;
           this.callbacks.onError?.(
             err instanceof Error ? err.message : "Failed to start camera or microphone.",
           );
-          state.phase = "error";
-          this.emitAggregatePhase();
+          this.setPhase("error");
         });
-        this.startPingLoop(state);
+        this.startPingLoop();
         break;
       }
 
       case "config_updated": {
-        this.mergeAndEmitBootstrap(state.modality, msg.assets);
+        this.updateBootstrap(msg.assets);
         break;
       }
 
       case "pong": {
         if (typeof msg.t === "number") {
-          state.rttMs = Math.max(0, Math.round(performance.now() - msg.t));
+          this.socket.rttMs = Math.max(0, Math.round(performance.now() - msg.t));
         }
         break;
       }
 
       case "sync_stats": {
-        if (state.modality === "video") {
-          this.latestFrames.inVideo = msg.frames_in_video;
-          this.latestFrames.outVideo = msg.frames_out_video;
-        } else {
-          this.latestFrames.inAudio = msg.frames_in_audio;
-          this.latestFrames.outAudio = msg.frames_out_audio;
-        }
-        this.emitTelemetry();
-        break;
-      }
-
-      case "editing": {
-        this.syncEngine.setTrackPaused(Track.VIDEO, this.camPaused);
-        this.callbacks.onVideoActivityChange?.("editing", msg.reason);
-        break;
-      }
-
-      case "session_reset": {
-        this.videoPipeline?.resetDecoder();
-        this.callbacks.onVideoActivityChange?.("session_reset", msg.reason);
         break;
       }
 
@@ -606,11 +496,9 @@ export class RealtimeSessionClient {
   }
 
   private reconfigureSyncTracks(): void {
-    this.syncEngine.setManualOffsetMs(this.manualAvOffsetMs);
     this.syncEngine.configureTracks({
       videoEnabled: Boolean(this.videoPipeline),
       audioEnabled: Boolean(this.audioPipeline),
-      audioBlockTimeMs: this.audioBlockTimeMs,
     });
     if (this.camPaused) {
       this.syncEngine.setTrackPaused(Track.VIDEO, true);
@@ -620,109 +508,96 @@ export class RealtimeSessionClient {
     }
   }
 
-  private async startModalityPipeline(
-    state: ModalitySocketState,
-    started: Extract<ExtendedEngineWsServerMessage, { type: "started" }>,
+  private async startPipelines(
+    started: Extract<EngineWsServerMessage, { type: "started" }>,
   ): Promise<void> {
-    if (state.modality === "video") {
-      this.teardownModalityPipeline("video");
+    this.teardownModalityPipeline("video");
+    this.teardownModalityPipeline("voice");
 
-      const videoEnabled =
-        started.video_active &&
-        Boolean(started.video_config) &&
-        Boolean(this.videoEl) &&
-        Boolean(this.renderCanvas);
+    const videoEnabled =
+      started.video_active &&
+      Boolean(started.video_config) &&
+      Boolean(this.videoEl) &&
+      Boolean(this.renderCanvas);
 
-      if (videoEnabled && started.video_config && this.videoEl && this.renderCanvas) {
-        const vCfg = started.video_config;
-        const requestedQuality = this.initialOverrides.video?.output_quality;
-        this.videoPipeline = new VideoPipeline({
-          syncEngine: this.syncEngine,
-          getBufferedBytes: () => state.ws?.bufferedAmount ?? 0,
-          onEncodedFrame: (bytes, codec, ptsUs, flags) => {
-            if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
-            const buffered = state.ws.bufferedAmount;
-            const maxBytes = codec === VideoCodec.H264_ANNEXB ? 384 * 1024 : 256 * 1024;
-            if (buffered > maxBytes) {
-              if (codec === VideoCodec.H264_ANNEXB) {
-                this.videoPipeline?.requestKeyframe();
-              }
-              this.videoPipeline?.notifyBackpressure();
-              return;
-            }
-            const packed = packFrame({
-              track: Track.VIDEO,
-              codec,
-              seq: this.videoSeq++,
-              ptsUs,
-              payload: bytes,
-              flags,
-            });
-            state.ws.send(packed.buffer as ArrayBuffer);
-          },
-        });
+    if (videoEnabled && started.video_config && this.videoEl && this.renderCanvas) {
+      const vCfg = started.video_config;
+      this.videoPipeline = new VideoPipeline({
+        syncEngine: this.syncEngine,
+        getBufferedBytes: () => this.socket.ws?.bufferedAmount ?? 0,
+        onEncodedFrame: (bytes, codec, ptsUs, flags) => {
+          const ws = this.socket.ws;
+          if (!ws || ws.readyState !== WebSocket.OPEN) return;
+          if (ws.bufferedAmount > 384 * 1024) {
+            this.videoPipeline?.requestKeyframe();
+            this.videoPipeline?.notifyBackpressure();
+            return;
+          }
+          const packed = packFrame({
+            track: Track.VIDEO,
+            codec,
+            seq: this.videoSeq++,
+            ptsUs,
+            payload: bytes,
+            flags,
+          });
+          ws.send(packed.buffer as ArrayBuffer);
+        },
+      });
 
-        this.reconfigureSyncTracks();
+      this.reconfigureSyncTracks();
 
-        await this.videoPipeline.start({
-          videoEl: this.videoEl,
-          renderCanvas: this.renderCanvas,
-          width: vCfg.width,
-          height: vCfg.height,
-          fps: vCfg.fps,
-          inputCodec: videoCodecFromName(vCfg.input_codec),
-          outputCodec: videoCodecFromName(vCfg.output_codec),
-          captureQuality: requestedQuality ? requestedQuality / 100 : 0.58,
-          paused: this.camPaused,
-        });
-      }
-    } else {
-      this.teardownModalityPipeline("voice");
-
-      const audioEnabled = started.voice_active && Boolean(started.audio_config);
-      if (audioEnabled && started.audio_config) {
-        const aCfg = started.audio_config;
-        this.audioBlockTimeMs = aCfg.block_time_s * 1_000;
-        const inCodec = audioCodecFromName(aCfg.input_codec);
-        this.audioPipeline = new AudioPipeline({
-          syncEngine: this.syncEngine,
-          onCapturedChunk: (pcmBytes, ptsUs, rms, isSilence) => {
-            this.callbacks.onInputLevel?.(rms);
-            if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
-            const packed = packFrame({
-              track: Track.AUDIO,
-              codec: inCodec,
-              seq: this.audioSeq++,
-              ptsUs,
-              payload: pcmBytes,
-              flags: isSilence ? FrameFlags.SILENCE : FrameFlags.NONE,
-            });
-            state.ws.send(packed.buffer as ArrayBuffer);
-          },
-          onInputLevel: (rms) => {
-            this.callbacks.onInputLevel?.(rms);
-          },
-          onOutputLevel: (rms) => {
-            this.callbacks.onOutputLevel?.(rms);
-          },
-        });
-
-        this.reconfigureSyncTracks();
-
-        await this.audioPipeline.start({
-          inputSampleRate: aCfg.input_sample_rate,
-          outputSampleRate: aCfg.output_sample_rate,
-          inputCodec: inCodec,
-          blockTimeS: aCfg.block_time_s,
-          micDeviceId: this.micDeviceId,
-          speakerDeviceId: this.speakerDeviceId,
-          micMuted: this.micMuted,
-          monitorMuted: this.monitorMuted,
-        });
-      }
+      await this.videoPipeline.start({
+        videoEl: this.videoEl,
+        renderCanvas: this.renderCanvas,
+        width: vCfg.width,
+        height: vCfg.height,
+        fps: vCfg.fps,
+        paused: this.camPaused,
+      });
     }
 
-    this.startTelemetryLoop();
+    const audioEnabled = started.voice_active && Boolean(started.audio_config);
+    if (audioEnabled && started.audio_config) {
+      const aCfg = started.audio_config;
+      const inCodec = audioCodecFromName(aCfg.input_codec);
+      this.audioPipeline = new AudioPipeline({
+        syncEngine: this.syncEngine,
+        onCapturedChunk: (pcmBytes, ptsUs, rms, isSilence) => {
+          this.callbacks.onInputLevel?.(rms);
+          const ws = this.socket.ws;
+          if (!ws || ws.readyState !== WebSocket.OPEN) return;
+          const packed = packFrame({
+            track: Track.AUDIO,
+            codec: inCodec,
+            seq: this.audioSeq++,
+            ptsUs,
+            payload: pcmBytes,
+            flags: isSilence ? FrameFlags.SILENCE : FrameFlags.NONE,
+          });
+          ws.send(packed.buffer as ArrayBuffer);
+        },
+        onInputLevel: (rms) => {
+          this.callbacks.onInputLevel?.(rms);
+        },
+        onOutputLevel: (rms) => {
+          this.callbacks.onOutputLevel?.(rms);
+        },
+      });
+
+      this.reconfigureSyncTracks();
+
+      await this.audioPipeline.start({
+        inputSampleRate: aCfg.input_sample_rate,
+        outputSampleRate: aCfg.output_sample_rate,
+        inputCodec: inCodec,
+        blockTimeS: aCfg.block_time_s,
+        micDeviceId: this.micDeviceId,
+        speakerDeviceId: this.speakerDeviceId,
+        micMuted: this.micMuted,
+        monitorMuted: this.monitorMuted,
+      });
+    }
   }
 
   private handleBinaryMessage(bytes: Uint8Array): void {
@@ -731,7 +606,6 @@ export class RealtimeSessionClient {
       if (header.track === Track.VIDEO) {
         void this.videoPipeline?.renderIncomingFrame(
           payload,
-          header.codec as VideoCodec,
           header.flags,
           header.ptsUs,
           header.seq,
@@ -751,61 +625,12 @@ export class RealtimeSessionClient {
     }
   }
 
-  private computeAggregateRttMs(): number | null {
-    let maxRtt: number | null = null;
-    for (const state of this.sockets.values()) {
-      if (state.rttMs !== null) {
-        maxRtt = maxRtt === null ? state.rttMs : Math.max(maxRtt, state.rttMs);
-      }
+  private startPingLoop(): void {
+    if (this.socket.pingTimer !== null) {
+      window.clearInterval(this.socket.pingTimer);
     }
-    return maxRtt;
-  }
-
-  private emitTelemetry(): void {
-    const syncTel = this.syncEngine.getTelemetry();
-    this.callbacks.onTelemetry?.({
-      syncActive: syncTel.syncActive,
-      syncMode: syncTel.mode,
-      videoState: syncTel.videoState,
-      audioState: syncTel.audioState,
-      videoLatencyMs: syncTel.videoLatencyMs,
-      audioLatencyMs: syncTel.audioLatencyMs,
-      videoJitterMs: syncTel.videoJitterMs,
-      audioJitterMs: syncTel.audioJitterMs,
-      targetLatencyMs: syncTel.targetDelayMs,
-      offsetMs: syncTel.avOffsetMs,
-      avOffsetMs: syncTel.avOffsetMs,
-      audioDriftMs: syncTel.audioDriftMs,
-      audioPlaybackRate: syncTel.audioPlaybackRate,
-      audioOutputLatencyMs: syncTel.audioOutputLatencyMs,
-      manualOffsetMs: syncTel.manualOffsetMs,
-      audioHoldMs: syncTel.audioHoldMs,
-      videoHoldMs: syncTel.videoHoldMs,
-      videoQueueLength: syncTel.videoQueueLength,
-      audioBufferedMs: syncTel.audioBufferedMs,
-      droppedVideoFrames: syncTel.droppedVideoFrames,
-      audioUnderruns: syncTel.audioUnderruns,
-      rttMs: this.computeAggregateRttMs(),
-      framesInVideo: this.latestFrames.inVideo,
-      framesOutVideo: this.latestFrames.outVideo,
-      framesInAudio: this.latestFrames.inAudio,
-      framesOutAudio: this.latestFrames.outAudio,
-    });
-  }
-
-  private startTelemetryLoop(): void {
-    if (this.telemetryTimer !== null) return;
-    this.telemetryTimer = window.setInterval(() => {
-      this.emitTelemetry();
-    }, TELEMETRY_INTERVAL_MS);
-  }
-
-  private startPingLoop(state: ModalitySocketState): void {
-    if (state.pingTimer !== null) {
-      window.clearInterval(state.pingTimer);
-    }
-    state.pingTimer = window.setInterval(() => {
-      this.sendJson(state, { type: "ping", t: performance.now() });
+    this.socket.pingTimer = window.setInterval(() => {
+      this.sendJson({ type: "ping", t: performance.now() });
     }, 5_000);
   }
 
@@ -820,32 +645,22 @@ export class RealtimeSessionClient {
     audio?: AudioStartConfig | null;
   }): void {
     if (typeof patch.audio?.block_time_s === "number") {
-      this.audioBlockTimeMs = patch.audio.block_time_s * 1_000;
       this.audioPipeline?.setBlockTimeS(patch.audio.block_time_s);
       this.reconfigureSyncTracks();
     }
 
-    const videoState = this.sockets.get("video");
-    const voiceState = this.sockets.get("voice");
-
-    const videoPatch: Partial<typeof patch> = {
+    const payload: Partial<typeof patch> = {
       ...(patch.prompt !== undefined ? { prompt: patch.prompt } : {}),
       ...(patch.ref_image_url !== undefined ? { ref_image_url: patch.ref_image_url } : {}),
       ...(patch.ref_image_base64 !== undefined ? { ref_image_base64: patch.ref_image_base64 } : {}),
       ...(patch.clear_ref_image !== undefined ? { clear_ref_image: patch.clear_ref_image } : {}),
       ...(patch.video !== undefined ? { video: patch.video } : {}),
-    };
-    if (videoState && Object.keys(videoPatch).length > 0) {
-      this.sendJson(videoState, { type: "update_config", ...videoPatch });
-    }
-
-    const voicePatch: Partial<typeof patch> = {
       ...(patch.ref_audio_url !== undefined ? { ref_audio_url: patch.ref_audio_url } : {}),
       ...(patch.ref_audio_base64 !== undefined ? { ref_audio_base64: patch.ref_audio_base64 } : {}),
       ...(patch.audio !== undefined ? { audio: patch.audio } : {}),
     };
-    if (voiceState && Object.keys(voicePatch).length > 0) {
-      this.sendJson(voiceState, { type: "update_config", ...voicePatch });
+    if (Object.keys(payload).length > 0) {
+      this.sendJson({ type: "update_config", ...payload });
     }
   }
 
@@ -864,12 +679,6 @@ export class RealtimeSessionClient {
   setMonitorMuted(muted: boolean): void {
     this.monitorMuted = muted;
     this.audioPipeline?.setMonitorMuted(muted);
-  }
-
-  setManualAvOffsetMs(offsetMs: number): void {
-    const clamped = Number.isFinite(offsetMs) ? Math.max(-250, Math.min(250, offsetMs)) : 0;
-    this.manualAvOffsetMs = clamped;
-    this.syncEngine.setManualOffsetMs(clamped);
   }
 
   async setMicDevice(deviceId?: string): Promise<void> {
@@ -892,9 +701,7 @@ export class RealtimeSessionClient {
 
   stop(): void {
     this.intentionalStop = true;
-    for (const state of this.sockets.values()) {
-      this.sendJson(state, { type: "stop" });
-    }
+    this.sendJson({ type: "stop" });
     this.closeAllSocketsAndPipelines();
     this.lastEmittedPhase = "disconnected";
     this.callbacks.onPhaseChange?.("disconnected");
@@ -904,19 +711,11 @@ export class RealtimeSessionClient {
     if (modality === "video") {
       this.videoPipeline?.stop();
       this.videoPipeline = null;
-      this.latestFrames.inVideo = 0;
-      this.latestFrames.outVideo = 0;
     } else {
       this.audioPipeline?.stop();
       this.audioPipeline = null;
-      this.latestFrames.inAudio = 0;
-      this.latestFrames.outAudio = 0;
     }
     if (!this.videoPipeline && !this.audioPipeline) {
-      if (this.telemetryTimer !== null) {
-        window.clearInterval(this.telemetryTimer);
-        this.telemetryTimer = null;
-      }
       this.syncEngine.reset();
     } else {
       this.reconfigureSyncTracks();
@@ -924,17 +723,15 @@ export class RealtimeSessionClient {
   }
 
   private closeAllSocketsAndPipelines(): void {
-    for (const state of this.sockets.values()) {
-      this.clearSocketTimers(state);
-      state.phase = "disconnected";
-      if (state.ws) {
-        try {
-          state.ws.close(1000, "Client stopped");
-        } catch {
-          // ignore
-        }
-        state.ws = null;
+    this.clearSocketTimers();
+    this.socket.phase = "disconnected";
+    if (this.socket.ws) {
+      try {
+        this.socket.ws.close(1000, "Client stopped");
+      } catch {
+        // ignore
       }
+      this.socket.ws = null;
     }
     this.teardownModalityPipeline("video");
     this.teardownModalityPipeline("voice");

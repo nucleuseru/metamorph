@@ -165,7 +165,7 @@ export class ObjectStorage extends Context.Service<ObjectStorage, ObjectStorageS
               const nowMs = yield* Clock.currentTimeMillis;
               const expires = Math.floor(nowMs / 1000) + (expiresInSeconds ?? 1800);
               const sig = yield* signLocalDownload(mac, secret, storageKey, expires);
-              return `${baseUrl}/internal/engine/cache/upload?key=${encodeURIComponent(storageKey)}&expires=${expires}&sig=${sig}`;
+              return `${baseUrl}/internal/storage/upload?key=${encodeURIComponent(storageKey)}&expires=${expires}&sig=${sig}`;
             }),
           verifyLocalSignedUrl: ({ assetId, expires, sig }) =>
             verifyLocalDownload(mac, secret, assetId, expires, sig),

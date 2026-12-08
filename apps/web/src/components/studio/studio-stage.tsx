@@ -1,6 +1,7 @@
 "use client";
 
 import type { OrchestratedSessionStatus, SessionEngineStatusResponse } from "@metamorph/shared";
+import type { VideoOrientation } from "@metamorph/shared";
 import {
   ArrowsOutIcon,
   CameraIcon,
@@ -36,7 +37,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import type { SessionDetail } from "@/lib/api-client";
 import type { MediaDeviceOption } from "@/lib/media/devices";
-import type { EngineStreamPhase, VideoActivityState } from "@/lib/media/session-engine-client";
+import type { EngineStreamPhase } from "@/lib/media/session-engine-client";
 import { cn } from "@/lib/utils";
 
 export type StudioViewLayout = "pip" | "split";
@@ -46,12 +47,11 @@ interface StudioStageProps {
   outputCanvasRef: RefObject<HTMLCanvasElement | null>;
   hasVideo: boolean;
   hasVoice: boolean;
+  orientation: VideoOrientation;
   activeSession: SessionDetail | null;
   sessionStatus: OrchestratedSessionStatus | null;
   engineStatus: SessionEngineStatusResponse | null;
   streamPhase: EngineStreamPhase;
-  videoActivity: VideoActivityState;
-  videoActivityReason: string | null;
   inputLevel: number;
   outputLevel: number;
   speechActive: boolean;
@@ -88,20 +88,6 @@ function formatTimer(seconds: number): string {
   const mins = Math.floor(s / 60);
   const secs = s % 60;
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
-}
-
-function getCoachingMessage(
-  activity: VideoActivityState,
-  _reason: string | null,
-): { title: string; subtitle?: string } | null {
-  if (!activity || activity === "editing") return null;
-  if (activity === "session_reset") {
-    return {
-      title: "Welcome back — refreshing video...",
-      subtitle: "Your stream will resume in a moment.",
-    };
-  }
-  return null;
 }
 
 function getSessionReadyMessage(
@@ -208,12 +194,11 @@ export function StudioStage({
   outputCanvasRef,
   hasVideo,
   hasVoice,
+  orientation,
   activeSession,
   sessionStatus,
   engineStatus,
   streamPhase,
-  videoActivity,
-  videoActivityReason,
   inputLevel,
   outputLevel,
   speechActive,
@@ -311,7 +296,6 @@ export function StudioStage({
     streamPhase,
   });
 
-  const coaching = isStreaming ? getCoachingMessage(videoActivity, videoActivityReason) : null;
   const sessionReadyMessage = getSessionReadyMessage(hasVideo, hasVoice);
 
   const countdownWarningS =
@@ -344,7 +328,9 @@ export function StudioStage({
           "relative overflow-hidden",
           isFullscreen
             ? "fixed inset-0 z-50 h-dvh w-dvw rounded-none border-0"
-            : "aspect-video w-full rounded-md border border-border",
+            : orientation === "portrait"
+              ? "mx-auto aspect-[9/16] max-h-[75dvh] w-full max-w-[420px] rounded-md border border-border"
+              : "aspect-video w-full rounded-md border border-border",
           hasVideo ? "bg-background" : "bg-card",
         )}
       >
@@ -443,7 +429,9 @@ export function StudioStage({
                     ? "pointer-events-none absolute size-px opacity-0"
                     : isSplitView
                       ? "h-full w-full bg-background"
-                      : "absolute right-3 bottom-3 z-10 aspect-video w-36 rounded-md border border-border bg-background shadow-sm sm:w-48",
+                      : orientation === "portrait"
+                        ? "absolute right-3 bottom-3 z-10 aspect-[9/16] w-24 rounded-md border border-border bg-background shadow-sm sm:w-28"
+                        : "absolute right-3 bottom-3 z-10 aspect-video w-36 rounded-md border border-border bg-background shadow-sm sm:w-48",
                 camPaused && !isCleanView && "opacity-30 grayscale",
               )}
             />
@@ -503,20 +491,6 @@ export function StudioStage({
             </div>
           </div>
         )}
-
-        {/* Friendly Framing Coaching Pill */}
-        {coaching && !isCleanView ? (
-          <div className="pointer-events-none absolute bottom-4 left-1/2 z-20 -translate-x-1/2">
-            <div className="flex flex-col items-center gap-0.5 rounded-md border border-border bg-background/95 px-4 py-2.5 text-center shadow-xs backdrop-blur-md">
-              <span className="text-sm font-semibold text-foreground">{coaching.title}</span>
-              {coaching.subtitle ? (
-                <span className="text-xs font-medium text-muted-foreground">
-                  {coaching.subtitle}
-                </span>
-              ) : null}
-            </div>
-          </div>
-        ) : null}
 
         {/* Calm Studio Loading Overlay */}
         {isProvisioningOrWarming && activeSession && !isCleanView ? (

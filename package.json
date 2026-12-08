@@ -6,7 +6,7 @@
   "scripts": {
     "build": "turbo run build",
     "dev": "turbo run dev",
-    "gen": "gen",
+    "gen": "turbo gen",
     "lint": "pnpm lint:ts && pnpm lint:py",
     "lint:ts": "oxlint",
     "lint:py": "turbo run lint:ruff",

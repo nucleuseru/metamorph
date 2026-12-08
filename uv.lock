@@ -5,9 +5,7 @@ requires-python = ">=3.12"
 [manifest]
 members = [
     "metamorph",
-    "metamorph-engine-video",
-    "metamorph-engine-voice",
-    "metamorph-shared",
+    "metamorph-engine",
 ]
 
 [[package]]
@@ -931,13 +929,21 @@ dev = [
 ]
 
 [[package]]
-name = "metamorph-engine-video"
+name = "metamorph-engine"
 version = "0.0.0"
-source = { editable = "apps/engine-video-py" }
+source = { editable = "apps/engine-py" }
 dependencies = [
-    { name = "metamorph-shared" },
+    { name = "cryptography" },
+    { name = "fastapi" },
+    { name = "httptools" },
+    { name = "httpx" },
     { name = "numpy" },
     { name = "pillow" },
+    { name = "pydantic-settings" },
+    { name = "pyjwt" },
+    { name = "uvicorn" },
+    { name = "uvloop" },
+    { name = "websockets" },
 ]
 
 [package.optional-dependencies]
@@ -946,9 +952,12 @@ gpu = [
     { name = "diffusers" },
     { name = "einops" },
     { name = "huggingface-hub" },
+    { name = "munch" },
     { name = "opencv-python-headless" },
     { name = "pyyaml" },
+    { name = "scipy" },
     { name = "torch" },
+    { name = "torchaudio" },
     { name = "torchvision" },
     { name = "transformers" },
 ]
@@ -956,88 +965,30 @@ gpu = [
 [package.metadata]
 requires-dist = [
     { name = "av", marker = "extra == 'gpu'", specifier = ">=13.1.0" },
+    { name = "cryptography", specifier = ">=44.0.0" },
     { name = "diffusers", marker = "extra == 'gpu'", specifier = ">=0.37.0" },
     { name = "einops", marker = "extra == 'gpu'", specifier = ">=0.8.0" },
+    { name = "fastapi", specifier = ">=0.115.0" },
+    { name = "httptools", specifier = ">=0.6.4" },
+    { name = "httpx", specifier = ">=0.28.0" },
     { name = "huggingface-hub", marker = "extra == 'gpu'", specifier = ">=0.28.1" },
-    { name = "metamorph-shared", editable = "packages/shared-py" },
+    { name = "munch", marker = "extra == 'gpu'", specifier = ">=4.0.0" },
     { name = "numpy", specifier = ">=2.0.0" },
     { name = "opencv-python-headless", marker = "extra == 'gpu'", specifier = ">=4.11.0" },
     { name = "pillow", specifier = ">=11.0.0" },
-    { name = "pyyaml", marker = "extra == 'gpu'", specifier = ">=6.0.2" },
-    { name = "torch", marker = "extra == 'gpu'", specifier = ">=2.9.0" },
-    { name = "torchvision", marker = "extra == 'gpu'", specifier = ">=0.24.0" },
-    { name = "transformers", marker = "extra == 'gpu'", specifier = ">=4.46.0" },
-]
-provides-extras = ["gpu"]
-
-[[package]]
-name = "metamorph-engine-voice"
-version = "0.0.0"
-source = { editable = "apps/engine-voice-py" }
-dependencies = [
-    { name = "metamorph-shared" },
-    { name = "numpy" },
-]
-
-[package.optional-dependencies]
-gpu = [
-    { name = "av" },
-    { name = "einops" },
-    { name = "huggingface-hub" },
-    { name = "munch" },
-    { name = "pyyaml" },
-    { name = "scipy" },
-    { name = "torch" },
-    { name = "torchaudio" },
-    { name = "transformers" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "av", marker = "extra == 'gpu'", specifier = ">=13.1.0" },
-    { name = "einops", marker = "extra == 'gpu'", specifier = ">=0.8.0" },
-    { name = "huggingface-hub", marker = "extra == 'gpu'", specifier = ">=0.28.1" },
-    { name = "metamorph-shared", editable = "packages/shared-py" },
-    { name = "munch", marker = "extra == 'gpu'", specifier = ">=4.0.0" },
-    { name = "numpy", specifier = ">=2.0.0" },
+    { name = "pydantic-settings", specifier = ">=2.7.0" },
+    { name = "pyjwt", specifier = ">=2.10.0" },
     { name = "pyyaml", marker = "extra == 'gpu'", specifier = ">=6.0.2" },
     { name = "scipy", marker = "extra == 'gpu'", specifier = ">=1.13.0" },
     { name = "torch", marker = "extra == 'gpu'", specifier = ">=2.9.0" },
     { name = "torchaudio", marker = "extra == 'gpu'", specifier = ">=2.9.0" },
+    { name = "torchvision", marker = "extra == 'gpu'", specifier = ">=0.24.0" },
     { name = "transformers", marker = "extra == 'gpu'", specifier = ">=4.46.0" },
-]
-provides-extras = ["gpu"]
-
-[[package]]
-name = "metamorph-shared"
-version = "0.0.0"
-source = { editable = "packages/shared-py" }
-dependencies = [
-    { name = "cryptography" },
-    { name = "fastapi" },
-    { name = "httptools" },
-    { name = "httpx" },
-    { name = "pydantic-settings" },
-    { name = "pyjwt" },
-    { name = "python-multipart" },
-    { name = "uvicorn" },
-    { name = "uvloop" },
-    { name = "websockets" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "cryptography", specifier = ">=44.0.0" },
-    { name = "fastapi", specifier = ">=0.115.0" },
-    { name = "httptools", specifier = ">=0.6.4" },
-    { name = "httpx", specifier = ">=0.28.0" },
-    { name = "pydantic-settings", specifier = ">=2.7.0" },
-    { name = "pyjwt", specifier = ">=2.10.0" },
-    { name = "python-multipart", specifier = ">=0.0.20" },
     { name = "uvicorn", specifier = ">=0.34.0" },
     { name = "uvloop", specifier = ">=0.21.0" },
     { name = "websockets", specifier = ">=14.0" },
 ]
+provides-extras = ["gpu"]
 
 [[package]]
 name = "mpmath"
@@ -1622,15 +1573,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/74/26/2fbeedb218a787a5eea551c7532cac4e009f83d689dd2faa0d0353473f86/python_dotenv-1.2.4.tar.gz", hash = "sha256:f0d53e69935a851c0dcc78f3ab7aaccd8cabef0b92382b576b824212902873c0", size = 60824, upload-time = "2026-10-01T05:36:10Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/60/d1/38f3a3405989a89ac18390803e70c6ad7c7760da4f9b83cbeca0c44a0c72/python_dotenv-1.2.4-py3-none-any.whl", hash = "sha256:42269a8a5b3fd54ffa6f3d84b18abed50064717576b4ecf03dc4a55d8aa04fdc", size = 23266, upload-time = "2026-10-01T05:36:08.633Z" },
-]
-
-[[package]]
-name = "python-multipart"
-version = "0.0.34"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/7e/c0/c753d487a83d873f6946cee6cbc26cea3fe59a476ad0de99a14938a2fbd8/python_multipart-0.0.34.tar.gz", hash = "sha256:b998ae90ca6e1e363261ce2e0e230281b8af53867b757970abd69ee9edcd843a", size = 52456, upload-time = "2026-11-16T10:40:38.261Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/f5/0e/090c52b122d8ec5fa37942c1410fea9cf04ce98bca0c84dde7f0aa11594d/python_multipart-0.0.34-py3-none-any.whl", hash = "sha256:ebacd224bd686eee2f9aa1066a657affe07435a185834e05e5235e2e59173e91", size = 32585, upload-time = "2026-11-16T10:40:37.119Z" },
 ]
 
 [[package]]

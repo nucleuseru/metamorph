@@ -3,7 +3,7 @@ import { Schema } from "effect";
 export const Modality = Schema.Literals(["voice", "video"]);
 export type Modality = typeof Modality.Type;
 
-export const VideoCodecName = Schema.Literals(["mjpeg", "h264"]);
+export const VideoCodecName = Schema.Literals(["h264"]);
 export type VideoCodecName = typeof VideoCodecName.Type;
 
 export const AudioCodecName = Schema.Literals(["pcm_s16le", "pcm_f32le"]);
@@ -30,7 +30,6 @@ export const VideoStartConfig = Schema.Struct({
   output_quality: Schema.optionalKey(Schema.NullOr(Schema.Int)),
   freeze_kv_on_static: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
   static_diff_thresh: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
-  kv_reset_frames: Schema.optionalKey(Schema.NullOr(Schema.Int)),
 });
 export type VideoStartConfig = typeof VideoStartConfig.Type;
 
@@ -80,7 +79,7 @@ export const EngineHealthResponse = Schema.Struct({
   status: Schema.Literal("ok"),
   instance_id: Schema.String,
   backend: Schema.Literals(["gpu", "mock"]),
-  modality: Modality,
+  enabled_modalities: Schema.Array(Modality),
 });
 export type EngineHealthResponse = typeof EngineHealthResponse.Type;
 
@@ -88,7 +87,7 @@ export const EngineReadyResponse = Schema.Struct({
   status: Schema.Literals(["warming", "ready", "shutting_down"]),
   lifecycle_state: Schema.String,
   instance_id: Schema.String,
-  modality: Modality,
+  enabled_modalities: Schema.Array(Modality),
   reason: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
 export type EngineReadyResponse = typeof EngineReadyResponse.Type;
@@ -97,7 +96,7 @@ export const EngineSessionStatusResponse = Schema.Struct({
   instance_id: Schema.String,
   user_id: Schema.optionalKey(Schema.NullOr(Schema.String)),
   lifecycle_state: Schema.String,
-  modality: Modality,
+  enabled_modalities: Schema.Array(Modality),
   connected: Schema.Boolean,
   active_session_id: Schema.optionalKey(Schema.NullOr(Schema.String)),
   disconnect_countdown_s: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
@@ -179,7 +178,7 @@ export const EngineWsServerAuthOkMessage = Schema.Struct({
   user_id: Schema.String,
   instance_id: Schema.String,
   authorized_modalities: Schema.Array(Modality),
-  modality: Modality,
+  enabled_modalities: Schema.Array(Modality),
   assets: BootstrapStatus,
 });
 
@@ -232,11 +231,6 @@ export const EngineWsServerSyncStatsMessage = Schema.Struct({
   audio_latency_ms: Schema.Finite,
 });
 
-export const EngineWsServerEditingMessage = Schema.Struct({
-  type: Schema.Literal("editing"),
-  reason: Schema.optionalKey(Schema.NullOr(Schema.String)),
-});
-
 export const EngineWsServerDroppedMessage = Schema.Struct({
   type: Schema.Literal("dropped"),
   reason: Schema.optionalKey(Schema.NullOr(Schema.String)),
@@ -263,7 +257,6 @@ export const EngineWsServerMessage = Schema.Union([
   EngineWsServerConfigUpdatedMessage,
   EngineWsServerPongMessage,
   EngineWsServerSyncStatsMessage,
-  EngineWsServerEditingMessage,
   EngineWsServerDroppedMessage,
   EngineWsServerSessionSupersededMessage,
   EngineWsServerStoppedMessage,
@@ -275,7 +268,7 @@ export const EngineWebhookReadyEvent = Schema.Struct({
   event: Schema.Literal("ready"),
   instance_id: Schema.String,
   timestamp: Schema.Finite,
-  modality: Schema.optionalKey(Modality),
+  enabled_modalities: Schema.optionalKey(Schema.Array(Modality)),
 });
 
 export const EngineWebhookConnectedEvent = Schema.Struct({

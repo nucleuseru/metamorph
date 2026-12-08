@@ -1,10 +1,10 @@
-import { EngineOrchestrator } from "@metamorph/orchestrator";
 import { TERMINAL_SESSION_STATUSES } from "@metamorph/shared";
 import { Effect, Fiber } from "effect";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { Socket } from "effect/socket";
 
 import { toHeaders } from "../lib/headers.ts";
+import { EngineOrchestrator } from "../orchestrator/index.ts";
 import { Auth } from "../services/auth.ts";
 import { EngineTokenService } from "../services/engine-tokens.ts";
 
@@ -55,24 +55,14 @@ export const SessionWsRelayRoute = HttpRouter.use((router) =>
 
         const url = HttpServerRequest.toURL(request);
         const queryToken = url._tag === "Some" ? url.value.searchParams.get("token") : null;
-        const queryModality = url._tag === "Some" ? url.value.searchParams.get("modality") : null;
-        if (queryModality !== null && queryModality !== "voice" && queryModality !== "video") {
-          return HttpServerResponse.text("Invalid modality query parameter", { status: 400 });
-        }
 
         let userId: string | null = null;
         if (queryToken) {
-          const candidateAudiences = queryModality
-            ? [`${sessionId}-${queryModality}`, sessionId]
-            : [sessionId, `${sessionId}-video`, `${sessionId}-voice`];
-          for (const aud of candidateAudiences) {
-            const verified = yield* tokenService
-              .verifySessionToken(queryToken, aud)
-              .pipe(Effect.result);
-            if (verified._tag === "Success") {
-              userId = verified.success.sub;
-              break;
-            }
+          const verified = yield* tokenService
+            .verifySessionToken(queryToken, sessionId)
+            .pipe(Effect.result);
+          if (verified._tag === "Success") {
+            userId = verified.success.sub;
           }
         }
 
@@ -93,20 +83,8 @@ export const SessionWsRelayRoute = HttpRouter.use((router) =>
         }
 
         const sessionRecord = record.success;
-        const targetInst = queryModality
-          ? sessionRecord.instances.find((i) => i.modality === queryModality)
-          : (sessionRecord.instances.find((i) => i.modality === "video") ??
-            sessionRecord.instances[0]);
-
-        if (!targetInst) {
-          return HttpServerResponse.text(
-            `Modality '${queryModality ?? "unknown"}' is not enabled on this session`,
-            { status: 404 },
-          );
-        }
-
         if (
-          !targetInst.wsUrl ||
+          !sessionRecord.wsUrl ||
           TERMINAL_SESSION_STATUSES.has(sessionRecord.status) ||
           sessionRecord.status === "provisioning" ||
           sessionRecord.status === "warming" ||
@@ -117,7 +95,7 @@ export const SessionWsRelayRoute = HttpRouter.use((router) =>
           });
         }
 
-        const engineSocket = yield* Socket.makeWebSocket(targetInst.wsUrl, {
+        const engineSocket = yield* Socket.makeWebSocket(sessionRecord.wsUrl, {
           openTimeout: "10 seconds",
         }).pipe(Effect.provideService(Socket.WebSocketConstructor, wsConstructor));
 

@@ -8,10 +8,10 @@ import {
   SessionConnectionMode,
   SessionEngineStatusResponse,
   SessionEvent,
+  VideoOrientation,
   VideoStartConfig,
 } from "@metamorph/shared";
 import { Schema } from "effect";
-import { Multipart } from "effect/http";
 import { HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api";
 
 import { AuthMiddleware } from "../middleware/auth.ts";
@@ -21,7 +21,6 @@ import {
   Conflict,
   Forbidden,
   NotFound,
-  PayloadTooLarge,
   ServiceUnavailable,
   UnprocessableEntity,
 } from "./errors.ts";
@@ -29,6 +28,7 @@ import {
 const CreateSessionRequest = Schema.Struct({
   modalities: Schema.optionalKey(Schema.NonEmptyArray(Modality)),
   quality: Schema.optionalKey(QualityTier),
+  orientation: Schema.optionalKey(VideoOrientation),
   personaId: Schema.optionalKey(Schema.String),
   prompt: Schema.optionalKey(Schema.String),
   refImageAssetId: Schema.optionalKey(Schema.String),
@@ -49,11 +49,6 @@ const SessionConnectionInfo = Schema.Struct({
   tlsSupported: Schema.Boolean,
   token: Schema.NullOr(Schema.String),
   tokenExpiresAt: Schema.NullOr(Schema.String),
-});
-
-const SessionConnectionsMap = Schema.Struct({
-  voice: Schema.optionalKey(SessionConnectionInfo),
-  video: Schema.optionalKey(SessionConnectionInfo),
 });
 
 const SessionInitialConfig = Schema.Struct({
@@ -88,7 +83,6 @@ export const SessionDetailResponse = Schema.Struct({
   createdAt: Schema.String,
   updatedAt: Schema.String,
   connection: SessionConnectionInfo,
-  connections: SessionConnectionsMap,
   initialConfig: SessionInitialConfig,
 });
 export type SessionDetailResponse = typeof SessionDetailResponse.Type;
@@ -122,19 +116,6 @@ const HotSwapConfigRequest = Schema.Struct({
   video: Schema.optionalKey(Schema.NullOr(VideoStartConfig)),
   audio: Schema.optionalKey(Schema.NullOr(AudioStartConfig)),
 });
-
-const HotSwapAssetsMultipart = Schema.Struct({
-  prompt: Schema.optionalKey(Schema.String),
-  clear_ref_image: Schema.optionalKey(Schema.String),
-  ref_image: Schema.optionalKey(Multipart.SingleFileSchema),
-  ref_audio: Schema.optionalKey(Multipart.SingleFileSchema),
-}).pipe(
-  HttpApiSchema.asMultipartStream({
-    maxFileSize: "26 MiB",
-    maxTotalSize: "45 MiB",
-    maxParts: 8,
-  }),
-);
 
 export class SessionsGroup extends HttpApiGroup.make("sessions")
   .add(
@@ -186,22 +167,6 @@ export class SessionsGroup extends HttpApiGroup.make("sessions")
       payload: HotSwapConfigRequest,
       success: EngineConfigUpdateResponse,
       error: [BadRequest, Forbidden, NotFound, Conflict, UnprocessableEntity, BadGateway],
-    }),
-  )
-  .add(
-    HttpApiEndpoint.post("uploadAssets", "/:id/assets", {
-      params: { id: Schema.String },
-      payload: HotSwapAssetsMultipart,
-      success: EngineConfigUpdateResponse,
-      error: [
-        BadRequest,
-        Forbidden,
-        NotFound,
-        Conflict,
-        PayloadTooLarge,
-        UnprocessableEntity,
-        BadGateway,
-      ],
     }),
   )
   .add(
