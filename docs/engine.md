@@ -187,7 +187,7 @@ metamorph-engine
 | `ENGINE_VIDEO_COMPILE_MODE`                                     | `auto`                                         | xVAE `torch.compile` mode (`auto`/`default`/`reduce-overhead`/`max-autotune-no-cudagraphs`/`none`); `auto` reuses seeded cache if present, else `default` |
 | `ENGINE_VOICE_MODEL_DIR`                                        | `/models`                                      | Directory containing baked Seed-VC + pruned XLSR-L12 weights                                                                                              |
 | `ENGINE_VOICE_SAMPLE_RATE`                                      | `22050`                                        | Seed-VC sample rate                                                                                                                                       |
-| `ENGINE_VOICE_DIFFUSION_STEPS`                                  | `30`                                           | Seed-VC live Euler ODE steps                                                                                                                              |
+| `ENGINE_VOICE_DIFFUSION_STEPS`                                  | `20`                                           | Seed-VC live Euler ODE steps                                                                                                                              |
 | `ENGINE_VOICE_CFG_RATE` / `_VAD_THRESHOLD`                      | `0.7` / `0.5`                                  | Classifier-free guidance rate and Silero VAD speech probability threshold (`0.0` disables gating)                                                         |
 
 ## Commands

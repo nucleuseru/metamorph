@@ -44,11 +44,11 @@ logger = logging.getLogger("metamorph_engine.voice.seedvc")
 
 VOICE_BLOCK_TIME_S = 0.32
 VOICE_CROSSFADE_S = 0.08
-VOICE_EXTRA_CONTEXT_LEFT_S = 6.0
-VOICE_EXTRA_DIT_CONTEXT_LEFT_S = 3.0
+VOICE_EXTRA_CONTEXT_LEFT_S = 2.5
+VOICE_EXTRA_DIT_CONTEXT_LEFT_S = 0.5
 VOICE_EXTRA_CONTEXT_RIGHT_S = 0.12
 VOICE_WARMUP_DIFFUSION_STEPS = 2
-VOICE_MAX_PROMPT_LENGTH_S = 12.0
+VOICE_MAX_PROMPT_LENGTH_S = 4.0
 VOICE_DTYPE = "auto"
 VOICE_VAD_HANGOVER_S = 0.30
 VOICE_VAD_RELEASE_MARGIN = 0.15
@@ -338,6 +338,9 @@ class SeedVCVoiceSession(VoiceSession):
         self._pending_start_pts_us: int | None = None
         self._rms_in_ema: float | None = None
         self._rms_out_ema: float | None = None
+        self._infer_count = 0
+        self._infer_ms_sum = 0.0
+        self._infer_ms_max = 0.0
         self._resampler_16k: Any | None = (
             self._loaded.torchaudio.transforms.Resample(
                 orig_freq=self._sr,
@@ -411,6 +414,9 @@ class SeedVCVoiceSession(VoiceSession):
         self._sola_is_silent = True
         self._rms_in_ema = None
         self._rms_out_ema = None
+        self._infer_count = 0
+        self._infer_ms_sum = 0.0
+        self._infer_ms_max = 0.0
         self._fade_in_window = (
             torch.sin(
                 0.5 * np.pi * torch.linspace(0.0, 1.0, steps=self._sola_buffer_frame, device=device)
@@ -497,6 +503,7 @@ class SeedVCVoiceSession(VoiceSession):
                 self._input_wav_res[-fill_len:] = slice_16k
 
                 flags = FrameFlags.NONE
+                infer_t0: float | None = None
                 if self._config.passthrough or not self._pipeline.has_reference_audio:
                     infer_wav = self._input_wav[self._extra_frame :].clone()
                     if self._config.passthrough:
@@ -507,6 +514,7 @@ class SeedVCVoiceSession(VoiceSession):
                         infer_wav = None
                         flags |= FrameFlags.SILENCE
                     else:
+                        infer_t0 = time.perf_counter()
                         infer_wav = self._pipeline.infer_window(
                             input_wav_res=self._input_wav_res,
                             skip_head=self._skip_head,
@@ -557,6 +565,8 @@ class SeedVCVoiceSession(VoiceSession):
                     emitted_np = self._resample_outgoing(
                         emitted_tensor, self._config.output_sample_rate
                     )
+                    if infer_t0 is not None:
+                        self._record_infer_latency((time.perf_counter() - infer_t0) * 1000.0)
                     if (
                         not self._config.passthrough
                         and self._pipeline.has_reference_audio
@@ -595,6 +605,30 @@ class SeedVCVoiceSession(VoiceSession):
             pts_us=out_pts_us,
             flags=flags,
         )
+
+    def _record_infer_latency(self, infer_ms: float) -> None:
+        is_first = self._infer_count == 0
+        self._infer_count += 1
+        self._infer_ms_sum += infer_ms
+        if infer_ms > self._infer_ms_max:
+            self._infer_ms_max = infer_ms
+        if is_first or self._infer_count >= 15:
+            avg_ms = self._infer_ms_sum / float(self._infer_count)
+            max_ms = self._infer_ms_max
+            budget_ms = self._config.block_time_s * 1000.0
+            log_fn = logger.warning if max_ms > budget_ms else logger.info
+            log_fn(
+                "Voice block latency: avg=%.1fms max=%.1fms budget=%.0fms "
+                "(steps=%d, prompt_max=%.1fs)",
+                avg_ms,
+                max_ms,
+                budget_ms,
+                self._config.diffusion_steps,
+                VOICE_MAX_PROMPT_LENGTH_S,
+            )
+            self._infer_count = 0
+            self._infer_ms_sum = 0.0
+            self._infer_ms_max = 0.0
 
     def update_config(self, config: AudioSessionConfig) -> None:
         reinit = abs(config.block_time_s - self._config.block_time_s) > 1e-4
