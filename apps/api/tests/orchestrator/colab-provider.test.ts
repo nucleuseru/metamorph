@@ -495,6 +495,13 @@ describe("ColabProvider", () => {
     assert.match(script, /PYTHONUNBUFFERED/);
     assert.match(script, /def run_logged\(/);
     assert.match(script, /def tail_engine_log\(/);
+    assert.ok(
+      script.indexOf("tunnel_url = start_tunnel(cf_bin)") <
+        script.indexOf("repo_dir = clone_repo()"),
+      "Expected cloudflared tunnel to start before repo clone",
+    );
+    assert.match(script, /vendor\/seed-vc/);
+    assert.ok(!script.includes("JoyAI-Video-Edit"), "Voice mode should skip JoyAI submodule");
 
     const logs: Array<ColabLogEntry> = [];
     const targets: Array<{

@@ -114,3 +114,47 @@ def test_silero_vad_reset_clears_buffers_and_calls_reset_fn() -> None:
     vad.reset()
     assert resets == 1
     assert vad.is_speech_16k(np.zeros(0, dtype=np.float32)) is False
+
+
+def test_seedvc_record_infer_latency_aggregates_15_blocks(monkeypatch) -> None:
+    """_record_infer_latency logs on block #1 and every 15 blocks with distinct avg/max."""
+    import logging
+
+    from metamorph_engine.voice import seedvc
+    from metamorph_engine.voice.base import AudioSessionConfig
+
+    records: list[tuple[int, str]] = []
+
+    class _CaptureHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append((record.levelno, record.getMessage()))
+
+    handler = _CaptureHandler()
+    seedvc.logger.addHandler(handler)
+    monkeypatch.setattr(seedvc.logger, "level", logging.INFO)
+    try:
+        sess = object.__new__(seedvc.SeedVCVoiceSession)
+        sess._config = AudioSessionConfig(block_time_s=0.32, diffusion_steps=15)
+        sess._infer_count = 0
+        sess._infer_ms_sum = 0.0
+        sess._infer_ms_max = 0.0
+        sess._infer_logged_first = False
+
+        # Call #1 logs immediately
+        sess._record_infer_latency(100.0)
+        assert len(records) == 1
+        assert "avg=100.0ms max=100.0ms" in records[0][1]
+
+        # Calls #2..#15 accumulate silently (14 calls)
+        for i in range(14):
+            sess._record_infer_latency(200.0 + float(i * 10))
+        assert len(records) == 1
+
+        # Call #16 (15th sample since first log) logs aggregated avg and max
+        sess._record_infer_latency(400.0)
+        assert len(records) == 2
+        assert records[1][0] == logging.WARNING
+        # Samples: 200, 210, ..., 330 (sum=3710) + 400 = 4110 -> avg = 274.0, max = 400.0
+        assert "avg=274.0ms max=400.0ms budget=320ms (steps=15" in records[1][1]
+    finally:
+        seedvc.logger.removeHandler(handler)

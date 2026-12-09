@@ -341,6 +341,7 @@ class SeedVCVoiceSession(VoiceSession):
         self._infer_count = 0
         self._infer_ms_sum = 0.0
         self._infer_ms_max = 0.0
+        self._infer_logged_first = False
         self._resampler_16k: Any | None = (
             self._loaded.torchaudio.transforms.Resample(
                 orig_freq=self._sr,
@@ -417,6 +418,7 @@ class SeedVCVoiceSession(VoiceSession):
         self._infer_count = 0
         self._infer_ms_sum = 0.0
         self._infer_ms_max = 0.0
+        self._infer_logged_first = False
         self._fade_in_window = (
             torch.sin(
                 0.5 * np.pi * torch.linspace(0.0, 1.0, steps=self._sola_buffer_frame, device=device)
@@ -607,12 +609,12 @@ class SeedVCVoiceSession(VoiceSession):
         )
 
     def _record_infer_latency(self, infer_ms: float) -> None:
-        is_first = self._infer_count == 0
         self._infer_count += 1
         self._infer_ms_sum += infer_ms
         if infer_ms > self._infer_ms_max:
             self._infer_ms_max = infer_ms
-        if is_first or self._infer_count >= 15:
+        if not self._infer_logged_first or self._infer_count >= 15:
+            self._infer_logged_first = True
             avg_ms = self._infer_ms_sum / float(self._infer_count)
             max_ms = self._infer_ms_max
             budget_ms = self._config.block_time_s * 1000.0

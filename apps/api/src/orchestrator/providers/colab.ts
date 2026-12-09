@@ -303,11 +303,19 @@ def clone_repo() -> Path:
             env["GIT_ASKPASS"] = askpass_path
             env["GIT_TERMINAL_PROMPT"] = "0"
             env["METAMORPH_GIT_TOKEN"] = CFG["gitToken"]
-        cmd = ["git", "clone", "--depth", "1", "--recurse-submodules", "--shallow-submodules"]
+        cmd = ["git", "clone", "--depth", "1"]
+        if MODE != "voice":
+            cmd.extend(["--recurse-submodules", "--shallow-submodules"])
         if CFG["repoRef"]:
             cmd.extend(["--branch", CFG["repoRef"]])
         cmd.extend([CFG["repoUrl"], str(repo_dir)])
         run_logged("git clone", cmd, env=env)
+        if MODE == "voice":
+            run_logged(
+                "git submodule (seed-vc)",
+                ["git", "-C", str(repo_dir), "submodule", "update", "--init", "--depth", "1", "vendor/seed-vc"],
+                env=env,
+            )
     finally:
         if askpass_path and os.path.exists(askpass_path):
             os.remove(askpass_path)
@@ -373,9 +381,9 @@ def tail_engine_log(proc: subprocess.Popen) -> None:
 
 log(f"Colab bootstrap started (mode={MODE}, port={PORT})")
 cf_bin = ensure_cloudflared()
+tunnel_url = start_tunnel(cf_bin)
 repo_dir = clone_repo()
 run_setup(repo_dir)
-tunnel_url = start_tunnel(cf_bin)
 engine_proc = start_engine()
 print(f"METAMORPH_TUNNEL_URL={tunnel_url}", flush=True)
 tail_engine_log(engine_proc)

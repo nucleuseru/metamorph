@@ -13,6 +13,7 @@ VOICE_MODELS_UPLOAD_URL="${ENGINE_VOICE_MODELS_UPLOAD_URL:-}"
 JWKS_URL=""
 PORT="8000"
 START_ENGINE=0
+VERIFY=0
 
 usage() {
   cat <<EOF
@@ -33,6 +34,7 @@ Options:
   --voice-models-upload-url <url>  Presigned S3 PUT URL to cache pruned voice-models.tar.gz
   --jwks-url <url>                 Optional apps/api JWKS URL for ENGINE_JWT_JWKS_URL
   --port <port>                    HTTP/WS bind port (default: 8000)
+  --verify                         Verify Python imports after install
   --start                          Launch metamorph-engine after setup
   -h, --help                       Show this help
 EOF
@@ -50,6 +52,7 @@ while [[ $# -gt 0 ]]; do
     --voice-models-upload-url) VOICE_MODELS_UPLOAD_URL="${2:?}"; shift 2 ;;
     --jwks-url) JWKS_URL="${2:?}"; shift 2 ;;
     --port) PORT="${2:?}"; shift 2 ;;
+    --verify) VERIFY=1; shift ;;
     --start) START_ENGINE=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -78,6 +81,7 @@ CC_MAJ="${BASH_REMATCH[1]}"; CC_MIN="${BASH_REMATCH[2]}"
 if (( CC_MAJ >= 9 )); then CUDA_ARCH="${CC_MAJ}${CC_MIN}a"; else CUDA_ARCH="${CC_MAJ}${CC_MIN}"; fi
 IS_GEFORCE=0; [[ "${GPU_NAME,,}" == *"geforce"* ]] && IS_GEFORCE=1
 ENGINE_DTYPE="bfloat16"; [[ "$MODE" == "voice" && "$CC_MAJ" -lt 8 ]] && ENGINE_DTYPE="float16"
+ENGINE_VOICE_DIFFUSION_STEPS="20"; [[ "$CC_MAJ" -lt 8 ]] && ENGINE_VOICE_DIFFUSION_STEPS="15"
 
 log_step "GPU: ${GPU_NAME} (sm_${CUDA_ARCH}, VRAM: ${VRAM_MIB} MiB, driver CUDA: ${DRIVER_CUDA:-unknown})"
 
@@ -97,19 +101,47 @@ fi
 
 export PATH="$HOME/.local/bin:$PATH"
 export UV_LINK_MODE=copy
+unset UV_SYSTEM_PYTHON
 if ! command -v uv >/dev/null 2>&1; then
   log_step "Installing uv..."
   curl -LsSf https://astral.sh/uv/install.sh | sh
 fi
 
+SYS_PYTHON="$(command -v python3 || true)"
+USE_SYSTEM_TORCH=0
+if [[ "$MODE" == "voice" && -n "$SYS_PYTHON" ]]; then
+  if "$SYS_PYTHON" -c "import sys, torch, torchaudio; assert sys.version_info >= (3, 12) and torch.cuda.is_available()" >/dev/null 2>&1; then
+    USE_SYSTEM_TORCH=1
+  fi
+fi
+
 if [[ ! -x "${VENV_DIR}/bin/python" ]]; then
-  log_step "Creating Python 3.12 venv at ${VENV_DIR}..."
-  uv python install 3.12
-  uv venv "$VENV_DIR" --python 3.12
+  if [[ "$USE_SYSTEM_TORCH" -eq 1 ]]; then
+    log_step "Creating Python venv inheriting system PyTorch at ${VENV_DIR}..."
+    uv venv "$VENV_DIR" --python "$SYS_PYTHON" --system-site-packages
+  else
+    log_step "Creating Python 3.12 venv at ${VENV_DIR}..."
+    uv python install 3.12
+    uv venv "$VENV_DIR" --python 3.12
+  fi
 fi
 PYTHON_BIN="${VENV_DIR}/bin/python"
 mkdir -p "$CACHE_DIR"
 BUILD_JOBS="${MAX_JOBS:-$(( $(nproc) > 8 ? 8 : $(nproc) ))}"
+
+VOICE_MODEL_DIR="${CACHE_DIR}/voice-models"
+mkdir -p "$VOICE_MODEL_DIR"
+voice_models_ready() {
+  [[ -f "${VOICE_MODEL_DIR}/DiT_uvit_tat_xlsr_ema.pth" && -f "${VOICE_MODEL_DIR}/hift.pt" && -f "${VOICE_MODEL_DIR}/facebook__wav2vec2-xls-r-300m-l12-fp16/model.safetensors" ]]
+}
+VOICE_DL_PID=""
+if voice_models_ready; then
+  log_step "Voice models already cached at ${VOICE_MODEL_DIR}"
+elif [[ -n "$VOICE_MODELS_URL" ]]; then
+  log_step "Downloading pruned voice models from S3 (background)..."
+  (curl -fsSL "$VOICE_MODELS_URL" | tar -xzf - -C "$VOICE_MODEL_DIR") &
+  VOICE_DL_PID=$!
+fi
 
 require_nvcc_128() {
   if ! command -v nvcc >/dev/null 2>&1; then
@@ -122,12 +154,19 @@ require_nvcc_128() {
 }
 
 if [[ "$MODE" == "voice" ]]; then
-  log_step "Installing voice stack (${CUDA_TAG})..."
-  uv pip install --python "$PYTHON_BIN" \
-    --extra-index-url "https://download.pytorch.org/whl/${CUDA_TAG}" --index-strategy unsafe-best-match \
-    "torch==2.9.1+${CUDA_TAG}" "torchaudio==2.9.1+${CUDA_TAG}" \
-    "einops==0.8.2" "huggingface-hub>=0.28.1,<1.0" "munch==4.0.0" "pyyaml>=6.0.2" "scipy>=1.13.0" "silero-vad>=5.1.2" "transformers==4.46.3" \
-    --editable "${REPO_ROOT}/apps/engine-py"
+  if [[ "$USE_SYSTEM_TORCH" -eq 1 ]]; then
+    log_step "Installing lightweight voice packages (reusing system PyTorch)..."
+    uv pip install --python "$PYTHON_BIN" \
+      "einops==0.8.2" "huggingface-hub>=0.28.1,<1.0" "munch==4.0.0" "pyyaml>=6.0.2" "scipy>=1.13.0" "silero-vad>=5.1.2" "transformers==4.46.3" \
+      --editable "${REPO_ROOT}/apps/engine-py"
+  else
+    log_step "Installing voice stack (${CUDA_TAG})..."
+    uv pip install --python "$PYTHON_BIN" \
+      --extra-index-url "https://download.pytorch.org/whl/${CUDA_TAG}" --index-strategy unsafe-best-match \
+      "torch==2.9.1+${CUDA_TAG}" "torchaudio==2.9.1+${CUDA_TAG}" \
+      "einops==0.8.2" "huggingface-hub>=0.28.1,<1.0" "munch==4.0.0" "pyyaml>=6.0.2" "scipy>=1.13.0" "silero-vad>=5.1.2" "transformers==4.46.3" \
+      --editable "${REPO_ROOT}/apps/engine-py"
+  fi
 else
   if ! command -v zstd >/dev/null 2>&1 || ! command -v g++ >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1; then
     APT=(apt-get); [[ "$EUID" -ne 0 ]] && command -v sudo >/dev/null 2>&1 && APT=(sudo -n apt-get)
@@ -186,17 +225,11 @@ else
   fi
 fi
 
-VOICE_MODEL_DIR="${CACHE_DIR}/voice-models"
-mkdir -p "$VOICE_MODEL_DIR"
-voice_models_ready() {
-  [[ -f "${VOICE_MODEL_DIR}/DiT_uvit_tat_xlsr_ema.pth" && -f "${VOICE_MODEL_DIR}/hift.pt" && -f "${VOICE_MODEL_DIR}/facebook__wav2vec2-xls-r-300m-l12-fp16/model.safetensors" ]]
-}
-if voice_models_ready; then
-  log_step "Voice models already cached at ${VOICE_MODEL_DIR}"
-elif [[ -n "$VOICE_MODELS_URL" ]]; then
-  log_step "Downloading pruned voice models from S3..."
-  if curl -fsSL "$VOICE_MODELS_URL" | tar -xzf - -C "$VOICE_MODEL_DIR"; then
+if [[ -n "${VOICE_DL_PID:-}" ]]; then
+  if wait "$VOICE_DL_PID"; then
     log_step "Voice models downloaded from S3 cache"
+  else
+    log_step "S3 voice models download failed; will prepare locally"
   fi
 fi
 if ! voice_models_ready; then
@@ -219,11 +252,12 @@ if [[ "$MODE" == "full" ]]; then
   mkdir -p "$VIDEO_MODEL_DIR" "${CACHE_DIR}/compile-cache-sm${CUDA_ARCH}"
 fi
 
-log_step "Verifying Python imports..."
-if [[ "$MODE" == "voice" ]]; then
-  "$PYTHON_BIN" -c "import torch, torchaudio, transformers, metamorph_engine; print('voice runtime ok:', torch.__version__, 'cuda:', torch.cuda.is_available())"
-else
-  "$PYTHON_BIN" - "$IS_GEFORCE" <<'PY'
+if [[ "$VERIFY" -eq 1 ]]; then
+  log_step "Verifying Python imports..."
+  if [[ "$MODE" == "voice" ]]; then
+    "$PYTHON_BIN" -c "import torch, torchaudio, transformers, metamorph_engine; print('voice runtime ok:', torch.__version__, 'cuda:', torch.cuda.is_available())"
+  else
+    "$PYTHON_BIN" - "$IS_GEFORCE" <<'PY'
 import importlib.util, sys, torch, torchvision, torchaudio, transformers, diffusers, av, cv2, numpy, PIL, metamorph_engine, joyomni_ops
 assert numpy.__version__ == "2.2.6" and PIL.__version__ == "12.2.0"
 assert importlib.util.find_spec("PyNvVideoCodec") is not None
@@ -231,6 +265,7 @@ if sys.argv[1] == "1":
     import sageattention  # noqa: F401
 print("full runtime ok:", torch.__version__, "fp8:", joyomni_ops.has_fp8())
 PY
+  fi
 fi
 
 ENV_FILE="${VENV_DIR}/engine-${MODE}.env"
@@ -238,7 +273,7 @@ ENV_FILE="${VENV_DIR}/engine-${MODE}.env"
   printf 'export PATH=%q:"$PATH"\n' "${VENV_DIR}/bin"
   printf 'export ENGINE_HOST=%q\nexport ENGINE_PORT=%q\n' "0.0.0.0" "$PORT"
   printf 'export ENGINE_ENABLE_VOICE=%q\nexport ENGINE_ENABLE_VIDEO=%q\n' "true" "$([[ "$MODE" == "full" ]] && echo "true" || echo "false")"
-  printf 'export ENGINE_DTYPE=%q\nexport ENGINE_VENDOR_DIR=%q\nexport ENGINE_VOICE_MODEL_DIR=%q\n' "$ENGINE_DTYPE" "${REPO_ROOT}/vendor" "$VOICE_MODEL_DIR"
+  printf 'export ENGINE_DTYPE=%q\nexport ENGINE_VOICE_DIFFUSION_STEPS=%q\nexport ENGINE_VENDOR_DIR=%q\nexport ENGINE_VOICE_MODEL_DIR=%q\n' "$ENGINE_DTYPE" "$ENGINE_VOICE_DIFFUSION_STEPS" "${REPO_ROOT}/vendor" "$VOICE_MODEL_DIR"
   printf 'export ENGINE_STARTUP_IDLE_TIMEOUT_S=%q\nexport ENGINE_DISCONNECT_TIMEOUT_S=%q\n' "3600" "3600"
   [[ -n "$JWKS_URL" ]] && printf 'export ENGINE_JWT_JWKS_URL=%q\n' "$JWKS_URL"
   [[ -n "${HF_TOKEN:-}" ]] && printf 'export HF_TOKEN=%q\n' "$HF_TOKEN"
