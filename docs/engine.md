@@ -2,7 +2,7 @@
 
 Metamorph's Python GPU inference server (`metamorph-engine`) unifies real-time voice cloning and video editing in a single FastAPI + WebSocket app (`apps/engine-py`):
 
-- **Voice (`voice/`)**: Real-time voice cloning (`vendor/seed-vc` v1 real-time model + SOLA crossfade + RMS VAD; zero imports from `video/`)
+- **Voice (`voice/`)**: Real-time voice cloning (`vendor/seed-vc` v1 real-time model + SOLA crossfade + Silero VAD; zero imports from `video/`)
 - **Video (`video/`)**: Full-body swap & RV2V / V2V video editing (`vendor/JoyAI-Video-Edit` streaming DiT + xVAE pipeline, codecs, compile cache; zero imports from `voice/`)
 - **Session (`session/`)**: Unified stream workers, latency telemetry, asset loading, and lazy modality pipeline management
 - **Server & Protocol (`server/`)**: Wire protocol (`!BBHIQ`), FastAPI HTTP/WS routes (`server/routes/`), EdDSA JWKS JWT auth, and lifecycle/webhooks (client A/V sync in `apps/web` handles cross-track A/V sync)
@@ -188,7 +188,7 @@ metamorph-engine
 | `ENGINE_VOICE_MODEL_DIR`                                        | `/models`                                      | Directory containing baked Seed-VC + pruned XLSR-L12 weights                                                                                              |
 | `ENGINE_VOICE_SAMPLE_RATE`                                      | `22050`                                        | Seed-VC sample rate                                                                                                                                       |
 | `ENGINE_VOICE_DIFFUSION_STEPS`                                  | `30`                                           | Seed-VC live Euler ODE steps                                                                                                                              |
-| `ENGINE_VOICE_CFG_RATE` / `_VAD_THRESHOLD_DB`                   | `0.7` / `-38.0`                                | Classifier-free guidance rate and RMS VAD threshold (dBFS)                                                                                                |
+| `ENGINE_VOICE_CFG_RATE` / `_VAD_THRESHOLD`                      | `0.7` / `0.5`                                  | Classifier-free guidance rate and Silero VAD speech probability threshold (`0.0` disables gating)                                                         |
 
 ## Commands
 

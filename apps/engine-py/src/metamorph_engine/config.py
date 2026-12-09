@@ -87,7 +87,7 @@ class EngineSettings(BaseSettings):
     voice_sample_rate: int = Field(default=22050, ge=8000, le=96000)
     voice_diffusion_steps: int = Field(default=30, ge=1, le=50)
     voice_cfg_rate: float = Field(default=0.7, ge=0.0, le=2.0)
-    voice_vad_threshold_db: float = Field(default=-38.0, ge=-90.0, le=0.0)
+    voice_vad_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
     voice_model_dir: str = "/models"
 
     # Video pipeline (JoyAI-Video-Edit RV2V/V2V)

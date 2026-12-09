@@ -21,7 +21,7 @@ class AudioSessionConfig:
     diffusion_steps: int = 30
     cfg_rate: float = 0.7
     block_time_s: float = 0.32
-    vad_threshold_db: float = -38.0
+    vad_threshold: float = 0.5
     passthrough: bool = False
 
 

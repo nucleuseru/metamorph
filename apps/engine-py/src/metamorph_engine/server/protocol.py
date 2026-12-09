@@ -164,7 +164,7 @@ class AudioStartConfig(BaseModel):
     diffusion_steps: int | None = Field(default=None, ge=1, le=50)
     cfg_rate: float | None = Field(default=None, ge=0.0, le=2.0)
     block_time_s: float | None = Field(default=None, gt=0.02, le=2.0)
-    vad_threshold_db: float | None = Field(default=None, ge=-90.0, le=0.0)
+    vad_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     passthrough: bool = False
 
 

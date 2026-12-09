@@ -43,6 +43,7 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
         munch==4.0.0 \
         pyyaml>=6.0.2 \
         scipy>=1.13.0 \
+        "silero-vad>=5.1.2" \
         transformers==4.46.3
 
 # 2) Bake pruned XLSR-L12 + stripped FP16 Seed-VC DiT (with FP32 HiFT) into /models
@@ -75,7 +76,7 @@ RUN --mount=type=bind,source=pyproject.toml,target=/app/pyproject.toml \
     && find /app/.venv/lib/python3.12/site-packages -type f -name '*.a' -delete \
     && find /app/.venv/lib/python3.12/site-packages -type d -name '__pycache__' -prune -exec rm -rf {} + \
     && find /app/.venv/lib/python3.12/site-packages -type f -name '*.pyc' -delete \
-    && python -c "import torch, torchaudio"
+    && python -c "import torch, torchaudio, silero_vad"
 
 # ==============================================================================
 # Stage 1b: Voice-only GPU runtime image (Seed-VC on python:3.12-slim + cu128 wheels)
@@ -182,6 +183,7 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
         PyNvVideoCodec>=2.0.0 \
         pyyaml>=6.0.2 \
         scipy>=1.13.0 \
+        "silero-vad>=5.1.2" \
         ninja==1.13.0 \
         packaging \
         "setuptools<82" \
@@ -249,7 +251,7 @@ RUN --mount=type=bind,source=pyproject.toml,target=/app/pyproject.toml \
     && find /app/.venv/lib/python3.12/site-packages /opt/uv-python -type d -name '__pycache__' -prune -exec rm -rf {} + \
     && find /app/.venv/lib/python3.12/site-packages /opt/uv-python -type f -name '*.pyc' -delete \
     && python -c "import os, shutil; from huggingface_hub import hf_hub_download; os.makedirs('/models', exist_ok=True); src = hf_hub_download(repo_id='Phips/2xNomosUni_span_multijpg', filename='2xNomosUni_span_multijpg.safetensors'); shutil.copyfile(src, '/models/span_x2.safetensors')" \
-    && python -c "import torch, torchvision, torchaudio, joyomni_ops"
+    && python -c "import torch, torchvision, torchaudio, joyomni_ops, silero_vad"
 
 # ==============================================================================
 # Stage 2b: Final full GPU runtime image (JoyAI-Video-Edit + Seed-VC on ubuntu:22.04)

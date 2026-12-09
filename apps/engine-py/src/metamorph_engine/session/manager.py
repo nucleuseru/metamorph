@@ -248,7 +248,7 @@ class EngineSessionManager:
             output_sample_rate=self._settings.voice_sample_rate,
             diffusion_steps=self._settings.voice_diffusion_steps,
             cfg_rate=self._settings.voice_cfg_rate,
-            vad_threshold_db=self._settings.voice_vad_threshold_db,
+            vad_threshold=self._settings.voice_vad_threshold,
         )
         merged: dict[str, Any] = dict(self._staged_audio_updates)
         if override is not None:

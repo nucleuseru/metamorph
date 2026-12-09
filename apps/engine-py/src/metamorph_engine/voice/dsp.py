@@ -1,9 +1,11 @@
-"""Streaming audio DSP helpers: PCM coding, resampling, peak limiting, and VAD."""
+"""Streaming audio DSP helpers: PCM coding, resampling, peak limiting, and Silero VAD."""
 
 from __future__ import annotations
 
 import importlib
 import math
+from collections import deque
+from collections.abc import Callable
 
 import numpy as np
 
@@ -135,91 +137,122 @@ def prepare_reference_audio(
     return np.clip(arr, -1.0, 1.0).astype(np.float32, copy=False)
 
 
-class RmsHangoverVad:
-    """Sub-frame peak RMS energy VAD with adaptive noise floor and hangover smoothing."""
+SILERO_SAMPLE_RATE = 16000
+SILERO_FRAME_SAMPLES = 512
+
+
+class SileroStreamingVad:
+    """Streaming Silero VAD with lookahead-aligned probability window and hysteresis."""
 
     def __init__(
         self,
-        threshold_db: float = -38.0,
-        hangover_s: float = 0.25,
         *,
-        subframe_ms: float = 20.0,
-        adaptive_noise_floor: bool = False,
-        noise_margin_db: float = 14.0,
-        max_noise_floor_db: float = -30.0,
+        frame_scorer: Callable[[np.ndarray], float],
+        reset_fn: Callable[[], None] | None = None,
+        threshold: float = 0.5,
+        release_margin: float = 0.15,
+        hangover_s: float = 0.30,
+        window_s: float = 0.54,
     ) -> None:
-        self._threshold_db = threshold_db
-        self._hangover_s = hangover_s
-        self._subframe_ms = subframe_ms
-        self._adaptive_noise_floor = adaptive_noise_floor
-        self._noise_margin_db = noise_margin_db
-        self._max_noise_floor_db = max_noise_floor_db
+        self._frame_scorer = frame_scorer
+        self._reset_fn = reset_fn
+        self._threshold = max(0.0, min(1.0, float(threshold)))
+        self._release_margin = max(0.0, float(release_margin))
+        self._hangover_s = max(0.0, float(hangover_s))
+        self._window_frames = self._calc_window_frames(window_s)
+        self._fifo = np.zeros(0, dtype=np.float32)
+        self._probs: deque[float] = deque(maxlen=self._window_frames)
+        self._active = False
         self._remaining_hangover_s = 0.0
-        self._noise_floor_db: float | None = None
 
-    @property
-    def noise_floor_db(self) -> float | None:
-        """Return estimated background noise floor in dBFS, if measured."""
-        return self._noise_floor_db
+    @staticmethod
+    def _calc_window_frames(window_s: float) -> int:
+        return max(
+            1, math.ceil(max(0.0, float(window_s)) * SILERO_SAMPLE_RATE / SILERO_FRAME_SAMPLES)
+        )
 
-    def update_threshold(self, threshold_db: float) -> None:
-        """Update base energy threshold dynamically."""
-        self._threshold_db = threshold_db
+    @classmethod
+    def from_torch(
+        cls,
+        *,
+        threshold: float = 0.5,
+        release_margin: float = 0.15,
+        hangover_s: float = 0.30,
+        window_s: float = 0.54,
+    ) -> SileroStreamingVad:
+        """Load an isolated CPU PyTorch JIT Silero VAD model for a single voice session."""
+        torch = importlib.import_module("torch")
+        silero_vad = importlib.import_module("silero_vad")
+        model = silero_vad.load_silero_vad(onnx=False)
 
-    def is_speech(self, samples: np.ndarray, sample_rate: int) -> bool:
-        """Return True if any sub-frame exceeds threshold or within hangover tail."""
-        if samples.size == 0 or sample_rate <= 0:
+        def _score(frame_512: np.ndarray) -> float:
+            with torch.inference_mode():
+                tensor = torch.from_numpy(np.ascontiguousarray(frame_512, dtype=np.float32))
+                return float(model(tensor, SILERO_SAMPLE_RATE).item())
+
+        return cls(
+            frame_scorer=_score,
+            reset_fn=model.reset_states,
+            threshold=threshold,
+            release_margin=release_margin,
+            hangover_s=hangover_s,
+            window_s=window_s,
+        )
+
+    def update_threshold(self, threshold: float) -> None:
+        """Update speech activation threshold dynamically (0.0 disables gating)."""
+        self._threshold = max(0.0, min(1.0, float(threshold)))
+
+    def update_window(self, window_s: float) -> None:
+        """Resize the rolling probability window while preserving recent frame scores."""
+        new_frames = self._calc_window_frames(window_s)
+        if new_frames != self._window_frames:
+            self._window_frames = new_frames
+            self._probs = deque(self._probs, maxlen=new_frames)
+
+    def reset(self) -> None:
+        """Clear buffered audio, probability history, hangover state, and RNN state."""
+        self._fifo = np.zeros(0, dtype=np.float32)
+        self._probs.clear()
+        self._active = False
+        self._remaining_hangover_s = 0.0
+        if self._reset_fn is not None:
+            self._reset_fn()
+
+    def is_speech_16k(self, samples_16k: np.ndarray) -> bool:
+        """Process 16 kHz mono float32 audio and return True if speech is active."""
+        if self._threshold <= 0.0:
+            return True
+        if samples_16k.size == 0:
+            return self._active
+
+        arr = np.asarray(samples_16k, dtype=np.float32).reshape(-1)
+        self._fifo = np.concatenate([self._fifo, arr]) if self._fifo.size > 0 else arr.copy()
+
+        while self._fifo.shape[0] >= SILERO_FRAME_SAMPLES:
+            frame = self._fifo[:SILERO_FRAME_SAMPLES]
+            self._fifo = self._fifo[SILERO_FRAME_SAMPLES:]
+            prob = float(self._frame_scorer(frame))
+            self._probs.append(prob)
+
+        block_s = arr.shape[0] / float(SILERO_SAMPLE_RATE)
+        window_peak = max(self._probs) if self._probs else 0.0
+        release_thresh = max(0.0, self._threshold - self._release_margin)
+
+        if not self._active:
+            if window_peak >= self._threshold:
+                self._active = True
+                self._remaining_hangover_s = self._hangover_s
+                return True
             return False
 
-        arr = np.asarray(samples, dtype=np.float32)
-        filtered = arr - float(np.mean(arr))
-        frame_len = max(1, round(sample_rate * self._subframe_ms / 1000.0))
-        n_full = filtered.shape[0] // frame_len
-        subframe_rms: list[float] = []
-        if n_full > 0:
-            frames = filtered[: n_full * frame_len].reshape(n_full, frame_len)
-            rms_arr = np.sqrt(np.mean(np.square(frames, dtype=np.float32), axis=1))
-            subframe_rms.extend(float(v) for v in rms_arr)
-        rem = filtered[n_full * frame_len :]
-        if rem.size > 0:
-            subframe_rms.append(float(np.sqrt(np.mean(np.square(rem, dtype=np.float32)))))
-
-        peak_rms = max(subframe_rms)
-        floor_rms = min(subframe_rms)
-        peak_db = 20.0 * float(np.log10(max(peak_rms, 1e-7)))
-        floor_db = 20.0 * float(np.log10(max(floor_rms, 1e-7)))
-
-        effective_threshold = self._threshold_db
-        if (
-            self._adaptive_noise_floor
-            and self._threshold_db > -85.0
-            and self._noise_floor_db is not None
-        ):
-            capped_floor = min(self._max_noise_floor_db, self._noise_floor_db)
-            effective_threshold = max(self._threshold_db, capped_floor + self._noise_margin_db)
-
-        chunk_s = samples.shape[0] / float(sample_rate)
-        stationary_hum = (peak_db - floor_db) <= 3.0 and floor_db <= self._max_noise_floor_db
-        if (
-            self._adaptive_noise_floor
-            and floor_db > -120.0
-            and (peak_db < effective_threshold or stationary_hum)
-        ):
-            if self._noise_floor_db is None:
-                self._noise_floor_db = floor_db
-            else:
-                alpha = 0.2 if floor_db < self._noise_floor_db else 0.1
-                self._noise_floor_db = (1.0 - alpha) * self._noise_floor_db + alpha * floor_db
-            if self._threshold_db > -85.0:
-                capped_floor = min(self._max_noise_floor_db, self._noise_floor_db)
-                effective_threshold = max(self._threshold_db, capped_floor + self._noise_margin_db)
-
-        if peak_db >= effective_threshold:
+        if window_peak >= release_thresh:
             self._remaining_hangover_s = self._hangover_s
             return True
 
-        if self._remaining_hangover_s >= 0.5 * chunk_s and self._remaining_hangover_s > 0.0:
-            self._remaining_hangover_s = max(0.0, self._remaining_hangover_s - chunk_s)
+        self._remaining_hangover_s = max(0.0, self._remaining_hangover_s - block_s)
+        if self._remaining_hangover_s > 0.0:
             return True
-        self._remaining_hangover_s = 0.0
+
+        self._active = False
         return False

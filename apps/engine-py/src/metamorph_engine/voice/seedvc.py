@@ -33,7 +33,7 @@ from metamorph_engine.voice.base import (
     VoiceSession,
 )
 from metamorph_engine.voice.dsp import (
-    RmsHangoverVad,
+    SileroStreamingVad,
     encode_pcm_bytes,
     prepare_reference_audio,
     resample_audio_hq,
@@ -50,9 +50,8 @@ VOICE_EXTRA_CONTEXT_RIGHT_S = 0.12
 VOICE_WARMUP_DIFFUSION_STEPS = 2
 VOICE_MAX_PROMPT_LENGTH_S = 12.0
 VOICE_DTYPE = "auto"
-VOICE_VAD_HANGOVER_S = 0.25
-VOICE_VAD_ADAPTIVE_NOISE_FLOOR = True
-VOICE_VAD_NOISE_MARGIN_DB = 14.0
+VOICE_VAD_HANGOVER_S = 0.30
+VOICE_VAD_RELEASE_MARGIN = 0.15
 VOICE_HIFT_LEFT_CONTEXT_S = 0.25
 
 
@@ -334,13 +333,6 @@ class SeedVCVoiceSession(VoiceSession):
         self._sr = self._loaded.sr
         self._zc = self._sr // 50  # 20ms frame hop at 50Hz semantic rate
 
-        self._vad = RmsHangoverVad(
-            threshold_db=config.vad_threshold_db,
-            hangover_s=VOICE_VAD_HANGOVER_S,
-            adaptive_noise_floor=VOICE_VAD_ADAPTIVE_NOISE_FLOOR,
-            noise_margin_db=VOICE_VAD_NOISE_MARGIN_DB,
-        )
-
         self._out_seq = 0
         self._pending_in = np.zeros(0, dtype=np.float32)
         self._pending_start_pts_us: int | None = None
@@ -357,6 +349,12 @@ class SeedVCVoiceSession(VoiceSession):
         )
 
         self._init_buffers()
+        self._vad = SileroStreamingVad.from_torch(
+            threshold=config.vad_threshold,
+            release_margin=VOICE_VAD_RELEASE_MARGIN,
+            hangover_s=VOICE_VAD_HANGOVER_S,
+            window_s=self._config.block_time_s + self._lookahead_us / 1_000_000.0,
+        )
 
     def _init_buffers(self) -> None:
         torch = self._torch
@@ -420,6 +418,9 @@ class SeedVCVoiceSession(VoiceSession):
             ** 2
         )
         self._fade_out_window = 1.0 - self._fade_in_window
+        if hasattr(self, "_vad"):
+            self._vad.update_window(self._config.block_time_s + self._lookahead_us / 1_000_000.0)
+            self._vad.reset()
 
     def _resample_incoming(self, samples: np.ndarray, input_sr: int) -> np.ndarray:
         if input_sr == self._sr or samples.size == 0:
@@ -431,9 +432,6 @@ class SeedVCVoiceSession(VoiceSession):
         if output_sr == self._sr or audio.size == 0:
             return audio
         return resample_audio_hq(audio, self._sr, output_sr)
-
-    def _check_speech(self, block_model_sr: np.ndarray) -> bool:
-        return self._vad.is_speech(block_model_sr, self._sr)
 
     def push_audio(self, chunk: AudioChunkIn) -> list[AudioChunkOut]:
         samples = self._resample_incoming(chunk.samples, chunk.sample_rate)
@@ -469,7 +467,6 @@ class SeedVCVoiceSession(VoiceSession):
         device = self._loaded.device
 
         out_pts_us = max(0, block_pts_us - self._lookahead_us)
-        speech_active = self._check_speech(block)
 
         with (
             self._pipeline.infer_lock,
@@ -504,20 +501,22 @@ class SeedVCVoiceSession(VoiceSession):
                     infer_wav = self._input_wav[self._extra_frame :].clone()
                     if self._config.passthrough:
                         flags |= FrameFlags.PASSTHROUGH
-                elif not speech_active:
-                    infer_wav = None
-                    flags |= FrameFlags.SILENCE
                 else:
-                    infer_wav = self._pipeline.infer_window(
-                        input_wav_res=self._input_wav_res,
-                        skip_head=self._skip_head,
-                        skip_tail=self._skip_tail,
-                        return_length=self._return_length,
-                        diffusion_steps=self._config.diffusion_steps,
-                        cfg_rate=self._config.cfg_rate,
-                        ce_dit_diff_s=self._ce_dit_diff_s,
-                    )
-                    flags |= FrameFlags.SPEECH_ACTIVE
+                    new_16k = self._input_wav_res[-block_16k:].detach().cpu().numpy()
+                    if not self._vad.is_speech_16k(new_16k):
+                        infer_wav = None
+                        flags |= FrameFlags.SILENCE
+                    else:
+                        infer_wav = self._pipeline.infer_window(
+                            input_wav_res=self._input_wav_res,
+                            skip_head=self._skip_head,
+                            skip_tail=self._skip_tail,
+                            return_length=self._return_length,
+                            diffusion_steps=self._config.diffusion_steps,
+                            cfg_rate=self._config.cfg_rate,
+                            ce_dit_diff_s=self._ce_dit_diff_s,
+                        )
+                        flags |= FrameFlags.SPEECH_ACTIVE
 
                 is_silent = bool(flags & FrameFlags.SILENCE)
                 if is_silent and self._sola_is_silent:
@@ -563,18 +562,23 @@ class SeedVCVoiceSession(VoiceSession):
                         and self._pipeline.has_reference_audio
                         and emitted_np.size > 0
                     ):
-                        in_rms = float(np.sqrt(np.mean(np.square(block, dtype=np.float32))))
-                        out_rms = float(np.sqrt(np.mean(np.square(emitted_np, dtype=np.float32))))
-                        if out_rms > 1e-5:
-                            if self._rms_in_ema is None or self._rms_out_ema is None:
-                                self._rms_in_ema = in_rms
-                                self._rms_out_ema = out_rms
-                            else:
-                                alpha = 0.25
-                                self._rms_in_ema = (1.0 - alpha) * self._rms_in_ema + alpha * in_rms
-                                self._rms_out_ema = (
-                                    1.0 - alpha
-                                ) * self._rms_out_ema + alpha * out_rms
+                        if not is_silent:
+                            in_rms = float(np.sqrt(np.mean(np.square(block, dtype=np.float32))))
+                            out_rms = float(
+                                np.sqrt(np.mean(np.square(emitted_np, dtype=np.float32)))
+                            )
+                            if in_rms > 1e-4 and out_rms > 1e-5:
+                                if self._rms_in_ema is None or self._rms_out_ema is None:
+                                    self._rms_in_ema = in_rms
+                                    self._rms_out_ema = out_rms
+                                else:
+                                    alpha = 0.25
+                                    self._rms_in_ema = (
+                                        1.0 - alpha
+                                    ) * self._rms_in_ema + alpha * in_rms
+                                    self._rms_out_ema = (
+                                        1.0 - alpha
+                                    ) * self._rms_out_ema + alpha * out_rms
                         if self._rms_in_ema is not None and self._rms_out_ema is not None:
                             gain = float(
                                 np.clip(self._rms_in_ema / max(self._rms_out_ema, 1e-5), 0.1, 1.5)
@@ -595,7 +599,7 @@ class SeedVCVoiceSession(VoiceSession):
     def update_config(self, config: AudioSessionConfig) -> None:
         reinit = abs(config.block_time_s - self._config.block_time_s) > 1e-4
         self._config = config
-        self._vad.update_threshold(config.vad_threshold_db)
+        self._vad.update_threshold(config.vad_threshold)
         if reinit:
             self._init_buffers()
 
@@ -604,6 +608,7 @@ class SeedVCVoiceSession(VoiceSession):
 
     def close(self) -> None:
         self._pending_in = np.zeros(0, dtype=np.float32)
+        self._vad.reset()
 
 
 class SeedVCVoicePipeline(VoicePipeline):
@@ -863,7 +868,7 @@ class SeedVCVoicePipeline(VoicePipeline):
                     diffusion_steps=warmup_steps,
                     cfg_rate=self.settings.voice_cfg_rate,
                     block_time_s=VOICE_BLOCK_TIME_S,
-                    vad_threshold_db=-90.0,
+                    vad_threshold=0.0,
                 )
             )
             zc = sr // 50

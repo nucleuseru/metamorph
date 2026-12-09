@@ -17,7 +17,6 @@ from metamorph_engine.voice.base import (
     VoiceSession,
 )
 from metamorph_engine.voice.dsp import (
-    RmsHangoverVad,
     encode_pcm_bytes,
     resample_audio_hq,
     soft_limit_audio,
@@ -32,7 +31,6 @@ class SimulatedVoiceSession(VoiceSession):
     def __init__(self, pipeline: SimulatedVoicePipeline, config: AudioSessionConfig) -> None:
         self._pipeline = pipeline
         self._config = config
-        self._vad = RmsHangoverVad(threshold_db=config.vad_threshold_db)
         self._out_seq = 0
         self._closed = False
 
@@ -54,7 +52,7 @@ class SimulatedVoiceSession(VoiceSession):
         if self._config.passthrough or not self._pipeline.has_reference_audio:
             if self._config.passthrough:
                 flags |= FrameFlags.PASSTHROUGH
-        elif not self._vad.is_speech(samples, chunk.sample_rate):
+        elif self._config.vad_threshold > 0.0 and float(np.max(np.abs(samples))) <= 1e-4:
             out_samples = np.zeros_like(out_samples)
             flags |= FrameFlags.SILENCE
         else:
@@ -77,7 +75,6 @@ class SimulatedVoiceSession(VoiceSession):
 
     def update_config(self, config: AudioSessionConfig) -> None:
         self._config = config
-        self._vad.update_threshold(config.vad_threshold_db)
 
     def update_reference_audio(self, audio_f32: np.ndarray, sample_rate: int) -> None:
         self._pipeline.set_reference_audio(audio_f32, sample_rate)

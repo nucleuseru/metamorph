@@ -33,7 +33,7 @@ def test_simulated_voice_converts_speech_and_passthrough() -> None:
     settings = EngineSettings(
         backend="mock",
         voice_sample_rate=22050,
-        voice_vad_threshold_db=-45.0,
+        voice_vad_threshold=0.5,
         warmup_on_startup=True,
     )
     pipe = SimulatedVoicePipeline(settings, simulate_latency=False)
@@ -47,7 +47,7 @@ def test_simulated_voice_converts_speech_and_passthrough() -> None:
     cfg = AudioSessionConfig(
         input_sample_rate=22050,
         output_sample_rate=22050,
-        vad_threshold_db=-45.0,
+        vad_threshold=0.5,
     )
     sess = pipe.create_session(cfg)
 
@@ -102,7 +102,7 @@ def test_simulated_voice_vad_silence_and_resampling() -> None:
     cfg = AudioSessionConfig(
         input_sample_rate=16000,
         output_sample_rate=48000,
-        vad_threshold_db=-40.0,
+        vad_threshold=0.5,
     )
     sess = pipe.create_session(cfg)
 

@@ -121,7 +121,7 @@ if [[ "$MODE" == "voice" ]]; then
   uv pip install --python "$PYTHON_BIN" \
     --extra-index-url "https://download.pytorch.org/whl/${CUDA_TAG}" --index-strategy unsafe-best-match \
     "torch==2.9.1+${CUDA_TAG}" "torchaudio==2.9.1+${CUDA_TAG}" \
-    "einops==0.8.2" "huggingface-hub>=0.28.1,<1.0" "munch==4.0.0" "pyyaml>=6.0.2" "scipy>=1.13.0" "transformers==4.46.3" \
+    "einops==0.8.2" "huggingface-hub>=0.28.1,<1.0" "munch==4.0.0" "pyyaml>=6.0.2" "scipy>=1.13.0" "silero-vad>=5.1.2" "transformers==4.46.3" \
     --editable "${REPO_ROOT}/apps/engine-py"
 else
   if ! command -v zstd >/dev/null 2>&1 || ! command -v g++ >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1; then
@@ -137,7 +137,7 @@ else
     "transformers==5.20.2" "accelerate==1.15.0" "diffusers==0.37.1" "einops==0.8.2" \
     "numpy==2.2.6" "pillow==12.2.0" "opencv-python-headless==4.13.0.92" "av==13.1.0" "loguru==0.7.3" \
     "huggingface-hub>=0.28.1" "hf-xet>=1.1.0" "munch==4.0.0" "PyNvVideoCodec>=2.0.0" \
-    "pyyaml>=6.0.2" "scipy>=1.13.0" "ninja==1.13.0" "packaging" "setuptools<82" "wheel" \
+    "pyyaml>=6.0.2" "scipy>=1.13.0" "silero-vad>=5.1.2" "ninja==1.13.0" "packaging" "setuptools<82" "wheel" \
     --editable "${REPO_ROOT}/apps/engine-py"
 
   WHEEL_DIR="${CACHE_DIR}/wheels-sm${CUDA_ARCH}-py312-cu128"

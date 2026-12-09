@@ -42,7 +42,7 @@ export const AudioStartConfig = Schema.Struct({
   diffusion_steps: Schema.optionalKey(Schema.NullOr(Schema.Int)),
   cfg_rate: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
   block_time_s: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
-  vad_threshold_db: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  vad_threshold: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
   passthrough: Schema.optionalKey(Schema.Boolean),
 });
 export type AudioStartConfig = typeof AudioStartConfig.Type;

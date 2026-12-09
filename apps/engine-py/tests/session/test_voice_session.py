@@ -216,7 +216,7 @@ def test_partial_voice_config_patches_preserve_earlier_overrides(
             client.post(
                 "/session/config",
                 headers={"Authorization": f"Bearer {token}"},
-                json={"audio": {"diffusion_steps": 16, "vad_threshold_db": -35.0}},
+                json={"audio": {"diffusion_steps": 16, "vad_threshold": 0.6}},
             ).status_code
             == 200
         )
@@ -248,7 +248,7 @@ def test_partial_voice_config_patches_preserve_earlier_overrides(
 
     assert len(observed_configs) == 1
     assert observed_configs[0].diffusion_steps == 16
-    assert observed_configs[0].vad_threshold_db == -35.0
+    assert observed_configs[0].vad_threshold == 0.6
     assert observed_configs[0].passthrough is True
 
 
