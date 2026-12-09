@@ -24,6 +24,13 @@ export interface ColabOAuthCredentials {
   readonly refreshToken: string;
 }
 
+export interface ColabLogEntry {
+  readonly instanceId: string;
+  readonly runtimeName: string;
+  readonly stream: "stdout" | "stderr";
+  readonly line: string;
+}
+
 export interface ColabProviderConfig {
   readonly oauthClientId?: string | undefined;
   readonly oauthClientSecret?: string | undefined;
@@ -38,6 +45,8 @@ export interface ColabProviderConfig {
   readonly operationPollIntervalMs?: number | undefined;
   readonly operationTimeoutMs?: number | undefined;
   readonly bootstrapTimeoutMs?: number | undefined;
+  /** Optional hook receiving each bootstrap and engine log line streamed from Colab. */
+  readonly onLog?: ((entry: ColabLogEntry) => void) | undefined;
   /** Optional WebSocket factory for unit tests (defaults to Node's global `WebSocket`). */
   readonly createWebSocket?: ((url: string) => WebSocket) | undefined;
 }
@@ -203,22 +212,49 @@ from pathlib import Path
 CFG = json.loads(${JSON.stringify(payload)})
 PORT = int(CFG["port"])
 MODE = CFG["mode"]
+T0 = time.monotonic()
+
+def log(msg: str) -> None:
+    print(f"[+{time.monotonic() - T0:.1f}s] {msg}", flush=True)
+
+def run_logged(label: str, cmd: list[str], env: dict[str, str] | None = None) -> None:
+    log(f"Starting {label}...")
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        errors="replace",
+    )
+    if proc.stdout is not None:
+        for line in proc.stdout:
+            print(line, end="", flush=True)
+    rc = proc.wait()
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd)
+    log(f"Finished {label}")
 
 def ensure_cloudflared() -> str:
     existing = shutil.which("cloudflared")
     if existing:
+        log(f"Using existing cloudflared: {existing}")
         return existing
     dest = Path("/tmp/cloudflared")
     if not dest.exists():
+        log("Downloading cloudflared...")
         url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
         urllib.request.urlretrieve(url, dest)
         dest.chmod(0o755)
+        log("Downloaded cloudflared")
     return str(dest)
 
 def start_tunnel(cf_bin: str) -> str:
     log_path = Path("/tmp/cloudflared.log")
     pattern = re.compile(r"https://[a-z0-9-]+\\.trycloudflare\\.com")
     last_log = ""
+    log(f"Starting cloudflared Quick Tunnel for port {PORT}...")
     for _attempt in range(2):
         log_f = open(log_path, "wb")
         proc = subprocess.Popen(
@@ -233,7 +269,9 @@ def start_tunnel(cf_bin: str) -> str:
                 last_log = log_path.read_text("utf-8", errors="ignore")
                 m = pattern.search(last_log)
                 if m:
-                    return m.group(0)
+                    url = m.group(0)
+                    log(f"cloudflared Quick Tunnel ready: {url}")
+                    return url
             if proc.poll() is not None:
                 break
             time.sleep(0.5)
@@ -251,6 +289,7 @@ def start_tunnel(cf_bin: str) -> str:
 def clone_repo() -> Path:
     repo_dir = Path.home() / "metamorph"
     if (repo_dir / ".git").is_dir():
+        log(f"Using existing repo at {repo_dir}")
         return repo_dir
     env = os.environ.copy()
     askpass_path = None
@@ -268,7 +307,7 @@ def clone_repo() -> Path:
         if CFG["repoRef"]:
             cmd.extend(["--branch", CFG["repoRef"]])
         cmd.extend([CFG["repoUrl"], str(repo_dir)])
-        subprocess.run(cmd, env=env, check=True)
+        run_logged("git clone", cmd, env=env)
     finally:
         if askpass_path and os.path.exists(askpass_path):
             os.remove(askpass_path)
@@ -288,9 +327,9 @@ def run_setup(repo_dir: Path) -> None:
     env = os.environ.copy()
     if "HF_TOKEN" in CFG["env"] and CFG["env"]["HF_TOKEN"]:
         env["HF_TOKEN"] = CFG["env"]["HF_TOKEN"]
-    subprocess.run(cmd, env=env, check=True)
+    run_logged("setup_gpu_vm.sh", cmd, env=env)
 
-def start_engine() -> None:
+def start_engine() -> subprocess.Popen:
     venv_dir = Path.home() / "metamorph" / ".venv"
     env_file = venv_dir / f"engine-{MODE}.env"
     engine_env = os.environ.copy()
@@ -306,8 +345,10 @@ def start_engine() -> None:
         engine_env[str(k)] = str(v)
     engine_env["ENGINE_HOST"] = "0.0.0.0"
     engine_env["ENGINE_PORT"] = str(PORT)
+    engine_env["PYTHONUNBUFFERED"] = "1"
+    log(f"Starting metamorph-engine ({MODE} mode)...")
     log_f = open("/tmp/metamorph-engine.log", "wb")
-    subprocess.Popen(
+    return subprocess.Popen(
         [str(venv_dir / "bin" / "metamorph-engine")],
         env=engine_env,
         stdout=log_f,
@@ -315,12 +356,29 @@ def start_engine() -> None:
         start_new_session=True,
     )
 
+def tail_engine_log(proc: subprocess.Popen) -> None:
+    log_path = Path("/tmp/metamorph-engine.log")
+    with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+        while True:
+            line = f.readline()
+            if line:
+                print(f"[engine] {line}", end="", flush=True)
+                continue
+            if proc.poll() is not None:
+                break
+            time.sleep(0.2)
+        for line in f:
+            print(f"[engine] {line}", end="", flush=True)
+    log(f"Engine process exited with code {proc.returncode}")
+
+log(f"Colab bootstrap started (mode={MODE}, port={PORT})")
 cf_bin = ensure_cloudflared()
 repo_dir = clone_repo()
 run_setup(repo_dir)
 tunnel_url = start_tunnel(cf_bin)
-start_engine()
+engine_proc = start_engine()
 print(f"METAMORPH_TUNNEL_URL={tunnel_url}", flush=True)
+tail_engine_log(engine_proc)
 `.trim();
 }
 
@@ -358,14 +416,17 @@ function extractInstanceIdFromRuntimeName(runtimeName: string): string | null {
   return suffix === "" ? null : suffix;
 }
 
-async function runJupyterKernelBootstrap(options: {
+async function runJupyterKernelSession(options: {
   readonly proxyUrl: string;
   readonly kernelId: string;
   readonly proxyToken: string;
   readonly code: string;
   readonly timeoutMs: number;
   readonly createWebSocket: (url: string) => WebSocket;
-}): Promise<string> {
+  readonly onLog: (stream: "stdout" | "stderr", line: string) => void;
+  readonly onTunnelUrl: (tunnelUrl: string) => void;
+  readonly signal: AbortSignal;
+}): Promise<void> {
   const baseWs = toWsBaseUrl(options.proxyUrl).replace(/\/+$/, "");
   const sessionId = crypto.randomUUID();
   const msgId = crypto.randomUUID();
@@ -374,14 +435,41 @@ async function runJupyterKernelBootstrap(options: {
     `?session_id=${encodeURIComponent(sessionId)}` +
     `&colab-runtime-proxy-token=${encodeURIComponent(options.proxyToken)}`;
 
-  return await new Promise<string>((resolve, reject) => {
+  if (options.signal.aborted) return;
+
+  return await new Promise<void>((resolve, reject) => {
     let settled = false;
+    let tunnelReceived = false;
+    const lineBuffers: Record<"stdout" | "stderr", string> = { stdout: "", stderr: "" };
     const ws = options.createWebSocket(wsUrl);
+
+    const emitTunnelIfPresent = (text: string) => {
+      if (tunnelReceived) return;
+      const match = text.match(/METAMORPH_TUNNEL_URL=(https:\/\/[^\s]+)/);
+      if (match?.[1]) {
+        tunnelReceived = true;
+        clearTimeout(timer);
+        options.onTunnelUrl(match[1]);
+      }
+    };
+
+    const flushBuffers = () => {
+      for (const streamName of ["stdout", "stderr"] as const) {
+        const cleanLine = lineBuffers[streamName].replace(/\r+$/, "");
+        lineBuffers[streamName] = "";
+        if (cleanLine.length > 0) {
+          options.onLog(streamName, cleanLine);
+          emitTunnelIfPresent(cleanLine);
+        }
+      }
+    };
 
     const finish = (cb: () => void) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      options.signal.removeEventListener("abort", onAbort);
+      flushBuffers();
       try {
         if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
           ws.close();
@@ -393,10 +481,15 @@ async function runJupyterKernelBootstrap(options: {
     };
 
     const fail = (err: Error) => finish(() => reject(err));
-    const succeed = (tunnelUrl: string) => finish(() => resolve(tunnelUrl));
+    const done = () => finish(() => resolve());
+
+    const onAbort = () => done();
+    options.signal.addEventListener("abort", onAbort, { once: true });
 
     const timer = setTimeout(() => {
-      fail(new Error(`Colab kernel bootstrap timed out after ${options.timeoutMs}ms`));
+      if (!tunnelReceived) {
+        fail(new Error(`Colab kernel bootstrap timed out after ${options.timeoutMs}ms`));
+      }
     }, options.timeoutMs);
 
     ws.addEventListener("open", () => {
@@ -429,6 +522,7 @@ async function runJupyterKernelBootstrap(options: {
         readonly parent_header?: { readonly msg_id?: string };
         readonly msg_type?: string;
         readonly content?: {
+          readonly name?: string;
           readonly text?: string;
           readonly status?: string;
           readonly ename?: string;
@@ -445,29 +539,45 @@ async function runJupyterKernelBootstrap(options: {
       if (msg.parent_header?.msg_id && msg.parent_header.msg_id !== msgId) return;
 
       if (msg.msg_type === "stream" && typeof msg.content?.text === "string") {
-        const match = msg.content.text.match(/METAMORPH_TUNNEL_URL=(https:\/\/[^\s]+)/);
-        if (match?.[1]) {
-          succeed(match[1]);
-          return;
+        const streamName: "stdout" | "stderr" = msg.content.name === "stderr" ? "stderr" : "stdout";
+        lineBuffers[streamName] += msg.content.text;
+        const parts = lineBuffers[streamName].split("\n");
+        lineBuffers[streamName] = parts.pop() ?? "";
+        for (const rawLine of parts) {
+          const cleanLine = rawLine.replace(/\r+$/, "");
+          if (cleanLine.length > 0) {
+            options.onLog(streamName, cleanLine);
+            emitTunnelIfPresent(cleanLine);
+          }
         }
+        if (!tunnelReceived && lineBuffers[streamName].length > 0) {
+          emitTunnelIfPresent(lineBuffers[streamName]);
+        }
+        return;
       }
 
       if (msg.msg_type === "error") {
-        fail(
-          new Error(
-            `Colab bootstrap failed (${msg.content?.ename ?? "KernelError"}: ${msg.content?.evalue ?? "Execution failed"})`,
-          ),
-        );
+        const errMsg = `Colab bootstrap failed (${msg.content?.ename ?? "KernelError"}: ${msg.content?.evalue ?? "Execution failed"})`;
+        if (tunnelReceived) {
+          options.onLog("stderr", errMsg);
+          done();
+        } else {
+          fail(new Error(errMsg));
+        }
         return;
       }
 
       if (msg.msg_type === "execute_reply") {
         if (msg.content?.status === "error") {
-          fail(
-            new Error(
-              `Colab bootstrap failed (${msg.content.ename ?? "KernelError"}: ${msg.content.evalue ?? "Execution failed"})`,
-            ),
-          );
+          const errMsg = `Colab bootstrap failed (${msg.content.ename ?? "KernelError"}: ${msg.content.evalue ?? "Execution failed"})`;
+          if (tunnelReceived) {
+            options.onLog("stderr", errMsg);
+            done();
+          } else {
+            fail(new Error(errMsg));
+          }
+        } else if (tunnelReceived) {
+          done();
         } else {
           fail(new Error("Colab bootstrap completed without emitting METAMORPH_TUNNEL_URL"));
         }
@@ -475,11 +585,19 @@ async function runJupyterKernelBootstrap(options: {
     });
 
     ws.addEventListener("error", () => {
-      fail(new Error("Colab kernel WebSocket connection error"));
+      if (tunnelReceived) {
+        done();
+      } else {
+        fail(new Error("Colab kernel WebSocket connection error"));
+      }
     });
 
     ws.addEventListener("close", () => {
-      fail(new Error("Colab kernel WebSocket closed before tunnel URL was received"));
+      if (tunnelReceived) {
+        done();
+      } else {
+        fail(new Error("Colab kernel WebSocket closed before tunnel URL was received"));
+      }
     });
   });
 }
@@ -672,15 +790,40 @@ export const makeColabProvider = Effect.fn("ColabProvider.make")(function* (
       port: 8000,
     });
 
-    const tunnelUrl = yield* Effect.tryPromise({
-      try: () =>
-        runJupyterKernelBootstrap({
+    yield* Effect.tryPromise({
+      try: (signal) =>
+        runJupyterKernelSession({
           proxyUrl,
           kernelId: kernel.id,
           proxyToken,
           code: bootstrapCode,
           timeoutMs: bootstrapTimeoutMs,
           createWebSocket,
+          signal,
+          onLog: (stream, line) => {
+            const formatted = `[colab:${record.instanceId}] ${line}`;
+            Effect.runSync(
+              stream === "stderr" ? Effect.logWarning(formatted) : Effect.logInfo(formatted),
+            );
+            config.onLog?.({
+              instanceId: record.instanceId,
+              runtimeName: record.runtimeName,
+              stream,
+              line,
+            });
+          },
+          onTunnelUrl: (tunnelUrl) => {
+            if (record.status === "terminated") return;
+            record.status = "running";
+            record.httpUrl = tunnelUrl.replace(/\/+$/, "");
+            record.wsUrl = `${toWsBaseUrl(record.httpUrl)}/ws/session`;
+            const elapsedS = ((Date.now() - record.createdAtMs) / 1000).toFixed(1);
+            Effect.runSync(
+              Effect.logInfo(
+                `[colab:${record.instanceId}] Tunnel ready after ${elapsedS}s: ${record.httpUrl}`,
+              ),
+            );
+          },
         }),
       catch: (cause) =>
         new ProviderUnavailableError({
@@ -690,11 +833,6 @@ export const makeColabProvider = Effect.fn("ColabProvider.make")(function* (
           cause,
         }),
     });
-
-    if (record.status === "terminated") return;
-    record.status = "running";
-    record.httpUrl = tunnelUrl.replace(/\/+$/, "");
-    record.wsUrl = `${toWsBaseUrl(record.httpUrl)}/ws/session`;
   });
 
   const provision: GpuProvider["provision"] = Effect.fn("ColabProvider.provision")(function* (
@@ -787,6 +925,9 @@ export const makeColabProvider = Effect.fn("ColabProvider.make")(function* (
       wsUrl: null,
     };
     managed.set(runtimeName, record);
+    yield* Effect.logInfo(
+      `[colab:${request.instanceId}] Runtime '${runtimeName}' allocated (${accelerator}), starting bootstrap...`,
+    );
 
     const bootstrapEffect = startBootstrap(
       record,
@@ -838,7 +979,12 @@ export const makeColabProvider = Effect.fn("ColabProvider.make")(function* (
 
     const resp = yield* colabRequest(HttpClientRequest.get(`${apiBaseUrl}/v1beta/${runtimeName}`));
     if (resp.status === 404) {
-      if (local) local.status = "terminated";
+      if (local) {
+        local.status = "terminated";
+        if (local.bootstrapFiber) {
+          yield* Fiber.interrupt(local.bootstrapFiber).pipe(Effect.ignore);
+        }
+      }
       return {
         status: "terminated" as const,
         httpUrl: null,

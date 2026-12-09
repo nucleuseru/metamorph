@@ -10,6 +10,8 @@ import { HttpClient, HttpClientResponse } from "effect/http";
 import { defaultOrchestratorConfig } from "../../src/orchestrator/config.ts";
 import { makeProviderRegistry } from "../../src/orchestrator/provider.ts";
 import {
+  buildColabBootstrapPython,
+  type ColabLogEntry,
   makeColabProvider,
   resolveColabCredentials,
 } from "../../src/orchestrator/providers/colab.ts";
@@ -96,6 +98,22 @@ function parseBootstrapConfig(code: string): {
   const match = /CFG = json\.loads\(("(?:[^"\\]|\\.)*")\)/.exec(code);
   assert.ok(match && match[1], "Expected serialized CFG payload in bootstrap code");
   return JSON.parse(JSON.parse(match[1]) as string) as ReturnType<typeof parseBootstrapConfig>;
+}
+
+function emitKernelStream(
+  state: { readonly target: EventTarget; readonly msgId: string },
+  name: "stdout" | "stderr",
+  text: string,
+) {
+  state.target.dispatchEvent(
+    new MessageEvent("message", {
+      data: JSON.stringify({
+        parent_header: { msg_id: state.msgId },
+        msg_type: "stream",
+        content: { name, text },
+      }),
+    }),
+  );
 }
 
 describe("ColabProvider", () => {
@@ -464,6 +482,189 @@ describe("ColabProvider", () => {
         yield* colab.terminate("runtimes/metamorph-sess-abc");
         assert.equal(deletedUrls.length, 1);
         assert.match(deletedUrls[0]!, /\/v1beta\/runtimes\/metamorph-sess-abc$/);
+      }).pipe(Effect.provide(clientLayer)),
+    );
+  });
+
+  test("streams chunked bootstrap and engine logs to onLog, handles post-tunnel close, and closes on terminate", async () => {
+    const script = buildColabBootstrapPython({
+      mode: "voice",
+      repoUrl: "https://github.com/acme/metamorph.git",
+      env: { ENGINE_INSTANCE_ID: "log-1" },
+    });
+    assert.match(script, /PYTHONUNBUFFERED/);
+    assert.match(script, /def run_logged\(/);
+    assert.match(script, /def tail_engine_log\(/);
+
+    const logs: Array<ColabLogEntry> = [];
+    const targets: Array<{
+      target: EventTarget;
+      msgId: string;
+      closed: boolean;
+      readyState: number;
+    }> = [];
+
+    const makeControllableWsFactory = () => {
+      return (_url: string): WebSocket => {
+        const target = new EventTarget();
+        const state = { target, msgId: "", closed: false, readyState: 0 };
+        targets.push(state);
+        const fakeWs = {
+          get readyState() {
+            return state.readyState;
+          },
+          addEventListener: target.addEventListener.bind(target),
+          removeEventListener: target.removeEventListener.bind(target),
+          close: () => {
+            if (state.closed) return;
+            state.closed = true;
+            state.readyState = 3;
+            target.dispatchEvent(new Event("close"));
+          },
+          send: (raw: string) => {
+            const msg = JSON.parse(raw) as { header: { msg_id: string } };
+            state.msgId = msg.header.msg_id;
+          },
+        };
+        queueMicrotask(() => {
+          state.readyState = 1;
+          target.dispatchEvent(new Event("open"));
+        });
+        return fakeWs as unknown as WebSocket;
+      };
+    };
+
+    const clientLayer = makeEffectMockHttpClient(({ method, url }) => {
+      if (method === "POST" && url === "https://oauth2.googleapis.com/token") {
+        return new Response(JSON.stringify({ access_token: "ya29.test", expires_in: 3600 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (method === "POST" && url.includes("/v1beta/runtimes?")) {
+        return new Response(
+          JSON.stringify({
+            name: "operations/op-log",
+            done: true,
+            response: {
+              name: "runtimes/metamorph-log-1",
+              connectionInfo: { url: "https://log-proxy.example.com", token: "tok" },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (method === "POST" && url === "https://log-proxy.example.com/api/kernels") {
+        return new Response(JSON.stringify({ id: "kernel-log" }), {
+          status: 201,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (method === "GET" && url.includes("/v1beta/runtimes/metamorph-log-")) {
+        return new Response(JSON.stringify({ name: "runtimes/metamorph-log-1" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (method === "DELETE" && url.includes("/v1beta/runtimes/")) {
+        return new Response("", { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const colab = yield* makeColabProvider({
+          oauthClientId: "cid",
+          oauthClientSecret: "csec",
+          oauthRefreshToken: "rtok",
+          repoUrl: "https://github.com/acme/metamorph.git",
+          onLog: (entry) => logs.push(entry),
+          createWebSocket: makeControllableWsFactory(),
+        });
+
+        const hw = resolveHardwareProfile({
+          modalities: ["voice"],
+          quality: "standard",
+          config: defaultOrchestratorConfig,
+        });
+
+        // Case A: chunked stdout/stderr, post-tunnel [engine] logs, and clean WS close
+        const p1 = yield* colab.provision({
+          instanceId: "log-1",
+          userId: "user-1",
+          modalities: ["voice"],
+          quality: "standard",
+          hardware: hw,
+          env: {},
+        });
+
+        for (let i = 0; i < 20 && (!targets[0] || !targets[0].msgId); i++) {
+          yield* Effect.sleep(5);
+        }
+        const ws1 = targets[0]!;
+        assert.ok(ws1.msgId);
+
+        emitKernelStream(ws1, "stdout", "[+0.1s] Starting ");
+        emitKernelStream(ws1, "stdout", "git clone...\r\n");
+        emitKernelStream(ws1, "stderr", "warning: shallow ");
+        emitKernelStream(ws1, "stderr", "clone\n");
+        emitKernelStream(
+          ws1,
+          "stdout",
+          "METAMORPH_TUNNEL_URL=https://logs-test.trycloudflare.com\n",
+        );
+
+        const stRunning = yield* colab.getStatus(p1.providerInstanceId);
+        assert.equal(stRunning.status, "running");
+        assert.equal(ws1.closed, false);
+
+        // WebSocket stays open and continues forwarding [engine] logs
+        emitKernelStream(ws1, "stdout", "[engine] Loading Seed-VC weights...\n");
+        emitKernelStream(ws1, "stdout", "[engine] Voice block latency: avg=180ms\n");
+
+        // Closing WS after tunnel URL must not mark runtime failed
+        ws1.readyState = 3;
+        ws1.target.dispatchEvent(new Event("close"));
+        yield* Effect.sleep(10);
+        const stStillRunning = yield* colab.getStatus(p1.providerInstanceId);
+        assert.equal(stStillRunning.status, "running");
+
+        assert.deepEqual(
+          logs.map((l) => [l.stream, l.line]),
+          [
+            ["stdout", "[+0.1s] Starting git clone..."],
+            ["stderr", "warning: shallow clone"],
+            ["stdout", "METAMORPH_TUNNEL_URL=https://logs-test.trycloudflare.com"],
+            ["stdout", "[engine] Loading Seed-VC weights..."],
+            ["stdout", "[engine] Voice block latency: avg=180ms"],
+          ],
+        );
+
+        // Case B: terminate() closes an open log-tailing WebSocket cleanly
+        const p2 = yield* colab.provision({
+          instanceId: "log-2",
+          userId: "user-1",
+          modalities: ["voice"],
+          quality: "standard",
+          hardware: hw,
+          env: {},
+        });
+
+        for (let i = 0; i < 20 && (!targets[1] || !targets[1].msgId); i++) {
+          yield* Effect.sleep(5);
+        }
+        const ws2 = targets[1]!;
+        emitKernelStream(
+          ws2,
+          "stdout",
+          "METAMORPH_TUNNEL_URL=https://logs-test-2.trycloudflare.com\n",
+        );
+        assert.equal(ws2.closed, false);
+
+        yield* colab.terminate(p2.providerInstanceId);
+        yield* Effect.sleep(10);
+        assert.equal(ws2.closed, true);
       }).pipe(Effect.provide(clientLayer)),
     );
   });

@@ -58,6 +58,8 @@ done
 
 [[ "$MODE" == "voice" || "$MODE" == "full" ]] || { echo "Error: --mode must be 'voice' or 'full'" >&2; exit 2; }
 
+log_step() { echo "==> [+${SECONDS}s] $*"; }
+
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." && pwd)"
 [[ -d "${REPO_ROOT}/vendor/seed-vc/modules" ]] || { echo "Error: vendor/seed-vc missing; run git submodule update --init --recursive" >&2; exit 1; }
@@ -77,7 +79,7 @@ if (( CC_MAJ >= 9 )); then CUDA_ARCH="${CC_MAJ}${CC_MIN}a"; else CUDA_ARCH="${CC
 IS_GEFORCE=0; [[ "${GPU_NAME,,}" == *"geforce"* ]] && IS_GEFORCE=1
 ENGINE_DTYPE="bfloat16"; [[ "$MODE" == "voice" && "$CC_MAJ" -lt 8 ]] && ENGINE_DTYPE="float16"
 
-echo "==> GPU: ${GPU_NAME} (sm_${CUDA_ARCH}, VRAM: ${VRAM_MIB} MiB, driver CUDA: ${DRIVER_CUDA:-unknown})"
+log_step "GPU: ${GPU_NAME} (sm_${CUDA_ARCH}, VRAM: ${VRAM_MIB} MiB, driver CUDA: ${DRIVER_CUDA:-unknown})"
 
 if [[ "$MODE" == "voice" ]]; then
   (( CC_MAJ >= 7 )) || { echo "Error: --mode voice requires compute capability >= 7.0 (found ${CC})." >&2; exit 1; }
@@ -95,10 +97,13 @@ fi
 
 export PATH="$HOME/.local/bin:$PATH"
 export UV_LINK_MODE=copy
-command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh
+if ! command -v uv >/dev/null 2>&1; then
+  log_step "Installing uv..."
+  curl -LsSf https://astral.sh/uv/install.sh | sh
+fi
 
 if [[ ! -x "${VENV_DIR}/bin/python" ]]; then
-  echo "==> Creating Python 3.12 venv at ${VENV_DIR}..."
+  log_step "Creating Python 3.12 venv at ${VENV_DIR}..."
   uv python install 3.12
   uv venv "$VENV_DIR" --python 3.12
 fi
@@ -117,7 +122,7 @@ require_nvcc_128() {
 }
 
 if [[ "$MODE" == "voice" ]]; then
-  echo "==> Installing voice stack (${CUDA_TAG})..."
+  log_step "Installing voice stack (${CUDA_TAG})..."
   uv pip install --python "$PYTHON_BIN" \
     --extra-index-url "https://download.pytorch.org/whl/${CUDA_TAG}" --index-strategy unsafe-best-match \
     "torch==2.9.1+${CUDA_TAG}" "torchaudio==2.9.1+${CUDA_TAG}" \
@@ -130,7 +135,7 @@ else
       DEBIAN_FRONTEND=noninteractive "${APT[@]}" install -y -qq --no-install-recommends build-essential cmake libglib2.0-0 zstd >/dev/null || true
   fi
 
-  echo "==> Installing full GPU ML stack (cu128)..."
+  log_step "Installing full GPU ML stack (cu128)..."
   uv pip install --python "$PYTHON_BIN" \
     --extra-index-url "https://download.pytorch.org/whl/cu128" --index-strategy unsafe-best-match \
     "torch==2.9.1+cu128" "torchvision==0.24.1+cu128" "torchaudio==2.9.1+cu128" \
@@ -144,7 +149,7 @@ else
   mkdir -p "$WHEEL_DIR"
 
   if ! compgen -G "${WHEEL_DIR}/joyomni_ops-*.whl" >/dev/null && [[ -n "$JOYOMNI_WHEEL_URL" ]]; then
-    echo "==> Downloading prebuilt joyomni_ops wheel from S3..."
+    log_step "Downloading prebuilt joyomni_ops wheel from S3..."
     JOYOMNI_VER="$(sed -n 's/.*version="\([^"]*\)".*/\1/p' "${REPO_ROOT}/vendor/JoyAI-Video-Edit/deploy/joyomni_ops/setup.py" 2>/dev/null | head -n1 || true)"
     JOYOMNI_VER="${JOYOMNI_VER:-0.1.0}"
     FALLBACK_WHL="${WHEEL_DIR}/joyomni_ops-${JOYOMNI_VER}-cp312-cp312-linux_x86_64.whl"
@@ -153,7 +158,7 @@ else
 
   if ! compgen -G "${WHEEL_DIR}/joyomni_ops-*.whl" >/dev/null; then
     require_nvcc_128
-    echo "==> Building joyomni_ops wheel for sm_${CUDA_ARCH}..."
+    log_step "Building joyomni_ops wheel for sm_${CUDA_ARCH}..."
     rm -rf /tmp/cutlass
     git clone --filter=blob:none https://github.com/NVIDIA/cutlass.git /tmp/cutlass && git -C /tmp/cutlass checkout dcf215af
     MAX_JOBS="${BUILD_JOBS}" JOYOMNI_OPS_CUTLASS_DIR=/tmp/cutlass JOYOMNI_OPS_CUDA_ARCHS="${CUDA_ARCH}" \
@@ -168,7 +173,7 @@ else
   if [[ "$IS_GEFORCE" -eq 1 ]]; then
     if ! compgen -G "${WHEEL_DIR}/sageattention-*.whl" >/dev/null; then
       require_nvcc_128
-      echo "==> Building patched SageAttention 2.2.0 wheel for GeForce (sm_${CC_MAJ}.${CC_MIN})..."
+      log_step "Building patched SageAttention 2.2.0 wheel for GeForce (sm_${CC_MAJ}.${CC_MIN})..."
       rm -rf /tmp/SageAttention
       git clone https://github.com/thu-ml/SageAttention.git /tmp/SageAttention
       git -C /tmp/SageAttention checkout d1a57a546c3d395b1ffcbeecc66d81db76f3b4b5
@@ -186,14 +191,19 @@ mkdir -p "$VOICE_MODEL_DIR"
 voice_models_ready() {
   [[ -f "${VOICE_MODEL_DIR}/DiT_uvit_tat_xlsr_ema.pth" && -f "${VOICE_MODEL_DIR}/hift.pt" && -f "${VOICE_MODEL_DIR}/facebook__wav2vec2-xls-r-300m-l12-fp16/model.safetensors" ]]
 }
-if ! voice_models_ready && [[ -n "$VOICE_MODELS_URL" ]]; then
-  echo "==> Downloading pruned voice models from S3..."
-  curl -fsSL "$VOICE_MODELS_URL" | tar -xzf - -C "$VOICE_MODEL_DIR" || true
+if voice_models_ready; then
+  log_step "Voice models already cached at ${VOICE_MODEL_DIR}"
+elif [[ -n "$VOICE_MODELS_URL" ]]; then
+  log_step "Downloading pruned voice models from S3..."
+  if curl -fsSL "$VOICE_MODELS_URL" | tar -xzf - -C "$VOICE_MODEL_DIR"; then
+    log_step "Voice models downloaded from S3 cache"
+  fi
 fi
 if ! voice_models_ready; then
-  echo "==> Preparing pruned Seed-VC + XLSR-L12 models..."
+  log_step "Preparing pruned Seed-VC + XLSR-L12 models..."
   "$PYTHON_BIN" "${REPO_ROOT}/apps/engine-py/scripts/prepare_voice_models.py" --dest "$VOICE_MODEL_DIR"
   if [[ -n "$VOICE_MODELS_UPLOAD_URL" ]]; then
+    log_step "Uploading pruned voice models cache to S3..."
     tar -czf /tmp/voice-models.tar.gz -C "$VOICE_MODEL_DIR" . && \
       curl -fsSL -X PUT -H "Content-Type: application/gzip" --upload-file /tmp/voice-models.tar.gz "$VOICE_MODELS_UPLOAD_URL" || true
     rm -f /tmp/voice-models.tar.gz
@@ -203,13 +213,13 @@ fi
 if [[ "$MODE" == "full" ]]; then
   SPAN_PATH="${CACHE_DIR}/span_x2.safetensors"
   if [[ ! -f "$SPAN_PATH" ]]; then
-    echo "==> Downloading SPAN 2x upscaler weights..."
+    log_step "Downloading SPAN 2x upscaler weights..."
     "$PYTHON_BIN" -c "import shutil; from huggingface_hub import hf_hub_download; shutil.copyfile(hf_hub_download('Phips/2xNomosUni_span_multijpg', '2xNomosUni_span_multijpg.safetensors'), '${SPAN_PATH}')"
   fi
   mkdir -p "$VIDEO_MODEL_DIR" "${CACHE_DIR}/compile-cache-sm${CUDA_ARCH}"
 fi
 
-echo "==> Verifying Python imports..."
+log_step "Verifying Python imports..."
 if [[ "$MODE" == "voice" ]]; then
   "$PYTHON_BIN" -c "import torch, torchaudio, transformers, metamorph_engine; print('voice runtime ok:', torch.__version__, 'cuda:', torch.cuda.is_available())"
 else
@@ -239,7 +249,7 @@ ENV_FILE="${VENV_DIR}/engine-${MODE}.env"
   fi
 } > "$ENV_FILE"
 
-echo "==> Setup complete! Env file: ${ENV_FILE}"
+log_step "Setup complete! Env file: ${ENV_FILE}"
 if [[ "$START_ENGINE" -eq 1 ]]; then
   set -a && source "$ENV_FILE" && set +a
   exec "${VENV_DIR}/bin/metamorph-engine"
