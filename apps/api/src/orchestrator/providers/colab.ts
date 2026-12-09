@@ -217,23 +217,36 @@ def ensure_cloudflared() -> str:
 
 def start_tunnel(cf_bin: str) -> str:
     log_path = Path("/tmp/cloudflared.log")
-    log_f = open(log_path, "wb")
-    subprocess.Popen(
-        [cf_bin, "tunnel", "--url", f"http://127.0.0.1:{PORT}", "--no-autoupdate"],
-        stdout=log_f,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
-    deadline = time.monotonic() + 45.0
     pattern = re.compile(r"https://[a-z0-9-]+\\.trycloudflare\\.com")
-    while time.monotonic() < deadline:
+    last_log = ""
+    for _attempt in range(2):
+        log_f = open(log_path, "wb")
+        proc = subprocess.Popen(
+            [cf_bin, "tunnel", "--url", f"http://127.0.0.1:{PORT}", "--protocol", "http2", "--no-autoupdate"],
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        deadline = time.monotonic() + 60.0
+        while time.monotonic() < deadline:
+            if log_path.exists():
+                last_log = log_path.read_text("utf-8", errors="ignore")
+                m = pattern.search(last_log)
+                if m:
+                    return m.group(0)
+            if proc.poll() is not None:
+                break
+            time.sleep(0.5)
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
         if log_path.exists():
-            text = log_path.read_text("utf-8", errors="ignore")
-            m = pattern.search(text)
-            if m:
-                return m.group(0)
-        time.sleep(0.5)
-    raise RuntimeError("Timed out waiting for cloudflared Quick Tunnel URL")
+            last_log = log_path.read_text("utf-8", errors="ignore")
+    tail = last_log[-500:].strip().replace("\\n", " | ")
+    raise RuntimeError(f"Timed out waiting for cloudflared Quick Tunnel URL ({tail})")
 
 def clone_repo() -> Path:
     repo_dir = Path.home() / "metamorph"
@@ -251,7 +264,7 @@ def clone_repo() -> Path:
             env["GIT_ASKPASS"] = askpass_path
             env["GIT_TERMINAL_PROMPT"] = "0"
             env["METAMORPH_GIT_TOKEN"] = CFG["gitToken"]
-        cmd = ["git", "clone", "--depth", "1", "--recurse-submodules"]
+        cmd = ["git", "clone", "--depth", "1", "--recurse-submodules", "--shallow-submodules"]
         if CFG["repoRef"]:
             cmd.extend(["--branch", CFG["repoRef"]])
         cmd.extend([CFG["repoUrl"], str(repo_dir)])
@@ -782,12 +795,16 @@ export const makeColabProvider = Effect.fn("ColabProvider.make")(function* (
       request,
     ).pipe(
       Effect.catch((err) =>
-        Effect.sync(() => {
-          if (record.status !== "terminated") {
-            record.status = "failed";
-            record.reason = err.message;
-          }
-        }),
+        Effect.logError(`Colab bootstrap failed for '${runtimeName}': ${err.message}`).pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              if (record.status !== "terminated") {
+                record.status = "failed";
+                record.reason = err.message;
+              }
+            }),
+          ),
+        ),
       ),
     );
     record.bootstrapFiber = yield* Effect.forkDetach(bootstrapEffect);
