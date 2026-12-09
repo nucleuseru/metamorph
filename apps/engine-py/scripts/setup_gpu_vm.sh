@@ -157,8 +157,9 @@ if [[ "$MODE" == "voice" ]]; then
   if [[ "$USE_SYSTEM_TORCH" -eq 1 ]]; then
     log_step "Installing lightweight voice packages (reusing system PyTorch)..."
     uv pip install --python "$PYTHON_BIN" \
-      "einops==0.8.2" "huggingface-hub>=0.28.1,<1.0" "munch==4.0.0" "pyyaml>=6.0.2" "scipy>=1.13.0" "silero-vad>=5.1.2" "transformers==4.46.3" \
+      "einops==0.8.2" "huggingface-hub>=0.28.1,<1.0" "munch==4.0.0" "pyyaml>=6.0.2" "scipy>=1.13.0" "transformers==4.46.3" \
       --editable "${REPO_ROOT}/apps/engine-py"
+    uv pip install --python "$PYTHON_BIN" --no-deps "silero-vad>=5.1.2"
   else
     log_step "Installing voice stack (${CUDA_TAG})..."
     uv pip install --python "$PYTHON_BIN" \
