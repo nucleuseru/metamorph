@@ -93,6 +93,8 @@ function parseBootstrapConfig(code: string): {
   readonly joyomniWheelUploadUrl: string;
   readonly voiceModelsUrl: string;
   readonly voiceModelsUploadUrl: string;
+  readonly venvCacheUrl: string;
+  readonly venvCacheUploadUrl: string;
   readonly env: Readonly<Record<string, string>>;
 } {
   const match = /CFG = json\.loads\(("(?:[^"\\]|\\.)*")\)/.exec(code);
@@ -324,6 +326,9 @@ describe("ColabProvider", () => {
             if (key === "engine-cache/voice-models/v1.tar.gz") {
               return Effect.succeed({ downloadUrl: "https://s3.example.com/voice-models.tar.gz" });
             }
+            if (key === "engine-cache/venv/full-py312-cu128-v1.tar.zst") {
+              return Effect.succeed({ downloadUrl: "https://s3.example.com/full-venv.tar.zst" });
+            }
             if (key === "engine-cache/wheels/joyomni_ops-sm120a-py312-cu128.whl") {
               return Effect.succeed({ uploadUrl: "https://s3.example.com/wheel-put" });
             }
@@ -367,6 +372,7 @@ describe("ColabProvider", () => {
         const cfg = parseBootstrapConfig(capturedCodes[0]!);
         assert.equal(cfg.mode, "full");
         assert.equal(cfg.voiceModelsUrl, "https://s3.example.com/voice-models.tar.gz");
+        assert.equal(cfg.venvCacheUrl, "https://s3.example.com/full-venv.tar.zst");
         assert.equal(cfg.joyomniWheelUploadUrl, "https://s3.example.com/wheel-put");
         assert.equal(
           cfg.env["ENGINE_VIDEO_COMPILE_CACHE_UPLOAD_URL"],
@@ -490,8 +496,15 @@ describe("ColabProvider", () => {
     const script = buildColabBootstrapPython({
       mode: "voice",
       repoUrl: "https://github.com/acme/metamorph.git",
+      venvCacheUrl: "https://s3.example.com/voice-venv.tar.zst",
+      venvCacheUploadUrl: "https://s3.example.com/voice-venv-put",
       env: { ENGINE_INSTANCE_ID: "log-1" },
     });
+    assert.match(script, /--venv-cache-url/);
+    assert.match(script, /--venv-cache-upload-url/);
+    const parsed = parseBootstrapConfig(script);
+    assert.equal(parsed.venvCacheUrl, "https://s3.example.com/voice-venv.tar.zst");
+    assert.equal(parsed.venvCacheUploadUrl, "https://s3.example.com/voice-venv-put");
     assert.match(script, /PYTHONUNBUFFERED/);
     assert.match(script, /def run_logged\(/);
     assert.match(script, /def tail_engine_log\(/);

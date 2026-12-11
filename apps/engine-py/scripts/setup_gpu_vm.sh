@@ -10,6 +10,8 @@ JOYOMNI_WHEEL_URL="${ENGINE_JOYOMNI_WHEEL_URL:-}"
 JOYOMNI_WHEEL_UPLOAD_URL="${ENGINE_JOYOMNI_WHEEL_UPLOAD_URL:-}"
 VOICE_MODELS_URL="${ENGINE_VOICE_MODELS_URL:-}"
 VOICE_MODELS_UPLOAD_URL="${ENGINE_VOICE_MODELS_UPLOAD_URL:-}"
+VENV_CACHE_URL="${ENGINE_VENV_CACHE_URL:-}"
+VENV_CACHE_UPLOAD_URL="${ENGINE_VENV_CACHE_UPLOAD_URL:-}"
 JWKS_URL=""
 PORT="8000"
 START_ENGINE=0
@@ -32,6 +34,8 @@ Options:
   --joyomni-wheel-upload-url <url> Presigned S3 PUT URL to cache built joyomni_ops wheel
   --voice-models-url <url>         Presigned S3 GET URL for pruned voice-models.tar.gz
   --voice-models-upload-url <url>  Presigned S3 PUT URL to cache pruned voice-models.tar.gz
+  --venv-cache-url <url>           Presigned S3 GET URL for cached .venv tar.zst
+  --venv-cache-upload-url <url>    Presigned S3 PUT URL to cache pruned .venv tar.zst
   --jwks-url <url>                 Optional apps/api JWKS URL for ENGINE_JWT_JWKS_URL
   --port <port>                    HTTP/WS bind port (default: 8000)
   --verify                         Verify Python imports after install
@@ -50,6 +54,8 @@ while [[ $# -gt 0 ]]; do
     --joyomni-wheel-upload-url) JOYOMNI_WHEEL_UPLOAD_URL="${2:?}"; shift 2 ;;
     --voice-models-url) VOICE_MODELS_URL="${2:?}"; shift 2 ;;
     --voice-models-upload-url) VOICE_MODELS_UPLOAD_URL="${2:?}"; shift 2 ;;
+    --venv-cache-url) VENV_CACHE_URL="${2:?}"; shift 2 ;;
+    --venv-cache-upload-url) VENV_CACHE_UPLOAD_URL="${2:?}"; shift 2 ;;
     --jwks-url) JWKS_URL="${2:?}"; shift 2 ;;
     --port) PORT="${2:?}"; shift 2 ;;
     --verify) VERIFY=1; shift ;;
@@ -107,27 +113,28 @@ if ! command -v uv >/dev/null 2>&1; then
   curl -LsSf https://astral.sh/uv/install.sh | sh
 fi
 
-SYS_PYTHON="$(command -v python3 || true)"
-USE_SYSTEM_TORCH=0
-if [[ "$MODE" == "voice" && -n "$SYS_PYTHON" ]]; then
-  if "$SYS_PYTHON" -c "import sys, torch, torchaudio; assert sys.version_info >= (3, 12) and torch.cuda.is_available()" >/dev/null 2>&1; then
-    USE_SYSTEM_TORCH=1
+ensure_zstd() {
+  command -v zstd >/dev/null 2>&1 && return 0
+  local apt_cmd=(apt-get)
+  [[ "$EUID" -ne 0 ]] && command -v sudo >/dev/null 2>&1 && apt_cmd=(sudo -n apt-get)
+  if command -v apt-get >/dev/null 2>&1; then
+    log_step "Installing zstd..."
+    DEBIAN_FRONTEND=noninteractive "${apt_cmd[@]}" update -qq && \
+      DEBIAN_FRONTEND=noninteractive "${apt_cmd[@]}" install -y -qq --no-install-recommends zstd >/dev/null
   fi
-fi
+}
 
-if [[ ! -x "${VENV_DIR}/bin/python" ]]; then
-  if [[ "$USE_SYSTEM_TORCH" -eq 1 ]]; then
-    log_step "Creating Python venv inheriting system PyTorch at ${VENV_DIR}..."
-    uv venv "$VENV_DIR" --python "$SYS_PYTHON" --system-site-packages
-  else
-    log_step "Creating Python 3.12 venv at ${VENV_DIR}..."
-    uv python install 3.12
-    uv venv "$VENV_DIR" --python 3.12
-  fi
-fi
-PYTHON_BIN="${VENV_DIR}/bin/python"
+PYTHON_VER="3.12.14"
 mkdir -p "$CACHE_DIR"
 BUILD_JOBS="${MAX_JOBS:-$(( $(nproc) > 8 ? 8 : $(nproc) ))}"
+[[ -n "$VENV_CACHE_URL" || -n "$VENV_CACHE_UPLOAD_URL" ]] && ensure_zstd
+
+PYTHON_DL_PID=""
+if ! uv python find "$PYTHON_VER" >/dev/null 2>&1; then
+  log_step "Installing Python ${PYTHON_VER} (background)..."
+  uv python install "$PYTHON_VER" >/dev/null 2>&1 &
+  PYTHON_DL_PID=$!
+fi
 
 VOICE_MODEL_DIR="${CACHE_DIR}/voice-models"
 mkdir -p "$VOICE_MODEL_DIR"
@@ -143,6 +150,48 @@ elif [[ -n "$VOICE_MODELS_URL" ]]; then
   VOICE_DL_PID=$!
 fi
 
+VENV_DL_PID=""
+if [[ ! -x "${VENV_DIR}/bin/python" && -n "$VENV_CACHE_URL" ]]; then
+  log_step "Downloading cached Python venv from S3 (background)..."
+  mkdir -p "$VENV_DIR"
+  (curl -fsSL "$VENV_CACHE_URL" | zstd -T0 -dc | tar -xf - -C "$VENV_DIR") &
+  VENV_DL_PID=$!
+fi
+
+if [[ -n "${PYTHON_DL_PID:-}" ]]; then
+  wait "$PYTHON_DL_PID"
+fi
+PY_BIN="$(uv python find "$PYTHON_VER")"
+
+VENV_RESTORED=0
+if [[ -n "${VENV_DL_PID:-}" ]]; then
+  if wait "$VENV_DL_PID" && [[ -e "${VENV_DIR}/bin/python" ]]; then
+    ln -sf "$PY_BIN" "${VENV_DIR}/bin/python"
+    ln -sf python "${VENV_DIR}/bin/python3"
+    ln -sf python "${VENV_DIR}/bin/python3.12"
+    if [[ -f "${VENV_DIR}/pyvenv.cfg" ]]; then
+      sed -i "s|^home = .*|home = $(dirname "$PY_BIN")|" "${VENV_DIR}/pyvenv.cfg"
+    fi
+    PTH_FILE="$(find "${VENV_DIR}" -name '*metamorph_engine*.pth' 2>/dev/null | head -n1 || true)"
+    if [[ -n "$PTH_FILE" ]]; then
+      printf '%s\n' "${REPO_ROOT}/apps/engine-py/src" > "$PTH_FILE"
+    else
+      uv pip install --python "${VENV_DIR}/bin/python" --no-deps --editable "${REPO_ROOT}/apps/engine-py"
+    fi
+    VENV_RESTORED=1
+    log_step "Restored Python venv from S3 cache"
+  else
+    log_step "S3 venv cache download failed; will build venv locally"
+    rm -rf "$VENV_DIR"
+  fi
+fi
+
+if [[ ! -x "${VENV_DIR}/bin/python" ]]; then
+  log_step "Creating Python ${PYTHON_VER} venv at ${VENV_DIR}..."
+  uv venv "$VENV_DIR" --python "$PY_BIN" --relocatable
+fi
+PYTHON_BIN="${VENV_DIR}/bin/python"
+
 require_nvcc_128() {
   if ! command -v nvcc >/dev/null 2>&1; then
     for d in /usr/local/cuda-12.8 /usr/local/cuda-12.9 /usr/local/cuda; do
@@ -154,13 +203,7 @@ require_nvcc_128() {
 }
 
 if [[ "$MODE" == "voice" ]]; then
-  if [[ "$USE_SYSTEM_TORCH" -eq 1 ]]; then
-    log_step "Installing lightweight voice packages (reusing system PyTorch)..."
-    uv pip install --python "$PYTHON_BIN" \
-      "einops==0.8.2" "huggingface-hub>=0.28.1,<1.0" "munch==4.0.0" "pyyaml>=6.0.2" "scipy>=1.13.0" "transformers==4.46.3" \
-      --editable "${REPO_ROOT}/apps/engine-py"
-    uv pip install --python "$PYTHON_BIN" --no-deps "silero-vad>=5.1.2"
-  else
+  if [[ "$VENV_RESTORED" -eq 0 ]]; then
     log_step "Installing voice stack (${CUDA_TAG})..."
     uv pip install --python "$PYTHON_BIN" \
       --extra-index-url "https://download.pytorch.org/whl/${CUDA_TAG}" --index-strategy unsafe-best-match \
@@ -169,48 +212,52 @@ if [[ "$MODE" == "voice" ]]; then
       --editable "${REPO_ROOT}/apps/engine-py"
   fi
 else
-  if ! command -v zstd >/dev/null 2>&1 || ! command -v g++ >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1; then
-    APT=(apt-get); [[ "$EUID" -ne 0 ]] && command -v sudo >/dev/null 2>&1 && APT=(sudo -n apt-get)
-    command -v apt-get >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive "${APT[@]}" update -qq && \
-      DEBIAN_FRONTEND=noninteractive "${APT[@]}" install -y -qq --no-install-recommends build-essential cmake libglib2.0-0 zstd >/dev/null || true
-  fi
+  if [[ "$VENV_RESTORED" -eq 0 ]]; then
+    if ! command -v zstd >/dev/null 2>&1 || ! command -v g++ >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1; then
+      APT=(apt-get); [[ "$EUID" -ne 0 ]] && command -v sudo >/dev/null 2>&1 && APT=(sudo -n apt-get)
+      command -v apt-get >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive "${APT[@]}" update -qq && \
+        DEBIAN_FRONTEND=noninteractive "${APT[@]}" install -y -qq --no-install-recommends build-essential cmake libglib2.0-0 zstd >/dev/null || true
+    fi
 
-  log_step "Installing full GPU ML stack (cu128)..."
-  uv pip install --python "$PYTHON_BIN" \
-    --extra-index-url "https://download.pytorch.org/whl/cu128" --index-strategy unsafe-best-match \
-    "torch==2.9.1+cu128" "torchvision==0.24.1+cu128" "torchaudio==2.9.1+cu128" \
-    "transformers==5.20.2" "accelerate==1.15.0" "diffusers==0.37.1" "einops==0.8.2" \
-    "numpy==2.2.6" "pillow==12.2.0" "opencv-python-headless==4.13.0.92" "av==13.1.0" "loguru==0.7.3" \
-    "huggingface-hub>=0.28.1" "hf-xet>=1.1.0" "munch==4.0.0" "PyNvVideoCodec>=2.0.0" \
-    "pyyaml>=6.0.2" "scipy>=1.13.0" "silero-vad>=5.1.2" "ninja==1.13.0" "packaging" "setuptools<82" "wheel" \
-    --editable "${REPO_ROOT}/apps/engine-py"
+    log_step "Installing full GPU ML stack (cu128)..."
+    uv pip install --python "$PYTHON_BIN" \
+      --extra-index-url "https://download.pytorch.org/whl/cu128" --index-strategy unsafe-best-match \
+      "torch==2.9.1+cu128" "torchvision==0.24.1+cu128" "torchaudio==2.9.1+cu128" \
+      "transformers==5.20.2" "accelerate==1.15.0" "diffusers==0.37.1" "einops==0.8.2" \
+      "numpy==2.2.6" "pillow==12.2.0" "opencv-python-headless==4.13.0.92" "av==13.1.0" "loguru==0.7.3" \
+      "huggingface-hub>=0.28.1" "hf-xet>=1.1.0" "munch==4.0.0" "PyNvVideoCodec>=2.0.0" \
+      "pyyaml>=6.0.2" "scipy>=1.13.0" "silero-vad>=5.1.2" "ninja==1.13.0" "packaging" "setuptools<82" "wheel" \
+      --editable "${REPO_ROOT}/apps/engine-py"
+  fi
 
   WHEEL_DIR="${CACHE_DIR}/wheels-sm${CUDA_ARCH}-py312-cu128"
   mkdir -p "$WHEEL_DIR"
 
-  if ! compgen -G "${WHEEL_DIR}/joyomni_ops-*.whl" >/dev/null && [[ -n "$JOYOMNI_WHEEL_URL" ]]; then
-    log_step "Downloading prebuilt joyomni_ops wheel from S3..."
-    JOYOMNI_VER="$(sed -n 's/.*version="\([^"]*\)".*/\1/p' "${REPO_ROOT}/vendor/JoyAI-Video-Edit/deploy/joyomni_ops/setup.py" 2>/dev/null | head -n1 || true)"
-    JOYOMNI_VER="${JOYOMNI_VER:-0.1.0}"
-    FALLBACK_WHL="${WHEEL_DIR}/joyomni_ops-${JOYOMNI_VER}-cp312-cp312-linux_x86_64.whl"
-    curl -fsSL "$JOYOMNI_WHEEL_URL" -o "$FALLBACK_WHL" || rm -f "$FALLBACK_WHL"
+  if ! "$PYTHON_BIN" -c "import joyomni_ops" >/dev/null 2>&1; then
+    if ! compgen -G "${WHEEL_DIR}/joyomni_ops-*.whl" >/dev/null && [[ -n "$JOYOMNI_WHEEL_URL" ]]; then
+      log_step "Downloading prebuilt joyomni_ops wheel from S3..."
+      JOYOMNI_VER="$(sed -n 's/.*version="\([^"]*\)".*/\1/p' "${REPO_ROOT}/vendor/JoyAI-Video-Edit/deploy/joyomni_ops/setup.py" 2>/dev/null | head -n1 || true)"
+      JOYOMNI_VER="${JOYOMNI_VER:-0.1.0}"
+      FALLBACK_WHL="${WHEEL_DIR}/joyomni_ops-${JOYOMNI_VER}-cp312-cp312-linux_x86_64.whl"
+      curl -fsSL "$JOYOMNI_WHEEL_URL" -o "$FALLBACK_WHL" || rm -f "$FALLBACK_WHL"
+    fi
+
+    if ! compgen -G "${WHEEL_DIR}/joyomni_ops-*.whl" >/dev/null; then
+      require_nvcc_128
+      log_step "Building joyomni_ops wheel for sm_${CUDA_ARCH}..."
+      rm -rf /tmp/cutlass
+      git clone --filter=blob:none https://github.com/NVIDIA/cutlass.git /tmp/cutlass && git -C /tmp/cutlass checkout dcf215af
+      MAX_JOBS="${BUILD_JOBS}" JOYOMNI_OPS_CUTLASS_DIR=/tmp/cutlass JOYOMNI_OPS_CUDA_ARCHS="${CUDA_ARCH}" \
+        uv build --wheel --no-build-isolation --python "$PYTHON_BIN" --out-dir "$WHEEL_DIR" "${REPO_ROOT}/vendor/JoyAI-Video-Edit/deploy/joyomni_ops"
+      rm -rf /tmp/cutlass
+      BUILT_WHL="$(compgen -G "${WHEEL_DIR}/joyomni_ops-*.whl" | head -n1 || true)"
+      [[ -n "$JOYOMNI_WHEEL_UPLOAD_URL" && -n "$BUILT_WHL" ]] && \
+        curl -fsSL -X PUT -H "Content-Type: application/octet-stream" --upload-file "$BUILT_WHL" "$JOYOMNI_WHEEL_UPLOAD_URL" || true
+    fi
+    uv pip install --python "$PYTHON_BIN" --no-deps "${WHEEL_DIR}"/joyomni_ops-*.whl
   fi
 
-  if ! compgen -G "${WHEEL_DIR}/joyomni_ops-*.whl" >/dev/null; then
-    require_nvcc_128
-    log_step "Building joyomni_ops wheel for sm_${CUDA_ARCH}..."
-    rm -rf /tmp/cutlass
-    git clone --filter=blob:none https://github.com/NVIDIA/cutlass.git /tmp/cutlass && git -C /tmp/cutlass checkout dcf215af
-    MAX_JOBS="${BUILD_JOBS}" JOYOMNI_OPS_CUTLASS_DIR=/tmp/cutlass JOYOMNI_OPS_CUDA_ARCHS="${CUDA_ARCH}" \
-      uv build --wheel --no-build-isolation --python "$PYTHON_BIN" --out-dir "$WHEEL_DIR" "${REPO_ROOT}/vendor/JoyAI-Video-Edit/deploy/joyomni_ops"
-    rm -rf /tmp/cutlass
-    BUILT_WHL="$(compgen -G "${WHEEL_DIR}/joyomni_ops-*.whl" | head -n1 || true)"
-    [[ -n "$JOYOMNI_WHEEL_UPLOAD_URL" && -n "$BUILT_WHL" ]] && \
-      curl -fsSL -X PUT -H "Content-Type: application/octet-stream" --upload-file "$BUILT_WHL" "$JOYOMNI_WHEEL_UPLOAD_URL" || true
-  fi
-  uv pip install --python "$PYTHON_BIN" --no-deps "${WHEEL_DIR}"/joyomni_ops-*.whl
-
-  if [[ "$IS_GEFORCE" -eq 1 ]]; then
+  if [[ "$IS_GEFORCE" -eq 1 ]] && ! "$PYTHON_BIN" -c "import sageattention" >/dev/null 2>&1; then
     if ! compgen -G "${WHEEL_DIR}/sageattention-*.whl" >/dev/null; then
       require_nvcc_128
       log_step "Building patched SageAttention 2.2.0 wheel for GeForce (sm_${CC_MAJ}.${CC_MIN})..."
@@ -224,6 +271,30 @@ else
     fi
     uv pip install --python "$PYTHON_BIN" --no-deps "${WHEEL_DIR}"/sageattention-*.whl
   fi
+fi
+
+if [[ "$VENV_RESTORED" -eq 0 && -n "$VENV_CACHE_UPLOAD_URL" ]]; then
+  log_step "Pruning Python venv before caching..."
+  if [[ "$MODE" == "voice" ]]; then
+    uv pip uninstall --python "$PYTHON_BIN" triton >/dev/null 2>&1 || true
+    rm -rf "${VENV_DIR}"/lib/python*/site-packages/torch/include \
+      "${VENV_DIR}"/lib/python*/site-packages/nvidia/*/include \
+      "${VENV_DIR}"/lib/python*/site-packages/nvidia/*/bin
+    find "${VENV_DIR}/lib" -type f -name '*.a' -delete 2>/dev/null || true
+  fi
+  rm -rf "${VENV_DIR}"/lib/python*/site-packages/torch/test \
+    "${VENV_DIR}"/lib/python*/site-packages/torch/share
+  find "${VENV_DIR}" -type d -name '__pycache__' -prune -exec rm -rf {} + 2>/dev/null || true
+  find "${VENV_DIR}" -type f -name '*.pyc' -delete 2>/dev/null || true
+
+  log_step "Packing and uploading Python venv cache to S3..."
+  if tar -cf - -C "$VENV_DIR" . | zstd -T0 -3 -o /tmp/venv-cache.tar.zst && \
+     curl -fsSL -X PUT -H "Content-Type: application/zstd" --upload-file /tmp/venv-cache.tar.zst "$VENV_CACHE_UPLOAD_URL"; then
+    log_step "Uploaded Python venv cache to S3"
+  else
+    log_step "Warning: failed to upload Python venv cache to S3 (continuing)"
+  fi
+  rm -f /tmp/venv-cache.tar.zst
 fi
 
 if [[ -n "${VOICE_DL_PID:-}" ]]; then

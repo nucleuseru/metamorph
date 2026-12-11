@@ -210,13 +210,13 @@ def _slaney_mel_filterbank(
 
 
 def _ensure_librosa_importable() -> None:
-    """Provide a stub `librosa.filters.mel` when librosa is absent.
+    """Provide a pure-NumPy `librosa.filters.mel` shim unless already imported.
 
     `vendor/seed-vc/modules/audio.py` only imports `librosa.filters.mel`, so
-    shimming it in pure NumPy avoids pulling `librosa`, `numba`, and `llvmlite`
-    into slim voice images.
+    always shimming it in pure NumPy avoids importing slow or fragile system
+    `librosa`, `numba`, and `llvmlite` packages (e.g. in Colab venvs).
     """
-    if "librosa.filters" in sys.modules or importlib.util.find_spec("librosa") is not None:
+    if "librosa.filters" in sys.modules:
         return
 
     librosa_mod: Any = types.ModuleType("librosa")

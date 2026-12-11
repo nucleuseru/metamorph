@@ -100,3 +100,18 @@ def test_seedvc_librosa_mel_shim_produces_slaney_filterbank(
     assert mel_nyq.shape == (80, 513)
     assert mel_nyq.dtype == np.float32
     assert np.all(mel_nyq.sum(axis=1) > 0.0)
+
+
+def test_seedvc_librosa_mel_shim_overrides_installed_librosa(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify shim is installed even when `librosa` is discoverable on sys.path."""
+    for name in ("librosa", "librosa.filters"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: object())
+
+    _ensure_librosa_importable()
+    librosa_filters = sys.modules["librosa.filters"]
+    mel = librosa_filters.mel(sr=22050, n_fft=1024, n_mels=80, fmin=0, fmax=8000)
+    assert mel.shape == (80, 513)
+    assert mel.dtype == np.float32

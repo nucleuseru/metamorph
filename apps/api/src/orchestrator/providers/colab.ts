@@ -183,6 +183,8 @@ export interface ColabBootstrapParams {
   readonly joyomniWheelUploadUrl?: string | undefined;
   readonly voiceModelsUrl?: string | undefined;
   readonly voiceModelsUploadUrl?: string | undefined;
+  readonly venvCacheUrl?: string | undefined;
+  readonly venvCacheUploadUrl?: string | undefined;
   readonly env: Readonly<Record<string, string>>;
   readonly port?: number | undefined;
 }
@@ -201,6 +203,8 @@ export function buildColabBootstrapPython(params: ColabBootstrapParams): string 
     joyomniWheelUploadUrl: params.joyomniWheelUploadUrl ?? "",
     voiceModelsUrl: params.voiceModelsUrl ?? "",
     voiceModelsUploadUrl: params.voiceModelsUploadUrl ?? "",
+    venvCacheUrl: params.venvCacheUrl ?? "",
+    venvCacheUploadUrl: params.venvCacheUploadUrl ?? "",
     env: params.env,
     port: params.port ?? 8000,
   });
@@ -332,6 +336,10 @@ def run_setup(repo_dir: Path) -> None:
         cmd.extend(["--voice-models-url", CFG["voiceModelsUrl"]])
     if CFG["voiceModelsUploadUrl"]:
         cmd.extend(["--voice-models-upload-url", CFG["voiceModelsUploadUrl"]])
+    if CFG["venvCacheUrl"]:
+        cmd.extend(["--venv-cache-url", CFG["venvCacheUrl"]])
+    if CFG["venvCacheUploadUrl"]:
+        cmd.extend(["--venv-cache-upload-url", CFG["venvCacheUploadUrl"]])
     env = os.environ.copy()
     if "HF_TOKEN" in CFG["env"] and CFG["env"]["HF_TOKEN"]:
         env["HF_TOKEN"] = CFG["env"]["HF_TOKEN"]
@@ -753,6 +761,8 @@ export const makeColabProvider = Effect.fn("ColabProvider.make")(function* (
     let joyomniWheelUploadUrl: string | undefined;
     let voiceModelsUrl: string | undefined;
     let voiceModelsUploadUrl: string | undefined;
+    let venvCacheUrl: string | undefined;
+    let venvCacheUploadUrl: string | undefined;
     const engineEnv: Record<string, string> = { ...request.env };
 
     if (config.resolveCacheUrl) {
@@ -762,6 +772,13 @@ export const makeColabProvider = Effect.fn("ColabProvider.make")(function* (
       );
       voiceModelsUrl = voiceRes.downloadUrl;
       voiceModelsUploadUrl = voiceRes.uploadUrl;
+
+      const venvRes = yield* config.resolveCacheUrl(
+        `engine-cache/venv/${mode}-py312-cu128-v1.tar.zst`,
+        "application/zstd",
+      );
+      venvCacheUrl = venvRes.downloadUrl;
+      venvCacheUploadUrl = venvRes.uploadUrl;
 
       if (mode === "full") {
         const wheelRes = yield* config.resolveCacheUrl(
@@ -794,6 +811,8 @@ export const makeColabProvider = Effect.fn("ColabProvider.make")(function* (
       joyomniWheelUploadUrl,
       voiceModelsUrl,
       voiceModelsUploadUrl,
+      venvCacheUrl,
+      venvCacheUploadUrl,
       env: engineEnv,
       port: 8000,
     });
