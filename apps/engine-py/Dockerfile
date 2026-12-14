@@ -110,6 +110,7 @@ COPY --from=voice-builder /models /models
 COPY --from=voice-builder /app/.venv /app/.venv
 COPY vendor/seed-vc/modules ./vendor/seed-vc/modules
 COPY vendor/seed-vc/campplus_cn_common.bin ./vendor/seed-vc/campplus_cn_common.bin
+COPY vendor/seed-vc/configs/hifigan.yml ./vendor/seed-vc/configs/hifigan.yml
 COPY vendor/seed-vc/configs/presets/config_dit_mel_seed_uvit_xlsr_tiny.yml ./vendor/seed-vc/configs/presets/config_dit_mel_seed_uvit_xlsr_tiny.yml
 
 # Hottest source layers last (editable install only adds ~20 KB metadata on top of cached .venv)
@@ -121,7 +122,7 @@ RUN --mount=from=uv-bin,source=/uv,target=/usr/local/bin/uv \
     --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
     UV_LINK_MODE=copy uv pip install --python /app/.venv/bin/python --no-deps \
         --editable ./apps/engine-py \
-    && python -c "import torch, torchaudio, transformers, scipy, einops, munch, yaml, metamorph_engine"
+    && python -c "from pathlib import Path; import torch, torchaudio, transformers, scipy, einops, munch, yaml, metamorph_engine, metamorph_engine.main; assert Path('/app/vendor/seed-vc/configs/hifigan.yml').is_file()"
 
 EXPOSE 8000
 
@@ -305,6 +306,7 @@ COPY --from=full-builder /opt/uv-python /opt/uv-python
 COPY --from=full-builder /app/.venv /app/.venv
 COPY vendor/seed-vc/modules ./vendor/seed-vc/modules
 COPY vendor/seed-vc/campplus_cn_common.bin ./vendor/seed-vc/campplus_cn_common.bin
+COPY vendor/seed-vc/configs/hifigan.yml ./vendor/seed-vc/configs/hifigan.yml
 COPY vendor/seed-vc/configs/presets/config_dit_mel_seed_uvit_xlsr_tiny.yml ./vendor/seed-vc/configs/presets/config_dit_mel_seed_uvit_xlsr_tiny.yml
 COPY vendor/JoyAI-Video-Edit/deploy ./vendor/JoyAI-Video-Edit/deploy
 
@@ -320,7 +322,7 @@ RUN --mount=from=uv-bin,source=/uv,target=/usr/local/bin/uv \
     --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
     UV_LINK_MODE=copy uv pip install --python /app/.venv/bin/python --no-deps \
         --editable ./apps/engine-py \
-    && python -c "import importlib.util, torch, torchvision, torchaudio, transformers, diffusers, av, cv2, numpy, PIL, scipy, munch, metamorph_engine, joyomni_ops, sageattention; assert numpy.__version__ == '2.2.6' and PIL.__version__ == '12.2.0'; assert importlib.util.find_spec('PyNvVideoCodec') is not None; print('full runtime ok:', torch.__version__, numpy.__version__, PIL.__version__)"
+    && python -c "from pathlib import Path; import importlib.util, torch, torchvision, torchaudio, transformers, diffusers, av, cv2, numpy, PIL, scipy, munch, metamorph_engine, metamorph_engine.main, joyomni_ops, sageattention; assert Path('/app/vendor/seed-vc/configs/hifigan.yml').is_file(); assert numpy.__version__ == '2.2.6' and PIL.__version__ == '12.2.0'; assert importlib.util.find_spec('PyNvVideoCodec') is not None; print('full runtime ok:', torch.__version__, numpy.__version__, PIL.__version__)"
 
 EXPOSE 8000
 
