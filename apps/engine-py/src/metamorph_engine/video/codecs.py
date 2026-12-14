@@ -8,6 +8,7 @@ import importlib.util
 import logging
 import os
 from collections.abc import Sequence
+from fractions import Fraction
 from typing import Any
 
 import numpy as np
@@ -269,6 +270,7 @@ class _H264Encoder:
         self._crf = self.crf_for_quality(quality)
         self._want_crf = self._crf
         self._want_reset = False
+        self._pts_idx = 0
 
     @staticmethod
     def crf_for_quality(quality: int) -> int:
@@ -321,6 +323,9 @@ class _H264Encoder:
             enc.width = w
             enc.height = h
             enc.pix_fmt = "yuv420p"
+            enc.time_base = Fraction(1, self._fps)
+            enc.framerate = Fraction(self._fps, 1)
+            enc.gop_size = 16
             enc.thread_count = min(4, os.cpu_count() or 4)
             with contextlib.suppress(Exception):
                 enc.thread_type = "SLICE"
@@ -334,21 +339,24 @@ class _H264Encoder:
                 kbps = max(500, self._bitrate // 1000)
                 max_kbps = int(kbps * 1.25)
                 enc.options["x264-params"] = (
-                    f"scenecut=0:repeat-headers=1:vbv-maxrate={max_kbps}:vbv-bufsize={kbps}:"
+                    f"keyint=16:scenecut=0:repeat-headers=1:vbv-maxrate={max_kbps}:vbv-bufsize={kbps}:"
                     "colorprim=smpte170m:transfer=smpte170m:colormatrix=smpte170m:range=tv"
                 )
             else:
                 enc.options["crf"] = str(self._crf)
                 enc.options["x264-params"] = (
-                    "scenecut=0:repeat-headers=1:"
+                    "keyint=16:scenecut=0:repeat-headers=1:"
                     "colorprim=smpte170m:transfer=smpte170m:colormatrix=smpte170m:range=tv"
                 )
             enc.open()
             self._enc = enc
             self._size = (w, h)
+            self._pts_idx = 0
 
         i420 = self._to_i420(frame)
         vframe = self._av.VideoFrame.from_ndarray(i420, format="yuv420p")
+        vframe.pts = self._pts_idx
+        self._pts_idx += 1
         return [(bytes(pkt), bool(pkt.is_keyframe)) for pkt in self._enc.encode(vframe)]
 
     def encode(self, frames: Sequence[Any]) -> list[tuple[bytes, bool]]:

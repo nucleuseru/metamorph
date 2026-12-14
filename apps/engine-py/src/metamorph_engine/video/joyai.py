@@ -552,6 +552,11 @@ class JoyAIVideoSession(VideoSession):
                             "NVENC H.264 encode failed (%s); falling back to libx264.", exc
                         )
                         self._nvenc_failed = True
+                        with contextlib.suppress(Exception):
+                            streaming_mod = self._pipeline.require_modules().streaming
+                            streaming_mod.JoyOmniV2VStreamingSession._metamorph_use_nvenc_pack = (
+                                False
+                            )
                         if self._nvenc_encoder is not None:
                             self._nvenc_encoder.close()
                             self._nvenc_encoder = None
