@@ -30,7 +30,7 @@ function drawVideoCover(
 }
 
 const VIDEO_CAPTURE_BACKPRESSURE_BYTES = 512 * 1024;
-const VIDEO_UPLOAD_BITRATE = 4_000_000;
+const VIDEO_UPLOAD_BITRATE = 1_500_000;
 const H264_PROFILE_CANDIDATES = ["avc1.64001f", "avc1.4d001f", "avc1.42001f"] as const;
 
 export interface VideoPipelineCallbacks {

@@ -641,9 +641,6 @@ class JoyAIVideoSession(VideoSession):
             if old is not None:
                 old.request_stop()
                 old.close(timeout=VIDEO_SESSION_CLOSE_TIMEOUT_S)
-            with self._decode_lock:
-                if self._h264_decoder is not None:
-                    self._h264_decoder.reset()
             with self._encode_lock:
                 if self._nvenc_encoder is not None:
                     self._nvenc_encoder.reset()

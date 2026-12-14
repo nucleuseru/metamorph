@@ -450,6 +450,7 @@ export class RealtimeSessionClient {
 
       case "config_updated": {
         this.updateBootstrap(msg.assets);
+        this.videoPipeline?.requestKeyframe();
         break;
       }
 

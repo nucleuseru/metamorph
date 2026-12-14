@@ -18,7 +18,7 @@ from metamorph_engine.video.cache import (
     _pack_and_upload_compile_cache,
     _resolve_video_compile_mode,
 )
-from metamorph_engine.video.codecs import _H264Encoder
+from metamorph_engine.video.codecs import _DlpackTensorAdapter, _H264Encoder
 from metamorph_engine.video.upscaler import compute_aspect_crop_box
 
 
@@ -188,3 +188,25 @@ def test_h264_encoder_sets_time_base_framerate_and_monotonic_pts(
     assert encoded_pts == [0, 1]
     assert pkts1[0][1] is True
     assert pkts2[0][1] is False
+
+
+def test_dlpack_tensor_adapter_preserves_wrapper_across_contiguous() -> None:
+    """PyNvVideoCodec calling .contiguous() must not unwrap _DlpackTensorAdapter."""
+    received_streams: list[int | None] = []
+
+    class _FakeTensor:
+        def contiguous(self) -> _FakeTensor:
+            return self
+
+        def __dlpack__(self, *, stream: int | None = None) -> str:
+            received_streams.append(stream)
+            return "capsule"
+
+        def __dlpack_device__(self) -> tuple[int, int]:
+            return (2, 0)
+
+    adapter = _DlpackTensorAdapter(_FakeTensor())
+    unwrapped_attempt = adapter.contiguous().detach().cuda()
+    assert unwrapped_attempt is adapter
+    assert unwrapped_attempt.__dlpack__(12345) == "capsule"
+    assert received_streams == [12345]

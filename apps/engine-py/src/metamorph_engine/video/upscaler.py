@@ -238,12 +238,55 @@ class SpanVideoUpscaler:
             return
         self._f = self._torch.nn.functional
         self._device = self._torch.device(device)
-        self._dtype = (
-            self._torch.float16
-            if self._device.type == "cuda" and self._torch.cuda.is_available()
-            else self._torch.float32
-        )
+        if self._device.type == "cuda" and self._torch.cuda.is_available():
+            bf16_ok = getattr(self._torch.cuda, "is_bf16_supported", None)
+            self._dtype = (
+                self._torch.bfloat16 if callable(bf16_ok) and bf16_ok() else self._torch.float16
+            )
+        else:
+            self._dtype = self._torch.float32
         self._model = self._load_model()
+
+    def _calibrate_norm_mode(
+        self, model: Any, *, default_norm: bool
+    ) -> tuple[bool, float, float, float]:
+        """Pick `(norm, img_range)` via a dark/bright identity probe so checkpoints never invert."""
+        default_mean = self._torch.Tensor((0.4488, 0.4371, 0.4040)).view(1, 3, 1, 1)
+        candidates: list[tuple[bool, float]] = (
+            [(True, 255.0), (False, 1.0), (True, 1.0)]
+            if default_norm
+            else [(False, 1.0), (True, 255.0), (True, 1.0)]
+        )
+        dark_in = self._torch.full((1, 3, 16, 16), 0.1, device=self._device, dtype=self._dtype)
+        bright_in = self._torch.full((1, 3, 16, 16), 0.9, device=self._device, dtype=self._dtype)
+
+        best: tuple[float, bool, float, float, float] | None = None
+        with self._torch.no_grad():
+            for cand_norm, cand_range in candidates:
+                model.mean = default_mean if cand_norm else None
+                model.img_range = cand_range
+                dark_out = model(dark_in).float()
+                bright_out = model(bright_in).float()
+                if not (
+                    bool(self._torch.isfinite(dark_out).all())
+                    and bool(self._torch.isfinite(bright_out).all())
+                ):
+                    continue
+                d_mean = float(dark_out.mean().item())
+                b_mean = float(bright_out.mean().item())
+                err = abs(d_mean - 0.1) + abs(b_mean - 0.9)
+                if best is None or err < best[0]:
+                    best = (err, cand_norm, cand_range, d_mean, b_mean)
+
+        if best is None:
+            model.mean = default_mean if default_norm else None
+            model.img_range = 255.0
+            return default_norm, 255.0, float("nan"), float("nan")
+
+        _, chosen_norm, chosen_range, d_mean, b_mean = best
+        model.mean = default_mean if chosen_norm else None
+        model.img_range = chosen_range
+        return chosen_norm, chosen_range, d_mean, b_mean
 
     def _load_model(self) -> Any | None:
         if not self.model_path.is_file():
@@ -265,6 +308,7 @@ class SpanVideoUpscaler:
         up_w = sd.get("upsampler.0.weight")
         upscale = round((up_w.shape[0] // 3) ** 0.5) if up_w is not None else 2
         norm = "no_norm" not in sd
+        has_trainable_branches = "conv_1.sk.weight" in sd and "conv_1.conv.0.weight" in sd
         has_eval_conv = "conv_1.eval_conv.weight" in sd
 
         model = _build_span_model(
@@ -274,9 +318,21 @@ class SpanVideoUpscaler:
             norm=norm,
         )
         model.load_state_dict(sd, strict=False)
-        if not has_eval_conv:
+        if has_trainable_branches or not has_eval_conv:
             model.fuse_all()
         model = model.to(device=self._device, dtype=self._dtype).eval()
+
+        chosen_norm, chosen_range, d_mean, b_mean = self._calibrate_norm_mode(
+            model, default_norm=norm
+        )
+        if not (d_mean < b_mean and abs(d_mean - 0.1) + abs(b_mean - 0.9) < 0.35):
+            logger.warning(
+                "SPAN upscaler failed identity probe (dark=%.3f, bright=%.3f); "
+                "falling back to GPU bicubic resize.",
+                d_mean,
+                b_mean,
+            )
+            return None
 
         # Warmup once on a tiny tensor so first live chunk avoids kernel-init jitter
         with self._torch.no_grad():
@@ -284,10 +340,14 @@ class SpanVideoUpscaler:
             _ = model(dummy)
 
         logger.info(
-            "Loaded SPAN %dx upscaler (ch=%d, norm=%s, dtype=%s, target=%dx%d) from %s",
+            "Loaded SPAN %dx upscaler (ch=%d, norm=%s, img_range=%.1f, probe=%.2f/%.2f, "
+            "dtype=%s, target=%dx%d) from %s",
             upscale,
             feature_channels,
-            norm,
+            chosen_norm,
+            chosen_range,
+            d_mean,
+            b_mean,
             self._dtype,
             self.target_width,
             self.target_height,

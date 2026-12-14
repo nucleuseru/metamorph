@@ -101,10 +101,21 @@ class _DlpackTensorAdapter:
     """Adapts PyTorch keyword-only `__dlpack__` for PyNvVideoCodec's positional call."""
 
     def __init__(self, tensor: Any) -> None:
-        self._tensor = tensor
+        contiguous_fn = getattr(tensor, "contiguous", None)
+        self._tensor = contiguous_fn() if callable(contiguous_fn) else tensor
 
-    def __dlpack__(self, stream: int | None = None) -> Any:
-        return self._tensor.__dlpack__(stream=stream)
+    def contiguous(self) -> _DlpackTensorAdapter:
+        return self
+
+    def detach(self) -> _DlpackTensorAdapter:
+        return self
+
+    def cuda(self, *args: Any, **kwargs: Any) -> _DlpackTensorAdapter:
+        del args, kwargs
+        return self
+
+    def __dlpack__(self, stream: int | None = None, **kwargs: Any) -> Any:
+        return self._tensor.__dlpack__(stream=stream, **kwargs)
 
     def __dlpack_device__(self) -> Any:
         return self._tensor.__dlpack_device__()
