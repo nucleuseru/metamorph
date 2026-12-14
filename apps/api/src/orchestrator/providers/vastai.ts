@@ -117,6 +117,8 @@ const extractInstanceIdFromLabel = (label: string | null | undefined): string | 
   return suffix === "" ? null : suffix;
 };
 
+const MAX_CACHED_MACHINES_PER_IMAGE = 32;
+
 const clamp01 = (value: number): number => Math.max(0, Math.min(1, value));
 
 const logNorm = (value: number | null | undefined, target: number, fallback = 0.35): number =>
@@ -124,17 +126,29 @@ const logNorm = (value: number | null | undefined, target: number, fallback = 0.
     ? clamp01(Math.log1p(value) / Math.log1p(target))
     : fallback;
 
-/** Scores a Vast.ai offer in `[0, 1]` using modality-weighted effective cost, I/O, compute, and reliability. */
+const costCurve = (effectiveDphUsd: number, pivotUsd: number): number =>
+  1 / (1 + Math.max(0, effectiveDphUsd) / pivotUsd);
+
+export interface ScoreVastOfferOptions {
+  readonly cachedMachineIds?: ReadonlySet<number> | undefined;
+}
+
+/**
+ * Scores a Vast.ai offer using modality-weighted effective cost (without max-price caps),
+ * I/O, compute, reliability, and an affinity bonus for machines with a cached Docker image.
+ */
 export const scoreVastOffer = (
   offer: VastOfferInfo,
   request: ProvisionRequest,
-  config: Pick<VastAiConfig, "maxPricePerHrUsd"> = {},
-): { readonly total: number; readonly effectiveDphUsd: number } => {
+  options: ScoreVastOfferOptions = {},
+): { readonly total: number; readonly effectiveDphUsd: number; readonly cached: boolean } => {
   const storagePerHr = ((offer.storage_cost ?? 0) * request.hardware.diskGb) / 730;
   const netPerHr =
     (offer.inet_down_cost ?? 0) * (request.hardware.enableVideo ? 25 : 3) +
     (offer.inet_up_cost ?? 0) * (request.hardware.enableVideo ? 1.0 : 0.12);
   const effectiveDphUsd = (offer.dph_total ?? 2.0) + storagePerHr + netPerHr;
+  const cached =
+    offer.machine_id != null && (options.cachedMachineIds?.has(offer.machine_id) ?? false);
 
   const relNorm =
     offer.reliability != null && Number.isFinite(offer.reliability)
@@ -144,7 +158,7 @@ export const scoreVastOffer = (
     0.6 * relNorm + 0.25 * logNorm(offer.duration, 14400, 0.4) + 0.15 * (offer.static_ip ? 1 : 0.5);
 
   if (request.hardware.enableVideo) {
-    const cost = 1 - clamp01(effectiveDphUsd / Math.max(0.1, config.maxPricePerHrUsd ?? 2.5));
+    const cost = costCurve(effectiveDphUsd, 0.75);
     const network =
       0.72 * (0.65 * logNorm(offer.inet_down, 2500) + 0.35 * logNorm(offer.disk_bw, 3000)) +
       0.28 * logNorm(offer.inet_up, 500);
@@ -156,21 +170,25 @@ export const scoreVastOffer = (
             0.35 * logNorm(offer.cpu_ram, 96 * 1024) +
             0.15 * logNorm(offer.cpu_cores_effective, 16)),
     );
+    const baseScore = clamp01(0.3 * cost + 0.34 * network + 0.22 * compute + 0.14 * reliability);
     return {
-      total: clamp01(0.25 * cost + 0.36 * network + 0.25 * compute + 0.14 * reliability),
+      total: baseScore + (cached ? 0.05 : 0),
       effectiveDphUsd,
+      cached,
     };
   }
 
-  const cost = 1 - clamp01(effectiveDphUsd / Math.max(0.05, config.maxPricePerHrUsd ?? 0.8));
-  const network = 0.5 * logNorm(offer.inet_down, 500) + 0.5 * logNorm(offer.inet_up, 200);
+  const cost = costCurve(effectiveDphUsd, 0.15);
+  const network = 0.5 * logNorm(offer.inet_down, 300) + 0.5 * logNorm(offer.inet_up, 100);
   const compute =
-    0.5 * logNorm(offer.dlperf, 40) +
-    0.3 * logNorm(offer.cpu_cores_effective, 8) +
-    0.2 * logNorm(offer.cpu_ram, 32 * 1024);
+    0.5 * logNorm(offer.dlperf, 25) +
+    0.3 * logNorm(offer.cpu_cores_effective, 6) +
+    0.2 * logNorm(offer.cpu_ram, 16 * 1024);
+  const baseScore = clamp01(0.45 * cost + 0.25 * reliability + 0.15 * network + 0.15 * compute);
   return {
-    total: clamp01(0.41 * cost + 0.26 * reliability + 0.18 * network + 0.15 * compute),
+    total: baseScore + (cached ? 0.08 : 0),
     effectiveDphUsd,
+    cached,
   };
 };
 
@@ -187,6 +205,23 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
       ),
     ),
   );
+
+  // In-memory LRU set of previously selected machine IDs per Docker image for cache affinity.
+  const cachedMachinesByImage = new Map<string, Set<number>>();
+  const recordCachedMachine = (image: string, machineId: number): void => {
+    let machines = cachedMachinesByImage.get(image);
+    if (!machines) {
+      machines = new Set<number>();
+      cachedMachinesByImage.set(image, machines);
+    }
+    machines.delete(machineId);
+    machines.add(machineId);
+    while (machines.size > MAX_CACHED_MACHINES_PER_IMAGE) {
+      const oldest = machines.values().next().value;
+      if (oldest === undefined) break;
+      machines.delete(oldest);
+    }
+  };
 
   const provision: GpuProvider["provision"] = Effect.fn("VastAiProvider.provision")(function* (
     request: ProvisionRequest,
@@ -210,19 +245,17 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
     if (minComputeCap > 0) {
       baseSearchQuery["compute_cap"] = { gte: minComputeCap };
     }
-    if (
-      request.hardware.gpuName &&
-      !(request.hardware.gpuName === "RTX 5090" && request.hardware.minVramGb > 32)
-    ) {
+    if (request.hardware.gpuName) {
       baseSearchQuery["gpu_name"] = { eq: request.hardware.gpuName };
     }
     if (config.maxPricePerHrUsd !== undefined) {
       baseSearchQuery["dph_total"] = { lte: config.maxPricePerHrUsd };
     }
 
-    const minInetDownMbps = config.minInetDownMbps ?? 1000;
-    const floorInetDownMbps = minInetDownMbps > 0 ? Math.min(minInetDownMbps, 500) : 0;
-    const minInetUpMbps = config.minInetUpMbps ?? (request.hardware.enableVideo ? 300 : 200);
+    const minInetDownMbps = config.minInetDownMbps ?? (request.hardware.enableVideo ? 1000 : 300);
+    const defaultFloorDown = request.hardware.enableVideo ? 500 : 100;
+    const floorInetDownMbps = minInetDownMbps > 0 ? Math.min(minInetDownMbps, defaultFloorDown) : 0;
+    const minInetUpMbps = config.minInetUpMbps ?? (request.hardware.enableVideo ? 300 : 100);
     const defaultFloorUp = request.hardware.enableVideo ? 100 : 50;
     const floorInetUpMbps = minInetUpMbps > 0 ? Math.min(minInetUpMbps, defaultFloorUp) : 0;
     if (floorInetDownMbps > 0) baseSearchQuery["inet_down"] = { gte: floorInetDownMbps };
@@ -232,9 +265,11 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
     const relaxedBwQuery: Record<string, unknown> = { ...baseSearchQuery };
     const minPcieBwGbps = config.minPcieBwGbps ?? (request.hardware.enableVideo ? 12 : undefined);
     const minCpuRamGb = config.minCpuRamGb ?? (request.hardware.enableVideo ? 48 : 16);
+    const maxVramGb = request.hardware.maxVramGb;
 
     let hasBwFilters = false;
     let hasCpuRamFilter = false;
+    let hasMaxVramFilter = false;
     if (minInetDownMbps > floorInetDownMbps) {
       strictQuery["inet_down"] = { gte: minInetDownMbps };
       hasBwFilters = true;
@@ -252,10 +287,19 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
       relaxedBwQuery["cpu_ram"] = { gte: minCpuRamGb * 1024 };
       hasCpuRamFilter = true;
     }
+    if (maxVramGb !== undefined && maxVramGb >= request.hardware.minVramGb) {
+      const boundedGpuRam = {
+        gte: request.hardware.minVramGb * 1000,
+        lte: maxVramGb * 1000,
+      };
+      strictQuery["gpu_ram"] = boundedGpuRam;
+      relaxedBwQuery["gpu_ram"] = boundedGpuRam;
+      hasMaxVramFilter = true;
+    }
 
     const searchTiers: Array<Record<string, unknown>> = [strictQuery];
-    if (hasBwFilters && hasCpuRamFilter) searchTiers.push(relaxedBwQuery);
-    if (hasBwFilters || hasCpuRamFilter) searchTiers.push(baseSearchQuery);
+    if (hasBwFilters && (hasCpuRamFilter || hasMaxVramFilter)) searchTiers.push(relaxedBwQuery);
+    if (hasBwFilters || hasCpuRamFilter || hasMaxVramFilter) searchTiers.push(baseSearchQuery);
 
     const searchBundles = Effect.fn("VastAiProvider.searchBundles")(function* (
       query: Record<string, unknown>,
@@ -273,23 +317,47 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
       );
     });
 
+    const cachedMachineIds = cachedMachinesByImage.get(request.hardware.image);
     const envMap: Record<string, string> = { "-p 8000:8000": "1", ...request.env };
     const triedOfferIds = new Set<number>();
     const failedMachineIds = new Set<number>();
+    let searchedCachedMachines = false;
     let anyOffersSeen = false;
     let lastMsg = "Failed to rent any Vast.ai offer.";
 
     for (const tierQuery of searchTiers) {
       const searchData = yield* searchBundles(tierQuery);
-      if (searchData.offers.length > 0) anyOffersSeen = true;
+      const candidateOffers: Array<VastOfferInfo> = [...searchData.offers];
 
-      const ranked = searchData.offers
+      if (!searchedCachedMachines && cachedMachineIds && cachedMachineIds.size > 0) {
+        const hasCachedOffer = candidateOffers.some(
+          (offer) => offer.machine_id != null && cachedMachineIds.has(offer.machine_id),
+        );
+        searchedCachedMachines = true;
+        if (!hasCachedOffer) {
+          const cachedData = yield* searchBundles({
+            ...tierQuery,
+            machine_id: { in: [...cachedMachineIds] },
+          }).pipe(Effect.orElseSucceed(() => ({ offers: [] as ReadonlyArray<VastOfferInfo> })));
+          const seenIds = new Set(candidateOffers.map((offer) => offer.id));
+          for (const offer of cachedData.offers) {
+            if (!seenIds.has(offer.id)) {
+              candidateOffers.push(offer);
+              seenIds.add(offer.id);
+            }
+          }
+        }
+      }
+
+      if (candidateOffers.length > 0) anyOffersSeen = true;
+
+      const ranked = candidateOffers
         .filter(
           (offer) =>
             !triedOfferIds.has(offer.id) &&
             (offer.machine_id == null || !failedMachineIds.has(offer.machine_id)),
         )
-        .map((offer) => ({ offer, score: scoreVastOffer(offer, request, config) }))
+        .map((offer) => ({ offer, score: scoreVastOffer(offer, request, { cachedMachineIds }) }))
         .sort((a, b) => {
           if (Math.abs(b.score.total - a.score.total) > 1e-6) {
             return b.score.total - a.score.total;
@@ -349,8 +417,12 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
           decodeVastCreate,
         );
 
+        if (offer.machine_id != null) {
+          recordCachedMachine(request.hardware.image, offer.machine_id);
+        }
+
         yield* Effect.logDebug(
-          `Selected Vast.ai offer ${offer.id} (${offer.gpu_name ?? "unknown"}, $${score.effectiveDphUsd.toFixed(3)}/hr eff, score=${score.total.toFixed(3)})`,
+          `Selected Vast.ai offer ${offer.id} (${offer.gpu_name ?? "unknown"}, machine=${offer.machine_id ?? "unknown"}, cached=${score.cached}, $${score.effectiveDphUsd.toFixed(3)}/hr eff, score=${score.total.toFixed(3)})`,
         );
 
         return {
@@ -371,7 +443,9 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
       attemptedProviders: ["vastai"],
       message: anyOffersSeen
         ? lastMsg
-        : `No Vast.ai offers found with >=${request.hardware.minVramGb}GB VRAM and CUDA >=${request.hardware.minCudaVersion}.`,
+        : request.hardware.gpuName
+          ? `No Vast.ai offers found for ${request.hardware.gpuName} with >=${request.hardware.minVramGb}GB VRAM and CUDA >=${request.hardware.minCudaVersion}.`
+          : `No Vast.ai offers found with >=${request.hardware.minVramGb}GB VRAM and CUDA >=${request.hardware.minCudaVersion}.`,
     });
   });
 

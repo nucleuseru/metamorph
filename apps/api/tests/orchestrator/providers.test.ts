@@ -6,7 +6,7 @@ import { HttpClient, HttpClientResponse } from "effect/http";
 
 import { defaultOrchestratorConfig } from "../../src/orchestrator/config.ts";
 import { makeProviderRegistry } from "../../src/orchestrator/provider.ts";
-import { makeVastAiProvider } from "../../src/orchestrator/providers/vastai.ts";
+import { makeVastAiProvider, scoreVastOffer } from "../../src/orchestrator/providers/vastai.ts";
 import { resolveHardwareProfile } from "../../src/orchestrator/sizing.ts";
 
 const makeEffectMockHttpClient = (
@@ -107,7 +107,7 @@ describe("GPU providers & failover", () => {
           env: {},
         });
 
-        assert.equal(searchBodies[0]?.["gpu_name"], undefined);
+        assert.deepEqual(searchBodies[0]?.["gpu_name"], { eq: "RTX 5090" });
         assert.ok(searchBodies[0]?.["compute_cap"]);
         assert.ok(searchBodies[0]?.["inet_down"]);
         assert.ok(searchBodies[0]?.["cpu_ram"]);
@@ -189,6 +189,9 @@ describe("GPU providers & failover", () => {
         });
 
         assert.equal(bundleCalls, 2);
+        assert.equal(searchBodies[0]?.["gpu_name"], undefined);
+        assert.deepEqual(searchBodies[0]?.["gpu_ram"], { gte: 8000, lte: 24000 });
+        assert.deepEqual(searchBodies[1]?.["gpu_ram"], { gte: 8000, lte: 24000 });
         assert.ok(
           (getGteThreshold(searchBodies[1], "inet_down") ?? Infinity) <
             (getGteThreshold(searchBodies[0], "inet_down") ?? 0),
@@ -504,7 +507,7 @@ describe("GPU providers & failover", () => {
     );
   });
 
-  test("Vast.ai skips offers on the same machine_id after 409 and avoids impossible 48GB RTX 5090 filter", async () => {
+  test("Vast.ai skips offers on the same machine_id after 409 and strictly targets RTX 5090 for high video", async () => {
     const searchBodies: Array<Record<string, unknown>> = [];
     const rentedOfferIds: Array<string> = [];
     const clientLayer = makeEffectMockHttpClient(({ method, url, bodyText }) => {
@@ -518,9 +521,9 @@ describe("GPU providers & failover", () => {
               {
                 id: 1001,
                 machine_id: 55,
-                gpu_name: "RTX 6000 Ada",
-                gpu_ram: 49152,
-                dph_total: 0.95,
+                gpu_name: "RTX 5090",
+                gpu_ram: 32607,
+                dph_total: 0.78,
                 inet_down: 2000,
                 inet_up: 500,
                 disk_bw: 2500,
@@ -529,9 +532,9 @@ describe("GPU providers & failover", () => {
               {
                 id: 1002,
                 machine_id: 55,
-                gpu_name: "RTX 6000 Ada",
-                gpu_ram: 49152,
-                dph_total: 0.96,
+                gpu_name: "RTX 5090",
+                gpu_ram: 32607,
+                dph_total: 0.79,
                 inet_down: 2000,
                 inet_up: 500,
                 disk_bw: 2500,
@@ -540,9 +543,9 @@ describe("GPU providers & failover", () => {
               {
                 id: 1003,
                 machine_id: 77,
-                gpu_name: "RTX PRO 6000",
-                gpu_ram: 98304,
-                dph_total: 1.15,
+                gpu_name: "RTX 5090",
+                gpu_ram: 32607,
+                dph_total: 0.85,
                 inet_down: 1800,
                 inet_up: 450,
                 disk_bw: 2000,
@@ -572,7 +575,7 @@ describe("GPU providers & failover", () => {
         const vastai = yield* makeVastAiProvider({ apiKey: "vast_test" });
         const registry = makeProviderRegistry([vastai]);
         const highVideoHw = resolveHardwareProfile({
-          modalities: ["video"],
+          modalities: ["voice", "video"],
           quality: "high",
           config: defaultOrchestratorConfig,
         });
@@ -580,17 +583,297 @@ describe("GPU providers & failover", () => {
         const provisioned = yield* registry.provisionWithFailover({
           instanceId: "inst-high-vid",
           userId: "user-1",
-          modalities: ["video"],
+          modalities: ["voice", "video"],
           quality: "high",
           hardware: highVideoHw,
           env: {},
         });
 
-        assert.equal("gpu_name" in (searchBodies[0] ?? {}), false);
-        assert.deepEqual(searchBodies[0]?.["gpu_ram"], { gte: 48000 });
+        assert.deepEqual(searchBodies[0]?.["gpu_name"], { eq: "RTX 5090" });
+        assert.deepEqual(searchBodies[0]?.["gpu_ram"], { gte: 32000 });
         assert.deepEqual(rentedOfferIds, ["1001", "1003"]);
         assert.equal(provisioned.providerInstanceId, "55503");
       }).pipe(Effect.provide(clientLayer)),
     );
+  });
+
+  test("Vast.ai fails with NoCapacityError when no RTX 5090 is available (no fallback to other GPUs)", async () => {
+    const searchBodies: Array<Record<string, unknown>> = [];
+    const clientLayer = makeEffectMockHttpClient(({ method, url, bodyText }) => {
+      if (method === "POST" && url.endsWith("/bundles/")) {
+        if (bodyText) {
+          searchBodies.push(JSON.parse(bodyText) as Record<string, unknown>);
+        }
+        return new Response(JSON.stringify({ offers: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const vastai = yield* makeVastAiProvider({ apiKey: "vast_test" });
+        const videoHw = resolveHardwareProfile({
+          modalities: ["video"],
+          quality: "standard",
+          config: defaultOrchestratorConfig,
+        });
+
+        const outcome = yield* Effect.result(
+          vastai.provision({
+            instanceId: "inst-no-5090",
+            userId: "user-1",
+            modalities: ["video"],
+            quality: "standard",
+            hardware: videoHw,
+            env: {},
+          }),
+        );
+
+        assert.equal(outcome._tag, "Failure");
+        assert.equal(outcome.failure._tag, "NoCapacityError");
+        assert.match(outcome.failure.message, /RTX 5090/);
+        assert.ok(searchBodies.length >= 2);
+        for (const body of searchBodies) {
+          assert.deepEqual(body["gpu_name"], { eq: "RTX 5090" });
+        }
+      }).pipe(Effect.provide(clientLayer)),
+    );
+  });
+
+  test("Vast.ai favors previously selected machines for the same image, including via targeted machine_id lookup", async () => {
+    const searchBodies: Array<Record<string, unknown>> = [];
+    const rentedOfferIds: Array<string> = [];
+    let provisionRound = 0;
+
+    const clientLayer = makeEffectMockHttpClient(({ method, url, bodyText }) => {
+      if (method === "POST" && url.endsWith("/bundles/")) {
+        const body = JSON.parse(bodyText) as Record<string, unknown>;
+        searchBodies.push(body);
+
+        // Targeted lookup for cached machines
+        if (body["machine_id"]) {
+          return new Response(
+            JSON.stringify({
+              offers: [
+                {
+                  id: 2001,
+                  machine_id: 501,
+                  gpu_name: "RTX 5090",
+                  gpu_ram: 32607,
+                  dph_total: 0.88,
+                  inet_down: 2000,
+                  inet_up: 450,
+                  disk_bw: 2500,
+                  dlperf: 140,
+                  gpu_mem_bw: 1790,
+                  pcie_bw: 24,
+                  cpu_ram: 96 * 1024,
+                  cpu_cores_effective: 16,
+                  reliability: 0.995,
+                  duration: 86400,
+                  static_ip: true,
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+
+        if (provisionRound === 1) {
+          return new Response(
+            JSON.stringify({
+              offers: [
+                {
+                  id: 2001,
+                  machine_id: 501,
+                  gpu_name: "RTX 5090",
+                  gpu_ram: 32607,
+                  dph_total: 0.82,
+                  inet_down: 2000,
+                  inet_up: 450,
+                  disk_bw: 2500,
+                  dlperf: 140,
+                  gpu_mem_bw: 1790,
+                  pcie_bw: 24,
+                  cpu_ram: 96 * 1024,
+                  cpu_cores_effective: 16,
+                  reliability: 0.995,
+                  duration: 86400,
+                  static_ip: true,
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+
+        // Round 2 general search returns a slightly cheaper uncached machine (502),
+        // omitting cached machine 501 so the provider must query machine_id in [501].
+        return new Response(
+          JSON.stringify({
+            offers: [
+              {
+                id: 2002,
+                machine_id: 502,
+                gpu_name: "RTX 5090",
+                gpu_ram: 32607,
+                dph_total: 0.78,
+                inet_down: 2000,
+                inet_up: 450,
+                disk_bw: 2500,
+                dlperf: 140,
+                gpu_mem_bw: 1790,
+                pcie_bw: 24,
+                cpu_ram: 96 * 1024,
+                cpu_cores_effective: 16,
+                reliability: 0.995,
+                duration: 86400,
+                static_ip: true,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      if (method === "PUT" && url.includes("/asks/")) {
+        const id = url.split("/asks/")[1]?.replace("/", "") ?? "";
+        rentedOfferIds.push(id);
+        return new Response(JSON.stringify({ success: true, new_contract: Number(id) + 10000 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const vastai = yield* makeVastAiProvider({ apiKey: "vast_test" });
+        const videoHw = resolveHardwareProfile({
+          modalities: ["video"],
+          quality: "standard",
+          config: defaultOrchestratorConfig,
+        });
+
+        provisionRound = 1;
+        yield* vastai.provision({
+          instanceId: "inst-cache-1",
+          userId: "user-1",
+          modalities: ["video"],
+          quality: "standard",
+          hardware: videoHw,
+          env: {},
+        });
+
+        provisionRound = 2;
+        yield* vastai.provision({
+          instanceId: "inst-cache-2",
+          userId: "user-1",
+          modalities: ["video"],
+          quality: "standard",
+          hardware: videoHw,
+          env: {},
+        });
+
+        assert.deepEqual(rentedOfferIds, ["2001", "2001"]);
+        assert.ok(
+          searchBodies.some(
+            (body) => JSON.stringify(body["machine_id"]) === JSON.stringify({ in: [501] }),
+          ),
+        );
+      }).pipe(Effect.provide(clientLayer)),
+    );
+  });
+
+  test("scoreVastOffer boosts cached machines without allowing overpriced degraded hosts to beat better ones", () => {
+    const videoHw = resolveHardwareProfile({
+      modalities: ["video"],
+      quality: "standard",
+      config: defaultOrchestratorConfig,
+    });
+    const req = {
+      instanceId: "inst-score",
+      userId: "user-1",
+      modalities: ["video"] as const,
+      quality: "standard" as const,
+      hardware: videoHw,
+      env: {},
+    };
+
+    const goodUncached = scoreVastOffer(
+      {
+        id: 1,
+        machine_id: 10,
+        gpu_name: "RTX 5090",
+        gpu_ram: 32607,
+        dph_total: 0.72,
+        inet_down: 2500,
+        inet_up: 500,
+        disk_bw: 3000,
+        dlperf: 145,
+        gpu_mem_bw: 1790,
+        pcie_bw: 28,
+        cpu_ram: 96 * 1024,
+        cpu_cores_effective: 16,
+        reliability: 0.998,
+        duration: 86400,
+        static_ip: true,
+      },
+      req,
+      { cachedMachineIds: new Set([20]) },
+    );
+
+    const overpricedSlowCached = scoreVastOffer(
+      {
+        id: 2,
+        machine_id: 20,
+        gpu_name: "RTX 5090",
+        gpu_ram: 32607,
+        dph_total: 2.8,
+        inet_down: 500,
+        inet_up: 100,
+        disk_bw: 400,
+        dlperf: 80,
+        pcie_bw: 12,
+        cpu_ram: 48 * 1024,
+        reliability: 0.95,
+        duration: 3600,
+      },
+      req,
+      { cachedMachineIds: new Set([20]) },
+    );
+
+    const overpricedIdenticalCached = scoreVastOffer(
+      {
+        id: 3,
+        machine_id: 20,
+        gpu_name: "RTX 5090",
+        gpu_ram: 32607,
+        dph_total: 2.0,
+        inet_down: 2500,
+        inet_up: 500,
+        disk_bw: 3000,
+        dlperf: 145,
+        gpu_mem_bw: 1790,
+        pcie_bw: 28,
+        cpu_ram: 96 * 1024,
+        cpu_cores_effective: 16,
+        reliability: 0.998,
+        duration: 86400,
+        static_ip: true,
+      },
+      req,
+      { cachedMachineIds: new Set([20]) },
+    );
+
+    assert.equal(goodUncached.cached, false);
+    assert.equal(overpricedSlowCached.cached, true);
+    assert.equal(overpricedIdenticalCached.cached, true);
+    assert.ok(goodUncached.total > overpricedSlowCached.total);
+    assert.ok(goodUncached.total > overpricedIdenticalCached.total);
   });
 });

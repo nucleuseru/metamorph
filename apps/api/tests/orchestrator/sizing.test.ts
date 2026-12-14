@@ -5,7 +5,7 @@ import { defaultOrchestratorConfig } from "../../src/orchestrator/config.ts";
 import { buildEngineEnv, resolveHardwareProfile } from "../../src/orchestrator/sizing.ts";
 
 describe("Hardware sizing and engine env generation", () => {
-  test("selects :voice vs :full targets, scales VRAM/resolution with quality, and applies overrides", () => {
+  test("targets RTX 5090 for video/video+voice, smaller GPUs for voice, and applies overrides", () => {
     const voiceStd = resolveHardwareProfile({
       modalities: ["voice"],
       quality: "standard",
@@ -16,6 +16,8 @@ describe("Hardware sizing and engine env generation", () => {
     assert.equal(voiceStd.enableVoice, true);
     assert.equal(voiceStd.enableVideo, false);
     assert.equal(voiceStd.gpuName, undefined);
+    assert.equal(voiceStd.minVramGb, 8);
+    assert.equal(voiceStd.maxVramGb, 24);
 
     const videoStd = resolveHardwareProfile({
       modalities: ["video"],
@@ -24,24 +26,36 @@ describe("Hardware sizing and engine env generation", () => {
     });
     assert.equal(videoStd.imageTarget, "full");
     assert.equal(videoStd.image, "metamorph-engine:full");
+    assert.equal(videoStd.gpuName, "RTX 5090");
+    assert.equal(videoStd.minVramGb, 32);
+    assert.equal(videoStd.maxVramGb, undefined);
     assert.equal(videoStd.enableVoice, false);
     assert.equal(videoStd.enableVideo, true);
     assert.ok(videoStd.minVramGb > voiceStd.minVramGb);
     assert.ok(videoStd.diskGb > voiceStd.diskGb);
 
-    const dualHigh = resolveHardwareProfile({
+    const dualHighDefault = resolveHardwareProfile({
+      modalities: ["voice", "video"],
+      quality: "high",
+      config: defaultOrchestratorConfig,
+    });
+    assert.equal(dualHighDefault.imageTarget, "full");
+    assert.equal(dualHighDefault.gpuName, "RTX 5090");
+    assert.equal(dualHighDefault.minVramGb, 32);
+    assert.equal(dualHighDefault.enableVoice, true);
+    assert.equal(dualHighDefault.enableVideo, true);
+    assert.ok(dualHighDefault.videoWidth > videoStd.videoWidth);
+    assert.ok(dualHighDefault.videoHeight > videoStd.videoHeight);
+
+    const dualHighOverride = resolveHardwareProfile({
       modalities: ["voice", "video"],
       quality: "high",
       config: defaultOrchestratorConfig,
       gpuTypeOverride: "H100 SXM",
     });
-    assert.equal(dualHigh.imageTarget, "full");
-    assert.equal(dualHigh.gpuName, "H100 SXM");
-    assert.equal(dualHigh.enableVoice, true);
-    assert.equal(dualHigh.enableVideo, true);
-    assert.ok(dualHigh.minVramGb >= videoStd.minVramGb);
-    assert.ok(dualHigh.videoWidth > videoStd.videoWidth);
-    assert.ok(dualHigh.videoHeight > videoStd.videoHeight);
+    assert.equal(dualHighOverride.imageTarget, "full");
+    assert.equal(dualHighOverride.gpuName, "H100 SXM");
+    assert.equal(dualHighOverride.minVramGb, 32);
   });
 
   test("populates JWKS-only ENGINE_* environment variables isolated per modality", () => {

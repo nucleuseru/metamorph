@@ -6,6 +6,7 @@ export interface HardwareSpec {
   readonly imageTarget: "voice" | "full";
   readonly image: string;
   readonly minVramGb: number;
+  readonly maxVramGb?: number | undefined;
   readonly minComputeCap: number;
   readonly minCudaVersion: string;
   readonly diskGb: number;
@@ -45,6 +46,7 @@ export function resolveHardwareProfile(input: ResolveHardwareInput): HardwareSpe
 
   let imageTarget: "voice" | "full" = "full";
   let minVramGb = 32;
+  let maxVramGb: number | undefined;
   let minComputeCap = 890;
   let diskGb = 60;
   let gpuName: string | undefined;
@@ -52,13 +54,15 @@ export function resolveHardwareProfile(input: ResolveHardwareInput): HardwareSpe
   if (!enableVideo) {
     imageTarget = "voice";
     minVramGb = 8;
+    maxVramGb = input.gpuTypeOverride ? undefined : 24;
     minComputeCap = 800;
     diskGb = 15;
   } else {
     imageTarget = "full";
-    minVramGb = isHigh ? 48 : 32;
+    minVramGb = 32;
     minComputeCap = 890;
     diskGb = 60;
+    gpuName = "RTX 5090";
   }
 
   if (input.gpuTypeOverride) {
@@ -72,6 +76,7 @@ export function resolveHardwareProfile(input: ResolveHardwareInput): HardwareSpe
     imageTarget,
     image,
     minVramGb,
+    maxVramGb,
     minComputeCap,
     minCudaVersion: "12.8",
     diskGb,
