@@ -46,13 +46,13 @@ from metamorph_engine.voice.dsp import (
 
 logger = logging.getLogger("metamorph_engine.voice.seedvc")
 
-VOICE_BLOCK_TIME_S = 0.32
-VOICE_CROSSFADE_S = 0.08
-VOICE_EXTRA_CONTEXT_LEFT_S = 6.0
-VOICE_EXTRA_DIT_CONTEXT_LEFT_S = 3.0
-VOICE_EXTRA_CONTEXT_RIGHT_S = 0.16
+VOICE_BLOCK_TIME_S = 0.5
+VOICE_CROSSFADE_S = 0.04
+VOICE_EXTRA_CONTEXT_LEFT_S = 5.0
+VOICE_EXTRA_DIT_CONTEXT_LEFT_S = 1.0
+VOICE_EXTRA_CONTEXT_RIGHT_S = 0.02
 VOICE_WARMUP_DIFFUSION_STEPS = 2
-VOICE_MAX_PROMPT_LENGTH_S = 12.0
+VOICE_MAX_PROMPT_LENGTH_S = 10.0
 VOICE_DTYPE = "auto"
 VOICE_VAD_HANGOVER_S = 0.30
 VOICE_VAD_RELEASE_MARGIN = 0.15
@@ -464,9 +464,20 @@ class SeedVCVoiceSession(VoiceSession):
         samples = self._resample_incoming(chunk.samples, chunk.sample_rate)
         if samples.size == 0:
             return []
-        if self._pending_in.size == 0:
+        if self._pending_in.size == 0 or self._pending_start_pts_us is None:
+            self._pending_in = samples
             self._pending_start_pts_us = chunk.pts_us
-        self._pending_in = np.concatenate([self._pending_in, samples])
+        else:
+            expected_pts_us = self._pending_start_pts_us + round(
+                self._pending_in.shape[0] * 1_000_000 / float(self._sr)
+            )
+            if chunk.pts_us - expected_pts_us > 100_000:
+                # Forward PTS jump (dropped backlog, packet loss, or mute gap): drop stale
+                # partial prefix and resync timeline to live capture PTS so lag never drifts.
+                self._pending_in = samples
+                self._pending_start_pts_us = chunk.pts_us
+            else:
+                self._pending_in = np.concatenate([self._pending_in, samples])
 
         outputs: list[AudioChunkOut] = []
         block_dur_us = round(self._block_frame * 1_000_000 / float(self._sr))

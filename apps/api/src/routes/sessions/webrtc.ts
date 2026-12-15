@@ -27,8 +27,13 @@ export const makeSessionWebRtcHandlers = <R>(
   Effect.gen(function* () {
     const engineClient = yield* EngineClient;
     const turnService = yield* TurnService;
-    const { getOwnedSession, getControllableSession, resolveConfigPatch, mintShortLivedToken } =
-      helpers;
+    const {
+      getOwnedSession,
+      getControllableSession,
+      resolveConfigPatch,
+      mintShortLivedToken,
+      mintPeerToken,
+    } = helpers;
 
     return handlers
       .handle("webrtcOffer", ({ params, payload }) =>
@@ -45,7 +50,7 @@ export const makeSessionWebRtcHandlers = <R>(
             : undefined;
 
           const [{ token }, engineIce] = yield* Effect.all([
-            mintShortLivedToken(user.id, ready),
+            mintPeerToken(user.id, ready),
             turnService.mintIceServers({ sessionId: ready.id, role: "engine" }),
           ]);
 
@@ -80,7 +85,7 @@ export const makeSessionWebRtcHandlers = <R>(
           }
 
           const [{ token }, engineIce] = yield* Effect.all([
-            mintShortLivedToken(user.id, ready),
+            mintPeerToken(user.id, ready),
             turnService.mintIceServers({ sessionId: ready.id, role: "engine" }),
           ]);
 

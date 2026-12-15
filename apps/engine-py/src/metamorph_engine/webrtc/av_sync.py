@@ -243,6 +243,8 @@ class EngineAVSyncAligner:
         sr = chunk.sample_rate
         slice_len = max(1, sr // 50)  # 20ms Opus frame alignment
         total = samples.shape[0]
+        block_dur_s = total / float(sr)
+        max_pace_lead_s = max(0.35, block_dur_s * 1.1)
         offset = 0
 
         first_hold_recorded = False
@@ -260,10 +262,11 @@ class EngineAVSyncAligner:
                     self._audio_hold_ms = max(0.0, (release_at_s - now) * 1000.0)
                     first_hold_recorded = True
             else:
-                # Pace 320ms Seed-VC blocks smoothly at 20ms cadence
+                # Pace Seed-VC blocks smoothly at 20ms cadence without bursting the tail
                 base_start = max(now, self._last_audio_release_s)
                 release_at_s = min(
-                    base_start + (0.0 if offset == 0 else piece_dur_s * 0.9), now + 0.35
+                    base_start + (0.0 if offset == 0 else piece_dur_s * 0.9),
+                    now + max_pace_lead_s,
                 )
                 if not first_hold_recorded:
                     self._audio_hold_ms = 0.0

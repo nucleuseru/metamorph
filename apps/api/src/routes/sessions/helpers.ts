@@ -300,6 +300,15 @@ export const makeSessionHelpers = Effect.gen(function* () {
       })
       .pipe(Effect.orDie);
 
+  const mintPeerToken = (userId: string, record: Pick<EngineInstanceRecord, "id" | "modalities">) =>
+    tokenService
+      .mintSessionToken({
+        userId,
+        instanceId: record.id,
+        modalities: record.modalities,
+      })
+      .pipe(Effect.orDie);
+
   return {
     resolveSignedAssetUrl,
     resolveConfigPatch,
@@ -307,6 +316,7 @@ export const makeSessionHelpers = Effect.gen(function* () {
     getControllableSession,
     formatSession,
     mintShortLivedToken,
+    mintPeerToken,
   };
 });
 

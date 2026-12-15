@@ -99,7 +99,11 @@ class EngineStreamSession:
             else None
         )
 
-        self._voice_in_q: asyncio.Queue[AudioChunkIn | None] = asyncio.Queue(maxsize=64)
+        block_time_s = voice_config.block_time_s if voice_config is not None else 0.5
+        self._voice_block_chunks = max(16, round(block_time_s * 50))
+        self._voice_in_q: asyncio.Queue[AudioChunkIn | None] = asyncio.Queue(
+            maxsize=self._voice_block_chunks + 12
+        )
         self._video_in_q: asyncio.Queue[tuple[VideoFrameIn, float] | None] = asyncio.Queue(
             maxsize=24
         )
@@ -214,8 +218,13 @@ class EngineStreamSession:
         self._voice_latency.note_ingress(chunk.pts_us, now_s=now_s)
         self.frames_in_audio += 1
         if self._voice_in_q.full():
-            with contextlib.suppress(asyncio.QueueEmpty):
-                self._voice_in_q.get_nowait()
+            # Shed oldest stale chunks down to ~1 block in one jump instead of dropping
+            # isolated 20ms fragments on every packet during overload.
+            while self._voice_in_q.qsize() >= self._voice_block_chunks:
+                try:
+                    self._voice_in_q.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
         await self._voice_in_q.put(chunk)
 
     async def hot_swap(

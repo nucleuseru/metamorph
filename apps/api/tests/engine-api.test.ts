@@ -850,7 +850,8 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WebRTC Signaling", (
     assert.equal(answerJson.voice_active, true);
     assert.equal(answerJson.video_active, true);
 
-    const forwardedOffer = mockState.webrtcOffers[beforeOfferCount]!.body as {
+    const forwardedEntry = mockState.webrtcOffers[beforeOfferCount]!;
+    const forwardedOffer = forwardedEntry.body as {
       sdp: string;
       ice_servers: Array<IceServerConfig>;
       config?: { prompt?: string; ref_image_url?: string };
@@ -859,6 +860,16 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WebRTC Signaling", (
     assert.match(forwardedOffer.ice_servers[1]?.username ?? "", /:engine$/);
     assert.equal(forwardedOffer.config?.prompt, "neon samurai");
     assert.ok(forwardedOffer.config?.ref_image_url?.includes(imgAsset.id));
+
+    // Verify webrtcOffer mints a full session-TTL JWT (not a 120s short-lived token)
+    const offerJwt = (forwardedEntry.auth ?? "").replace(/^Bearer\s+/i, "");
+    const jwtPayload = JSON.parse(
+      Buffer.from(offerJwt.split(".")[1] ?? "", "base64url").toString("utf8"),
+    ) as { iat: number; exp: number };
+    assert.ok(
+      jwtPayload.exp - jwtPayload.iat >= 600,
+      `Expected peer JWT TTL >= 600s, got ${jwtPayload.exp - jwtPayload.iat}s`,
+    );
 
     // POST /sessions/:id/webrtc/ice forwards trickle candidate
     const iceRes = await fetch(apiUrl(`/sessions/${created.id}/webrtc/ice`), {

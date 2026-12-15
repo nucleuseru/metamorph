@@ -158,3 +158,43 @@ def test_seedvc_record_infer_latency_aggregates_15_blocks(monkeypatch) -> None:
         assert "avg=274.0ms max=400.0ms budget=320ms (steps=15" in records[1][1]
     finally:
         seedvc.logger.removeHandler(handler)
+
+
+def test_seedvc_push_audio_resyncs_pts_across_dropped_chunks() -> None:
+    """A forward PTS jump (>100ms) discards stale partial samples so latency never drifts."""
+    from metamorph_engine.voice import seedvc
+    from metamorph_engine.voice.base import AudioChunkIn, AudioChunkOut
+
+    seen_pts: list[int] = []
+    sess = object.__new__(seedvc.SeedVCVoiceSession)
+    sess._sr = 22050
+    sess._block_frame = 2205  # 100ms block
+    sess._pending_in = np.zeros(0, dtype=np.float32)
+    sess._pending_start_pts_us = None
+
+    def _fake_process(block: np.ndarray, block_pts_us: int) -> AudioChunkOut:
+        seen_pts.append(block_pts_us)
+        return AudioChunkOut(
+            samples=block, sample_rate=22050, seq=len(seen_pts), pts_us=block_pts_us
+        )
+
+    sess._process_block = _fake_process  # type: ignore[method-assign]
+
+    # Push 50ms partial chunk at t=0
+    out1 = sess.push_audio(
+        AudioChunkIn(samples=np.ones(1102, dtype=np.float32), sample_rate=22050, seq=1, pts_us=0)
+    )
+    assert out1 == []
+    assert sess._pending_start_pts_us == 0
+
+    # Simulate 2.5s queue drop / gap: next chunk arrives at t=2_500_000us with full 100ms block
+    out2 = sess.push_audio(
+        AudioChunkIn(
+            samples=np.ones(2205, dtype=np.float32),
+            sample_rate=22050,
+            seq=2,
+            pts_us=2_500_000,
+        )
+    )
+    assert len(out2) == 1
+    assert seen_pts == [2_500_000]

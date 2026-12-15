@@ -400,7 +400,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
             ),
         )
         queue = gst.ElementFactory.make("queue", "audio-egress-q")
-        set_if_property(queue, "max-size-buffers", 16)
+        set_if_property(queue, "max-size-buffers", 32)
         set_if_property(queue, "max-size-time", 0)
         set_if_property(queue, "max-size-bytes", 0)
 
@@ -720,6 +720,8 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
             self._loop.call_soon_threadsafe(_update)
 
     def _on_bus_message(self, _bus: Any, message: Any) -> None:
+        if self._closed:
+            return
         gst = self._rt.Gst
         if message.type == gst.MessageType.ERROR:
             err, debug = message.parse_error()

@@ -991,15 +991,25 @@ export class RealtimeSessionClient {
       this.deps.clearTimeoutFn(this.refreshTimer);
       this.refreshTimer = null;
     }
-    const expiresMs = expiresAtIso ? Date.parse(expiresAtIso) : this.deps.now() + 15 * 60_000;
-    const delayMs = Math.max(30_000, expiresMs - this.deps.now() - 120_000);
+    const now = this.deps.now();
+    const parsedMs = expiresAtIso ? Date.parse(expiresAtIso) : Number.NaN;
+    const expiresMs = Number.isFinite(parsedMs) ? parsedMs : now + 12 * 60_000;
+    const delayMs = Math.min(10 * 60_000, Math.max(30_000, expiresMs - now - 120_000));
     this.refreshTimer = this.deps.setTimeoutFn(() => {
+      this.refreshTimer = null;
       void this.refreshAuthToken();
     }, delayMs);
   }
 
   private async refreshAuthToken(): Promise<void> {
     if (this.intentionalStop) return;
+    if (this.controlDc?.readyState !== "open") {
+      this.refreshTimer = this.deps.setTimeoutFn(() => {
+        this.refreshTimer = null;
+        void this.refreshAuthToken();
+      }, 5_000);
+      return;
+    }
     try {
       const minted = await this.deps.mintToken(this.session.id, {
         modalities: [...this.activeModalities],
@@ -1012,6 +1022,10 @@ export class RealtimeSessionClient {
       this.callbacks.onError?.(
         err instanceof Error ? err.message : "Failed to refresh session token.",
       );
+      this.refreshTimer = this.deps.setTimeoutFn(() => {
+        this.refreshTimer = null;
+        void this.refreshAuthToken();
+      }, 15_000);
     }
   }
 
