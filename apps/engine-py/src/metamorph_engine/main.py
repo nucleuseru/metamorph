@@ -18,6 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from metamorph_engine.config import EngineSettings, get_settings
 from metamorph_engine.server.auth import JWTAuthenticator
 from metamorph_engine.server.lifecycle import InstanceLifecycleManager
+from metamorph_engine.server.log_forwarder import EngineLogForwarder
 from metamorph_engine.server.routes import session_router, system_router, ws_router
 from metamorph_engine.session import AssetLoader, EngineSessionManager
 from metamorph_engine.video.base import VideoPipeline
@@ -142,6 +143,17 @@ app = create_app()
 def run() -> None:
     """Launch uvicorn with uvloop and httptools wired to lifecycle exit."""
     cfg = get_settings()
+    log_forwarder: EngineLogForwarder | None = None
+    if cfg.lifecycle_webhook_url and cfg.lifecycle_webhook_secret:
+        logs_url = f"{cfg.lifecycle_webhook_url.rstrip('/')}/logs"
+        log_forwarder = EngineLogForwarder(
+            logs_url=logs_url,
+            secret=cfg.lifecycle_webhook_secret,
+            instance_id=cfg.instance_id,
+            modalities=list(cfg.enabled_modalities),
+        )
+        log_forwarder.start(capture_fds=True)
+
     configure_engine_logging(cfg.log_level)
     server_holder: dict[str, uvicorn.Server] = {}
 
@@ -166,7 +178,11 @@ def run() -> None:
     )
     server = uvicorn.Server(uv_config)
     server_holder["server"] = server
-    server.run()
+    try:
+        server.run()
+    finally:
+        if log_forwarder is not None:
+            log_forwarder.stop()
 
 
 __all__ = ["app", "configure_engine_logging", "create_app", "run"]

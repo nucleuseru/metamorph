@@ -302,3 +302,20 @@ export const EngineWebhookEvent = Schema.Union([
   EngineWebhookShuttingDownEvent,
 ]);
 export type EngineWebhookEvent = typeof EngineWebhookEvent.Type;
+
+export const EngineLogStream = Schema.Literals(["stdout", "stderr"]);
+export type EngineLogStream = typeof EngineLogStream.Type;
+
+export const EngineLogEntry = Schema.Struct({
+  stream: EngineLogStream,
+  line: Schema.String,
+  timestamp: Schema.optionalKey(Schema.Finite),
+});
+export type EngineLogEntry = typeof EngineLogEntry.Type;
+
+export const EngineLogBatch = Schema.Struct({
+  instance_id: Schema.String,
+  modalities: Schema.optionalKey(Schema.Array(Modality)),
+  entries: Schema.Array(EngineLogEntry),
+});
+export type EngineLogBatch = typeof EngineLogBatch.Type;

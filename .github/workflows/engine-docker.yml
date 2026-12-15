@@ -198,6 +198,7 @@ jobs:
           images: ${{ steps.flags.outputs.image_repo }}
           tags: |
             type=raw,value=${{ matrix.tag }},enable=${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/engine-v') || github.event_name == 'workflow_dispatch' }}
+            type=raw,value=${{ matrix.tag }}-dev,enable=${{ github.ref == 'refs/heads/development' }}
             type=raw,value=latest,enable=${{ matrix.name == 'full' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/engine-v')) }}
             type=sha,prefix=${{ matrix.tag }}-,format=short
             type=match,pattern=^engine-v(.+)$,group=1,prefix=${{ matrix.tag }}-,enable=${{ startsWith(github.ref, 'refs/tags/engine-v') }}

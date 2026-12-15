@@ -657,4 +657,87 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
     assert.equal(err._tag, "StoreError");
     assert.deepEqual(terminated, ["pod-inst-rollback"]);
   });
+
+  test("handleLogs verifies HMAC signature and tags logs by session modality", async () => {
+    const provider: GpuProvider = {
+      name: "local",
+      provision: () => Effect.die("unused"),
+      getStatus: () =>
+        Effect.succeed({ status: "running", httpUrl: null, wsUrl: null, tlsSupported: false }),
+      terminate: () => Effect.void,
+      listManaged: Effect.succeed([]),
+    };
+
+    const testLayer = EngineOrchestrator.layer.pipe(
+      Layer.provideMerge(OrchestratorConfig.layerFrom(defaultOrchestratorConfig)),
+      Layer.provideMerge(InstanceStore.layerMemory),
+      Layer.provideMerge(ProviderRegistry.layerFrom([provider])),
+      Layer.provideMerge(
+        EngineClient.layer.pipe(
+          Layer.provide(
+            Layer.succeed(
+              HttpClient.HttpClient,
+              HttpClient.make((req) =>
+                Effect.succeed(HttpClientResponse.fromWeb(req, new Response("{}"))),
+              ),
+            ),
+          ),
+        ),
+      ),
+      Layer.provideMerge(OrchestratorEventBus.layer),
+      Layer.provideMerge(Mac.layerWebCrypto.pipe(Layer.provide(SecureRandom.layerWebCrypto))),
+    );
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const orchestrator = yield* EngineOrchestrator;
+        const store = yield* InstanceStore;
+
+        yield* store.create({
+          id: "inst-logs-dual",
+          userId: "user-logs",
+          personaId: null,
+          status: "warming",
+          modalities: ["video", "voice"],
+          quality: "high",
+          provider: "vastai",
+          providerInstanceId: "pod-logs",
+          gpuType: "RTX 5090",
+          image: "metamorph-engine:full",
+          hourlyRateUsd: 1.0,
+          httpUrl: "http://engine.local:8000",
+          wsUrl: "ws://engine.local:8000/ws/session",
+          tlsSupported: false,
+          webhookSecret: "logs-secret-123",
+          idleTimeoutS: 3600,
+          disconnectTimeoutS: 3600,
+          maxDurationS: 3600,
+          initialPrompt: null,
+          refImageAssetId: null,
+          refAudioAssetId: null,
+        });
+
+        const bodyBytes = new TextEncoder().encode(
+          JSON.stringify({
+            instance_id: "inst-logs-dual",
+            modalities: ["video", "voice"],
+            entries: [
+              { stream: "stdout", line: "#####[STREAM] chunk=0 in_frames=1" },
+              { stream: "stderr", line: "Fetching 15 files: 100%" },
+            ],
+          }),
+        );
+        const sig = yield* signWebhookPayload(bodyBytes, "logs-secret-123");
+
+        const result = yield* orchestrator.handleLogs("inst-logs-dual", bodyBytes, sig);
+        assert.equal(result.accepted, 2);
+        assert.equal(result.modalityTag, "video+voice");
+
+        const badSigErr = yield* Effect.flip(
+          orchestrator.handleLogs("inst-logs-dual", bodyBytes, "sha256=" + "0".repeat(64)),
+        );
+        assert.equal(badSigErr._tag, "WebhookVerificationError");
+      }).pipe(Effect.provide(testLayer)),
+    );
+  });
 });

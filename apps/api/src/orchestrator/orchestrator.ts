@@ -26,7 +26,7 @@ import { OrchestratorEventBus } from "./events.ts";
 import { ProviderRegistry } from "./provider.ts";
 import { buildEngineEnv, resolveHardwareProfile } from "./sizing.ts";
 import { InstanceStore, type EngineInstanceRecord } from "./store.ts";
-import { parseWebhookEvent, verifyWebhookSignature } from "./webhooks.ts";
+import { parseEngineLogBatch, parseWebhookEvent, verifyWebhookSignature } from "./webhooks.ts";
 
 export interface ProvisionSessionInput {
   readonly userId: string;
@@ -83,6 +83,14 @@ export interface EngineOrchestratorShape {
     signatureHeader: string | undefined,
   ) => Effect.Effect<
     EngineInstanceRecord,
+    InstanceNotFoundError | WebhookVerificationError | StoreError
+  >;
+  readonly handleLogs: (
+    instanceId: string,
+    rawBody: Uint8Array,
+    signatureHeader: string | undefined,
+  ) => Effect.Effect<
+    { readonly accepted: number; readonly modalityTag: string },
     InstanceNotFoundError | WebhookVerificationError | StoreError
   >;
   readonly reconcileOnce: Effect.Effect<void, never>;
@@ -479,6 +487,38 @@ export class EngineOrchestrator extends Context.Service<
         return record;
       });
 
+      const handleLogs: EngineOrchestratorShape["handleLogs"] = Effect.fn(
+        "EngineOrchestrator.handleLogs",
+      )(function* (instanceId: string, rawBody: Uint8Array, signatureHeader: string | undefined) {
+        const record = yield* store.getById(instanceId);
+        if (record === null) {
+          return yield* new InstanceNotFoundError({ instanceId });
+        }
+
+        yield* verifyWebhookSignature(rawBody, signatureHeader, record.webhookSecret).pipe(
+          Effect.provideService(Mac.Mac, mac),
+        );
+        const batch = yield* parseEngineLogBatch(rawBody);
+
+        if (batch.instance_id !== instanceId) {
+          return yield* new WebhookVerificationError({
+            message: `Log batch instance_id '${batch.instance_id}' does not match route '${instanceId}'.`,
+          });
+        }
+
+        const modalities =
+          record.modalities.length > 0 ? record.modalities : (batch.modalities ?? []);
+        const modalityTag = [...modalities].sort().join("+") || "unknown";
+
+        for (const entry of batch.entries) {
+          yield* Effect.logInfo(
+            `[engine:${modalityTag}:${record.id}] (${entry.stream}) ${entry.line}`,
+          );
+        }
+
+        return { accepted: batch.entries.length, modalityTag };
+      });
+
       const getSession: EngineOrchestratorShape["getSession"] = Effect.fn(
         "EngineOrchestrator.getSession",
       )(function* (instanceId: string) {
@@ -720,6 +760,7 @@ export class EngineOrchestrator extends Context.Service<
         listUserSessions,
         stopSession,
         handleWebhook,
+        handleLogs,
         reconcileOnce,
       });
     }),

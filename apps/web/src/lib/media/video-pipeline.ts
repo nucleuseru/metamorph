@@ -162,10 +162,6 @@ export class VideoPipeline {
     });
   }
 
-  resetDecoder(): void {
-    this.presenter?.resetDecoder();
-  }
-
   requestKeyframe(): void {
     this.forceNextKeyframe = true;
   }

@@ -1,4 +1,4 @@
-import { EngineWebhookEvent } from "@metamorph/shared";
+import { EngineLogBatch, EngineWebhookEvent } from "@metamorph/shared";
 import { Effect, Result, Schema } from "effect";
 import { Mac } from "effect/crypto";
 import { Hex } from "effect/encoding";
@@ -6,6 +6,7 @@ import { Hex } from "effect/encoding";
 import { WebhookVerificationError } from "./errors.ts";
 
 const decodeWebhookEvent = Schema.decodeUnknownEffect(EngineWebhookEvent);
+const decodeLogBatch = Schema.decodeUnknownEffect(EngineLogBatch);
 
 /**
  * Verifies `X-Metamorph-Signature: sha256=<hex>` using constant-time HMAC-SHA256
@@ -82,7 +83,29 @@ export const parseWebhookEvent = Effect.fn("parseWebhookEvent")(function* (rawBo
     Effect.mapError(
       (cause) =>
         new WebhookVerificationError({
-          message: `Invalid webhook event schema: ${cause.message}`,
+          message: `Invalid webhook event schema: ${cause.issue.toString()}`,
+        }),
+    ),
+  );
+});
+
+/** Parses and validates a raw engine log batch JSON payload. */
+export const parseEngineLogBatch = Effect.fn("parseEngineLogBatch")(function* (
+  rawBody: Uint8Array,
+) {
+  const text = new TextDecoder().decode(rawBody);
+  const json = yield* Effect.try({
+    try: () => JSON.parse(text) as unknown,
+    catch: () =>
+      new WebhookVerificationError({
+        message: "Engine log batch body is not valid JSON.",
+      }),
+  });
+  return yield* decodeLogBatch(json).pipe(
+    Effect.mapError(
+      (cause) =>
+        new WebhookVerificationError({
+          message: `Invalid engine log batch schema: ${cause.issue.toString()}`,
         }),
     ),
   );

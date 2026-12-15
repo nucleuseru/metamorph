@@ -41,6 +41,8 @@ const decodeStatus = Schema.decodeUnknownEffect(EngineSessionStatusResponse);
 const decodeConfigUpdate = Schema.decodeUnknownEffect(EngineConfigUpdateResponse);
 const decodeShutdown = Schema.decodeUnknownEffect(EngineShutdownResponse);
 
+const formatSchemaError = (cause: Schema.SchemaError): string => cause.issue.toString();
+
 const decodeJsonResponse = <A>(
   instanceId: string,
   path: string,
@@ -74,7 +76,7 @@ const decodeJsonResponse = <A>(
           new EngineClientError({
             instanceId,
             status: response.status,
-            message: `Unexpected payload from engine ${path}: ${cause.message}`,
+            message: `Unexpected payload from engine ${path}: ${formatSchemaError(cause)}`,
             cause,
           }),
       ),
@@ -154,7 +156,7 @@ export class EngineClient extends Context.Service<EngineClient, EngineClientShap
               new EngineClientError({
                 instanceId,
                 status: resp.status,
-                message: `Invalid /ready schema: ${cause.message}`,
+                message: `Invalid /ready schema: ${formatSchemaError(cause)}`,
                 cause,
               }),
           ),

@@ -92,7 +92,7 @@ For local development without a GPU or ML/CUDA dependencies, set `ENGINE_BACKEND
 
 Engines target ephemeral GPUs on **Vast.ai** with zero persistent volume dependencies:
 
-- **Voice (`:voice`)**: Pruned XLSR-L12 and stripped full-precision Seed-VC checkpoints are baked directly into `/models` during the Docker build. On GPU VMs, [`setup_gpu_vm.sh`](../apps/engine-py/scripts/setup_gpu_vm.sh) can also pull/upload the pruned `engine-cache/voice-models/v1.tar.gz` bundle via presigned S3 URLs.
+- **Voice (`:voice`)**: Pruned XLSR-L12 and stripped full-precision Seed-VC checkpoints are baked directly into `/models` during the Docker build.
 - **Full (`:full`)**: Supports **Ada / Hopper / Blackwell (`sm_89+`)** GPUs with FP8 tensor cores (L40S, RTX 6000 Ada, H100, H200, B200, RTX 5090, RTX PRO 5000/6000 Blackwell). `JoyAIVideoPipeline.warmup()` auto-detects per-GPU `JOYOMNI_SAGE_ATTN` / `JOYOMNI_FP8_FAST_ACCUM` (enabled for GeForce, disabled for Workstation/Datacenter) and `JOYOMNI_LOW_VRAM` (`1` under 64 GB VRAM, `0` for ≥ 64 GB cards), requiring ≥ 32 GB VRAM for 480p24 and ≥ 48 GB for 720p16. On startup, `JoyAIVideoPipeline.warmup()` downloads missing `JoyAI-Video-Edit` and `MiMo-VL-7B-RL-2508` weights into `ENGINE_VIDEO_MODEL_DIR` (default `/models/checkpoints`).
 - **S3 Compile Cache Auto-Warm**:
   - `apps/api` checks `S3_BUCKET` (`ObjectStorage`) per GPU model (`engine-cache/compile/<gpu-slug>.tar.zst`) and injects presigned S3 GET or PUT URLs into the spawned engine.
@@ -147,9 +147,7 @@ ENGINE_VIDEO_OUTPUT_WIDTH=1248 ENGINE_VIDEO_OUTPUT_HEIGHT=720 \
 metamorph-engine
 ```
 
-> **Voice-only (`:voice`)**: Seed-VC uses ~0.5 GB VRAM and runs real-time on any CUDA GPU with ≥ 4 GB VRAM (including Turing **T4 `sm_75`** with `ENGINE_DTYPE=float16`, L4, and RTX 3060/4060+).
->
-> **GPU VM Bootstrap (EC2, GCP, RunPod, bare-metal)**: Use [`apps/engine-py/scripts/setup_gpu_vm.sh`](../apps/engine-py/scripts/setup_gpu_vm.sh) (`--mode voice` for ≥ 4 GB CC ≥ 7.0 GPUs, or `--mode full` for ≥ 32 GB `sm_89+` Ada/Hopper/Blackwell GPUs with CUDA 12.8+, including automatic patched SageAttention 2.2.0 builds on GeForce GPUs such as RTX 5090) to validate GPU requirements, set up a `uv` Python 3.12 venv, and generate a ready-to-source `.env` file (`engine-<mode>.env`).
+> **Voice-only (`:voice`)**: Seed-VC uses ~1.5–2 GB VRAM with CUDA graphs and runs real-time on any CUDA GPU with ≥ 4 GB VRAM (including L4 and RTX 3060/4060+).
 
 ### CI/CD (GitHub Actions -> Docker Hub)
 
@@ -187,18 +185,17 @@ metamorph-engine
 | `ENGINE_VIDEO_COMPILE_MODE`                                     | `auto`                                         | xVAE `torch.compile` mode (`auto`/`default`/`reduce-overhead`/`max-autotune-no-cudagraphs`/`none`); `auto` reuses seeded cache if present, else `default` |
 | `ENGINE_VOICE_MODEL_DIR`                                        | `/models`                                      | Directory containing baked Seed-VC + pruned XLSR-L12 weights                                                                                              |
 | `ENGINE_VOICE_SAMPLE_RATE`                                      | `22050`                                        | Seed-VC sample rate                                                                                                                                       |
-| `ENGINE_VOICE_DIFFUSION_STEPS`                                  | `20`                                           | Seed-VC live Euler ODE steps                                                                                                                              |
-| `ENGINE_VOICE_CFG_RATE` / `_VAD_THRESHOLD`                      | `0.7` / `0.5`                                  | Classifier-free guidance rate and Silero VAD speech probability threshold (`0.0` disables gating)                                                         |
+| `ENGINE_VOICE_DIFFUSION_STEPS`                                  | `30`                                           | Seed-VC live Euler ODE steps                                                                                                                              |
+| `ENGINE_VOICE_CFG_RATE` / `_VAD_THRESHOLD`                      | `0.75` / `0.5`                                 | Classifier-free guidance rate and Silero VAD speech probability threshold (`0.0` disables gating)                                                         |
 
 ## Commands
 
 Run from the repository root:
 
-| Command                                                            | Action                                                                                      |
-| :----------------------------------------------------------------- | :------------------------------------------------------------------------------------------ |
-| `uv sync --all-packages`                                           | Sync workspace runtime and dev/test dependencies                                            |
-| `uv sync --all-packages --extra gpu`                               | Install optional CUDA/ML packages on GPU hosts                                              |
-| `uv run pytest -v`                                                 | Run full CPU test suite (`ENGINE_BACKEND=mock`)                                             |
-| `uv run --package metamorph-engine metamorph-engine`               | Start the unified inference server                                                          |
-| `bash apps/engine-py/scripts/setup_gpu_vm.sh --mode <voice\|full>` | Bootstrap any supported Linux NVIDIA GPU VM (`voice` or `full`) with optional S3 cache URLs |
-| `pnpm format:check && pnpm lint && pnpm typecheck`                 | Full repo formatting, lint, and type verification                                           |
+| Command                                              | Action                                            |
+| :--------------------------------------------------- | :------------------------------------------------ |
+| `uv sync --all-packages`                             | Sync workspace runtime and dev/test dependencies  |
+| `uv sync --all-packages --extra gpu`                 | Install optional CUDA/ML packages on GPU hosts    |
+| `uv run pytest -v`                                   | Run full CPU test suite (`ENGINE_BACKEND=mock`)   |
+| `uv run --package metamorph-engine metamorph-engine` | Start the unified inference server                |
+| `pnpm format:check && pnpm lint && pnpm typecheck`   | Full repo formatting, lint, and type verification |
