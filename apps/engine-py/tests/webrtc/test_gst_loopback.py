@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import threading
 import time
@@ -205,10 +206,13 @@ async def test_gst_webrtc_end_to_end_h264_opus_datachannel_loopback() -> None:
         offer_holder: list[Any] = []
 
         def _on_offer_created(promise: Any, _u: Any) -> None:
-            offer_holder.append(promise.get_reply().get_value("offer"))
+            reply = promise.get_reply()
+            offer = reply.get_value("offer")
+            offer_holder.append(offer.copy() if hasattr(offer, "copy") else offer)
             offer_ready.set()
 
-        wb.emit("create-offer", None, gst.Promise.new_with_change_func(_on_offer_created, None))
+        offer_promise = gst.Promise.new_with_change_func(_on_offer_created, None)
+        wb.emit("create-offer", None, offer_promise)
         assert offer_ready.wait(timeout=5.0)
         offer_desc = offer_holder[0]
         wb.emit("set-local-description", offer_desc, gst.Promise.new())
@@ -251,8 +255,104 @@ async def test_gst_webrtc_end_to_end_h264_opus_datachannel_loopback() -> None:
         assert received_audio_in >= 2, f"Expected >=2 audio chunks in, got {received_audio_in}"
         assert client_rx_video >= 2, f"Expected >=2 video RTP packets out, got {client_rx_video}"
         assert client_rx_audio >= 2, f"Expected >=2 audio RTP packets out, got {client_rx_audio}"
+
+        # Exercise live RTCP stats polling, ABR encoder updates, and forced keyframe under GC
+        await answerer.collect_network_feedback()
+        answerer.update_video_bitrate(300_000)
+        answerer.update_audio_fec(20)
+        answerer.request_keyframe()
+        gc.collect()
     finally:
         offer_pipe.set_state(gst.State.NULL)
         await manager.stop_stream(stream)
         await answerer.close()
         await manager.shutdown_pipelines()
+
+
+@pytest.mark.asyncio
+async def test_gst_webrtc_voice_only_chrome_offer_stats_and_ice_restart() -> None:
+    """Exercise voice-only Chrome SDP offer, RTCP stats extraction, and ICE restart."""
+    settings = EngineSettings(
+        backend="mock",
+        enable_voice=True,
+        enable_video=False,
+        av_sync_enabled=False,
+        webrtc_ice_gather_timeout_s=1.0,
+    )
+    loop = asyncio.get_running_loop()
+
+    async def _noop(*_args: Any) -> None:
+        return None
+
+    peer = GstWebRtcPeerTransport(
+        peer_id="voice-only-peer",
+        settings=settings,
+        callbacks=PeerCallbacks(
+            on_video_frame=_noop,
+            on_audio_chunk=_noop,
+            on_control_message=_noop,
+            on_control_open=_noop,
+            on_disconnected=_noop,
+        ),
+        loop=loop,
+    )
+    fp = "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:" * 2
+    fp = fp[:-1]
+    offer = (
+        "v=0\r\n"
+        "o=- 1234567890123456789 2 IN IP4 127.0.0.1\r\n"
+        "s=-\r\n"
+        "t=0 0\r\n"
+        "a=group:BUNDLE 0 1\r\n"
+        "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+        "c=IN IP4 0.0.0.0\r\n"
+        "a=ice-ufrag:abcd\r\n"
+        "a=ice-pwd:abcdefghijklmnopqrstuvwx\r\n"
+        "a=ice-options:trickle\r\n"
+        f"a=fingerprint:sha-256 {fp}\r\n"
+        "a=setup:actpass\r\n"
+        "a=mid:0\r\n"
+        "a=sendrecv\r\n"
+        "a=rtcp-mux\r\n"
+        "a=rtpmap:111 opus/48000/2\r\n"
+        "a=fmtp:111 minptime=10;useinbandfec=1\r\n"
+        "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"
+        "c=IN IP4 0.0.0.0\r\n"
+        "a=ice-ufrag:abcd\r\n"
+        "a=ice-pwd:abcdefghijklmnopqrstuvwx\r\n"
+        f"a=fingerprint:sha-256 {fp}\r\n"
+        "a=setup:actpass\r\n"
+        "a=mid:1\r\n"
+        "a=sctp-port:5000\r\n"
+    )
+    restart_offer = (
+        offer.replace("o=- 1234567890123456789 2 ", "o=- 1234567890123456789 3 ")
+        .replace("a=ice-ufrag:abcd", "a=ice-ufrag:efgh")
+        .replace("a=ice-pwd:abcdefghijklmnopqrstuvwx", "a=ice-pwd:zyxwvutsrqponmlkjihgfedc")
+    )
+    try:
+        answer = await peer.accept_offer(
+            offer,
+            ice_servers=[],
+            enable_video=False,
+            enable_audio=True,
+            video_in_size=(160, 120),
+            video_out_size=(160, 120),
+            video_fps=15,
+            video_bitrate=400_000,
+            audio_sample_rate=22050,
+        )
+        gc.collect()
+        assert "m=audio" in answer
+        assert "a=sendrecv" in answer
+        assert "m=application" in answer
+
+        await peer.collect_network_feedback()
+        gc.collect()
+
+        restarted_answer = await peer.restart_ice(restart_offer, ice_servers=[])
+        gc.collect()
+        assert "m=audio" in restarted_answer
+    finally:
+        await peer.close()
+        gc.collect()

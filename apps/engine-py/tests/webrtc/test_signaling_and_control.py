@@ -185,3 +185,36 @@ def test_load_gst_modules_imports_gi_repository_namespaces_via_meta_path() -> No
     assert ("GLib", "2.0") in required
     assert ("GstWebRTC", "1.0") in required
     assert "gi.repository" not in imported
+
+
+def test_parse_offer_sdp_codecs_handles_bundle_only_port_zero() -> None:
+    """RFC 8843 port-0 m-lines with a=bundle-only remain active; plain port-0 is rejected."""
+    bundle_sdp = (
+        "v=0\r\n"
+        "m=video 9 UDP/TLS/RTP/SAVPF 102\r\n"
+        "a=mid:video0\r\n"
+        "a=rtpmap:102 H264/90000\r\n"
+        "m=audio 0 UDP/TLS/RTP/SAVPF 111\r\n"
+        "a=bundle-only\r\n"
+        "a=mid:audio1\r\n"
+        "a=rtpmap:111 OPUS/48000/2\r\n"
+    )
+    info = parse_offer_sdp_codecs(bundle_sdp)
+    assert info.has_video is True
+    assert info.has_audio is True
+    assert info.media_order == ("video", "audio")
+    assert info.audio_pt == 111
+
+    rejected_sdp = (
+        "v=0\r\n"
+        "m=video 9 UDP/TLS/RTP/SAVPF 102\r\n"
+        "a=mid:video0\r\n"
+        "a=rtpmap:102 H264/90000\r\n"
+        "m=audio 0 UDP/TLS/RTP/SAVPF 111\r\n"
+        "a=mid:audio1\r\n"
+        "a=rtpmap:111 OPUS/48000/2\r\n"
+    )
+    rejected = parse_offer_sdp_codecs(rejected_sdp)
+    assert rejected.has_video is True
+    assert rejected.has_audio is False
+    assert rejected.media_order == ("video",)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 from _testing import SAMPLE_OFFER_SDP, mint_jwt
 from conftest import build_engine_test_settings, create_mock_engine_app
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -10,6 +12,7 @@ from metamorph_engine.webrtc.abr import (
     AdaptiveBitrateController,
     NetworkFeedback,
     compute_opus_fec_loss_pct,
+    extract_gst_stats_entries,
     parse_webrtc_stats_entries,
 )
 
@@ -152,3 +155,47 @@ def test_http_ice_restart_renegotiates_existing_peer_and_rejects_stale_peer(
             json={"peer_id": "unknown-peer", "sdp": SAMPLE_OFFER_SDP},
         )
         assert stale.status_code == 404
+
+
+def test_extract_gst_stats_entries_detaches_glib_enums_and_objects() -> None:
+    """Stats extraction must materialize plain Python primitives before promise release."""
+
+    class _FakeStruct:
+        def __init__(self, name: str, fields: dict[str, object]) -> None:
+            self._name = name
+            self._keys = list(fields.keys())
+            self._fields = fields
+
+        def get_name(self) -> str:
+            return self._name
+
+        def n_fields(self) -> int:
+            return len(self._keys)
+
+        def nth_field_name(self, idx: int) -> str:
+            return self._keys[idx]
+
+        def get_value(self, name: str) -> object:
+            return self._fields[name]
+
+        def foreach(self, *_args: object) -> bool:
+            return True
+
+    inner = _FakeStruct(
+        "remote-inbound-rtp",
+        {
+            "type": SimpleNamespace(value_nick="remote-inbound-rtp"),
+            "fraction-lost": 0.05,
+            "round-trip-time": 0.12,
+            "nested-boxed": object(),
+        },
+    )
+    outer = _FakeStruct("application/x-gst-webrtc-stats", {"stat0": inner})
+    entries = extract_gst_stats_entries(outer)
+    assert len(entries) == 1
+    assert entries[0]["type"] == "remote-inbound-rtp"
+    assert isinstance(entries[0]["nested-boxed"], str)
+    fb = parse_webrtc_stats_entries(entries)
+    assert fb is not None
+    assert abs(fb.loss_fraction - 0.05) < 1e-6
+    assert fb.rtt_ms is not None and abs(fb.rtt_ms - 120.0) < 1e-3

@@ -484,7 +484,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
             return
 
         if crop is not None:
-            set_if_property(crop, "aspect-ratio", gst.Fraction(w_in, h_in))
+            gst.util_set_object_arg(crop, "aspect-ratio", f"{w_in}/{h_in}")
             elems.extend([conv, crop, scale, capsf, appsink])
         else:
             elems.extend([conv, scale, capsf, appsink])
@@ -573,7 +573,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         sample = sink.emit("pull-sample")
         if sample is None or self._closed:
             return gst.FlowReturn.OK
-        extracted = extract_i420_from_sample(sample, self._rt.GstVideo)
+        extracted = extract_i420_from_sample(sample, gst, self._rt.GstVideo)
         if extracted is None:
             return gst.FlowReturn.OK
         i420, w, h = extracted
@@ -819,10 +819,17 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         remote_set_fut: asyncio.Future[None] = self._loop.create_future()
 
         def _on_remote_set(promise: Any, _user_data: Any) -> None:
-            promise.wait()
+            reply = promise.get_reply()
+            err_msg = self._extract_promise_error(reply)
             if not remote_set_fut.done():
                 with contextlib.suppress(RuntimeError):
-                    self._loop.call_soon_threadsafe(remote_set_fut.set_result, None)
+                    if err_msg is not None:
+                        self._loop.call_soon_threadsafe(
+                            remote_set_fut.set_exception,
+                            RuntimeError(f"webrtcbin set-remote-description failed: {err_msg}"),
+                        )
+                    else:
+                        self._loop.call_soon_threadsafe(remote_set_fut.set_result, None)
 
         promise_remote = gst.Promise.new_with_change_func(_on_remote_set, None)
         webrtc.emit("set-remote-description", offer_desc, promise_remote)
@@ -841,6 +848,13 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
                     with contextlib.suppress(RuntimeError):
                         self._loop.call_soon_threadsafe(answer_fut.set_exception, err)
                 return
+            err_msg = self._extract_promise_error(reply)
+            if err_msg is not None:
+                err = RuntimeError(f"webrtcbin create-answer failed: {err_msg}")
+                if not answer_fut.done():
+                    with contextlib.suppress(RuntimeError):
+                        self._loop.call_soon_threadsafe(answer_fut.set_exception, err)
+                return
             ans = reply.get_value("answer")
             if ans is None:
                 err = RuntimeError("webrtcbin create-answer reply missing 'answer'.")
@@ -848,9 +862,12 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
                     with contextlib.suppress(RuntimeError):
                         self._loop.call_soon_threadsafe(answer_fut.set_exception, err)
                 return
+            # `reply.get_value("answer")` returns a borrowed pointer owned by `promise`;
+            # deep-copy it before the callback returns and GStreamer frees the promise.
+            ans_copy = ans.copy() if hasattr(ans, "copy") else ans
             if not answer_fut.done():
                 with contextlib.suppress(RuntimeError):
-                    self._loop.call_soon_threadsafe(answer_fut.set_result, ans)
+                    self._loop.call_soon_threadsafe(answer_fut.set_result, ans_copy)
 
         promise_ans = gst.Promise.new_with_change_func(_on_answer_created, None)
         webrtc.emit("create-answer", None, promise_ans)
@@ -860,10 +877,17 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         local_set_fut: asyncio.Future[None] = self._loop.create_future()
 
         def _on_local_set(promise: Any, _user_data: Any) -> None:
-            promise.wait()
+            reply = promise.get_reply()
+            err_msg = self._extract_promise_error(reply)
             if not local_set_fut.done():
                 with contextlib.suppress(RuntimeError):
-                    self._loop.call_soon_threadsafe(local_set_fut.set_result, None)
+                    if err_msg is not None:
+                        self._loop.call_soon_threadsafe(
+                            local_set_fut.set_exception,
+                            RuntimeError(f"webrtcbin set-local-description failed: {err_msg}"),
+                        )
+                    else:
+                        self._loop.call_soon_threadsafe(local_set_fut.set_result, None)
 
         promise_local = gst.Promise.new_with_change_func(_on_local_set, None)
         webrtc.emit("set-local-description", answer_desc, promise_local)
@@ -943,9 +967,30 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         buf.duration = duration_ns
         self._audio_appsrc.emit("push-buffer", buf)
 
+    @staticmethod
+    def _extract_promise_error(reply: Any) -> str | None:
+        if reply is None:
+            return None
+        try:
+            if hasattr(reply, "has_field") and not reply.has_field("error"):
+                return None
+            err = reply.get_value("error")
+        except Exception:
+            return None
+        if err is None:
+            return None
+        return str(getattr(err, "message", err))
+
     def _enable_transceiver_nack(self, webrtc: Any) -> None:
         """Enable RTCP NACK retransmission on all active `webrtcbin` transceivers."""
-        for idx in range(8):
+        count = 0
+        try:
+            trs = webrtc.emit("get-transceivers")
+            if trs is not None and hasattr(trs, "len"):
+                count = int(trs.len)
+        except Exception:
+            count = 8
+        for idx in range(count):
             try:
                 transceiver = webrtc.emit("get-transceiver", idx)
             except Exception:
@@ -980,21 +1025,22 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
             return None
         gst = self._rt.Gst
         webrtc = self._webrtc
-        stats_fut: asyncio.Future[Any] = self._loop.create_future()
+        stats_fut: asyncio.Future[list[dict[str, Any]]] = self._loop.create_future()
 
         def _on_stats(promise: Any, _user_data: Any) -> None:
+            # Extract plain Python dicts synchronously while `promise` owns the GstStructure.
             reply = promise.get_reply()
+            entries = extract_gst_stats_entries(reply)
             if not stats_fut.done():
                 with contextlib.suppress(RuntimeError):
-                    self._loop.call_soon_threadsafe(stats_fut.set_result, reply)
+                    self._loop.call_soon_threadsafe(stats_fut.set_result, entries)
 
         promise = gst.Promise.new_with_change_func(_on_stats, None)
         webrtc.emit("get-stats", None, promise)
         try:
-            reply = await asyncio.wait_for(stats_fut, timeout=1.0)
+            entries = await asyncio.wait_for(stats_fut, timeout=1.0)
         except TimeoutError:
             return None
-        entries = extract_gst_stats_entries(reply)
         return parse_webrtc_stats_entries(entries)
 
     async def restart_ice(
@@ -1032,16 +1078,20 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         remote_set_fut: asyncio.Future[None] = self._loop.create_future()
 
         def _on_remote_set(promise: Any, _user_data: Any) -> None:
-            promise.wait()
+            reply = promise.get_reply()
+            err_msg = self._extract_promise_error(reply)
             if not remote_set_fut.done():
                 with contextlib.suppress(RuntimeError):
-                    self._loop.call_soon_threadsafe(remote_set_fut.set_result, None)
+                    if err_msg is not None:
+                        self._loop.call_soon_threadsafe(
+                            remote_set_fut.set_exception,
+                            RuntimeError(f"webrtcbin ICE restart set-remote failed: {err_msg}"),
+                        )
+                    else:
+                        self._loop.call_soon_threadsafe(remote_set_fut.set_result, None)
 
-        webrtc.emit(
-            "set-remote-description",
-            offer_desc,
-            gst.Promise.new_with_change_func(_on_remote_set, None),
-        )
+        promise_remote = gst.Promise.new_with_change_func(_on_remote_set, None)
+        webrtc.emit("set-remote-description", offer_desc, promise_remote)
         await asyncio.wait_for(remote_set_fut, timeout=5.0)
         self._enable_transceiver_nack(webrtc)
 
@@ -1049,6 +1099,13 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
 
         def _on_answer_created(promise: Any, _user_data: Any) -> None:
             reply = promise.get_reply()
+            err_msg = self._extract_promise_error(reply)
+            if err_msg is not None:
+                err = RuntimeError(f"webrtcbin ICE restart create-answer failed: {err_msg}")
+                if not answer_fut.done():
+                    with contextlib.suppress(RuntimeError):
+                        self._loop.call_soon_threadsafe(answer_fut.set_exception, err)
+                return
             ans = reply.get_value("answer") if reply is not None else None
             if ans is None:
                 err = RuntimeError("webrtcbin ICE restart create-answer returned empty answer.")
@@ -1056,28 +1113,32 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
                     with contextlib.suppress(RuntimeError):
                         self._loop.call_soon_threadsafe(answer_fut.set_exception, err)
                 return
+            ans_copy = ans.copy() if hasattr(ans, "copy") else ans
             if not answer_fut.done():
                 with contextlib.suppress(RuntimeError):
-                    self._loop.call_soon_threadsafe(answer_fut.set_result, ans)
+                    self._loop.call_soon_threadsafe(answer_fut.set_result, ans_copy)
 
-        webrtc.emit(
-            "create-answer", None, gst.Promise.new_with_change_func(_on_answer_created, None)
-        )
+        promise_ans = gst.Promise.new_with_change_func(_on_answer_created, None)
+        webrtc.emit("create-answer", None, promise_ans)
         answer_desc = await asyncio.wait_for(answer_fut, timeout=5.0)
 
         local_set_fut: asyncio.Future[None] = self._loop.create_future()
 
         def _on_local_set(promise: Any, _user_data: Any) -> None:
-            promise.wait()
+            reply = promise.get_reply()
+            err_msg = self._extract_promise_error(reply)
             if not local_set_fut.done():
                 with contextlib.suppress(RuntimeError):
-                    self._loop.call_soon_threadsafe(local_set_fut.set_result, None)
+                    if err_msg is not None:
+                        self._loop.call_soon_threadsafe(
+                            local_set_fut.set_exception,
+                            RuntimeError(f"webrtcbin ICE restart set-local failed: {err_msg}"),
+                        )
+                    else:
+                        self._loop.call_soon_threadsafe(local_set_fut.set_result, None)
 
-        webrtc.emit(
-            "set-local-description",
-            answer_desc,
-            gst.Promise.new_with_change_func(_on_local_set, None),
-        )
+        promise_local = gst.Promise.new_with_change_func(_on_local_set, None)
+        webrtc.emit("set-local-description", answer_desc, promise_local)
         await asyncio.wait_for(local_set_fut, timeout=5.0)
 
         if (

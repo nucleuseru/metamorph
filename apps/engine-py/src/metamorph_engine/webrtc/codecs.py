@@ -177,8 +177,9 @@ def parse_offer_sdp_codecs(sdp_text: str) -> OfferMediaInfo:
         if media not in ("video", "audio"):
             continue
         m_parts = lines[0][2:].split()
-        # Port 0 means rejected/disabled m-line
-        if len(m_parts) >= 2 and m_parts[1] == "0":
+        # Port 0 rejects an m-line EXCEPT when RFC 8843 `a=bundle-only` marks a bundled track.
+        is_bundle_only = any(line == "a=bundle-only" for line in lines)
+        if len(m_parts) >= 2 and m_parts[1] == "0" and not is_bundle_only:
             continue
         if any(line == "a=inactive" for line in lines):
             continue
@@ -389,14 +390,18 @@ def create_h264_decoder(gst: Any, *, use_nvdec: bool) -> tuple[Any, str]:
     return dec, "avdec_h264"
 
 
-def extract_i420_from_sample(sample: Any, gst_video: Any) -> tuple[np.ndarray, int, int] | None:
+def extract_i420_from_sample(
+    sample: Any,
+    gst: Any,
+    gst_video: Any,
+) -> tuple[np.ndarray, int, int] | None:
     """Extract tightly packed uint8 I420 `(H * 3 // 2, W)` from a GStreamer `GstSample`."""
     caps = sample.get_caps()
     buf = sample.get_buffer()
     if caps is None or buf is None:
         return None
-    vinfo = gst_video.VideoInfo()
-    if not vinfo.from_caps(caps):
+    vinfo = gst_video.VideoInfo.new_from_caps(caps)
+    if vinfo is None:
         return None
     w = int(vinfo.width)
     h = int(vinfo.height)
@@ -404,7 +409,7 @@ def extract_i420_from_sample(sample: Any, gst_video: Any) -> tuple[np.ndarray, i
         return None
 
     vmeta = gst_video.buffer_get_video_meta(buf)
-    ok, map_info = buf.map(1)  # Gst.MapFlags.READ == 1
+    ok, map_info = buf.map(gst.MapFlags.READ)
     if not ok:
         return None
     try:
@@ -472,7 +477,7 @@ def make_i420_gst_buffer(
         width,
         height,
         3,
-        [0, y_size, y_size + uv_size],
-        [width, width // 2, width // 2],
+        [0, y_size, y_size + uv_size, 0],
+        [width, width // 2, width // 2, 0],
     )
     return buf

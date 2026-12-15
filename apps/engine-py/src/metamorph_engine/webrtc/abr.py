@@ -40,8 +40,26 @@ def _as_finite_float(val: Any) -> float | None:
     return f if math.isfinite(f) else None
 
 
+def _to_plain_stat_value(val: Any) -> Any:
+    """Copy a GStreamer stat field value into a detached Python primitive.
+
+    `Gst.Structure.get_value()` inside a `Gst.Promise` callback can return borrowed
+    GLib/GStreamer boxed pointers that become dangling once the promise is freed.
+    """
+    if val is None or isinstance(val, bool | int | float | str):
+        return val
+    nick = getattr(val, "value_nick", None)
+    if isinstance(nick, str):
+        return nick
+    return str(val)
+
+
 def extract_gst_stats_entries(stats_struct: Any) -> list[dict[str, Any]]:
-    """Convert a GStreamer `webrtcbin` `get-stats` `Gst.Structure` into plain Python dicts."""
+    """Convert a GStreamer `webrtcbin` `get-stats` `Gst.Structure` into plain Python dicts.
+
+    Must be called while the owning `Gst.Promise` is still alive; every extracted value
+    is converted to a detached Python primitive so no borrowed C pointers escape.
+    """
     if stats_struct is None:
         return []
     entries: list[dict[str, Any]] = []
@@ -56,14 +74,14 @@ def extract_gst_stats_entries(stats_struct: Any) -> list[dict[str, Any]]:
             if hasattr(inner_id, "to_string"):
                 key = str(inner_id.to_string())
             # GLib GQuark -> string via value.nth_field_name is handled below if int
-            item[key] = inner_val
+            item[key] = _to_plain_stat_value(inner_val)
             return True
 
         if hasattr(value, "n_fields") and hasattr(value, "nth_field_name"):
             for idx in range(int(value.n_fields())):
                 fname = str(value.nth_field_name(idx))
                 try:
-                    item[fname] = value.get_value(fname)
+                    item[fname] = _to_plain_stat_value(value.get_value(fname))
                 except Exception:
                     continue
         else:

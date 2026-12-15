@@ -162,14 +162,13 @@ min-port=${COTURN_MIN_PORT_VAL}
 max-port=${COTURN_MAX_PORT_VAL}
 realm=metamorph.live
 fingerprint
-lt-cred-mech
 use-auth-secret
 static-auth-secret=${COTURN_SECRET_VAL}
 no-cli
-no-tlsv1
-no-tlsv1_1
+no-tls
+no-dtls
 no-multicast-peers
-no-loopback-peers
+pidfile=/var/tmp/turnserver.pid
 denied-peer-ip=0.0.0.0-0.255.255.255
 denied-peer-ip=10.0.0.0-10.255.255.255
 denied-peer-ip=100.64.0.0-100.127.255.255
