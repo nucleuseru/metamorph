@@ -19,10 +19,14 @@ import numpy as np
 from metamorph_engine.config import EngineSettings
 from metamorph_engine.server.protocol import AudioCodec, FrameFlags
 from metamorph_engine.voice.accel import (
+    CfmGraphCache,
+    HiftGraphCache,
+    XlsrGraphCache,
     compute_needed_hift_mel_frames,
     configure_torch_cuda_backends,
     fast_length_regulate,
     fold_all_weight_norms,
+    patch_hift_generator,
     patch_seedvc_dit_and_cfm,
 )
 from metamorph_engine.voice.base import (
@@ -44,15 +48,15 @@ logger = logging.getLogger("metamorph_engine.voice.seedvc")
 
 VOICE_BLOCK_TIME_S = 0.32
 VOICE_CROSSFADE_S = 0.08
-VOICE_EXTRA_CONTEXT_LEFT_S = 2.5
-VOICE_EXTRA_DIT_CONTEXT_LEFT_S = 0.5
-VOICE_EXTRA_CONTEXT_RIGHT_S = 0.12
+VOICE_EXTRA_CONTEXT_LEFT_S = 6.0
+VOICE_EXTRA_DIT_CONTEXT_LEFT_S = 3.0
+VOICE_EXTRA_CONTEXT_RIGHT_S = 0.16
 VOICE_WARMUP_DIFFUSION_STEPS = 2
-VOICE_MAX_PROMPT_LENGTH_S = 4.0
+VOICE_MAX_PROMPT_LENGTH_S = 12.0
 VOICE_DTYPE = "auto"
 VOICE_VAD_HANGOVER_S = 0.30
 VOICE_VAD_RELEASE_MARGIN = 0.15
-VOICE_HIFT_LEFT_CONTEXT_S = 0.25
+VOICE_HIFT_LEFT_CONTEXT_S = 0.35
 
 
 def _file_size_or_none(path: str | Path) -> int | None:
@@ -214,7 +218,7 @@ def _ensure_librosa_importable() -> None:
 
     `vendor/seed-vc/modules/audio.py` only imports `librosa.filters.mel`, so
     always shimming it in pure NumPy avoids importing slow or fragile system
-    `librosa`, `numba`, and `llvmlite` packages (e.g. in Colab venvs).
+    `librosa`, `numba`, and `llvmlite` packages.
     """
     if "librosa.filters" in sys.modules:
         return
@@ -306,6 +310,9 @@ class _LoadedSeedVC:
         vocoder_fn: Any,
         campplus_model: Any,
         to_mel: Any,
+        xlsr_graph_cache: XlsrGraphCache,
+        cfm_graph_cache: CfmGraphCache,
+        hift_graph_cache: HiftGraphCache,
     ) -> None:
         self.torch = torch_mod
         self.torchaudio = torchaudio_mod
@@ -320,6 +327,9 @@ class _LoadedSeedVC:
         self.vocoder_fn = vocoder_fn
         self.campplus_model = campplus_model
         self.to_mel = to_mel
+        self.xlsr_graph_cache = xlsr_graph_cache
+        self.cfm_graph_cache = cfm_graph_cache
+        self.hift_graph_cache = hift_graph_cache
 
 
 class SeedVCVoiceSession(VoiceSession):
@@ -827,6 +837,7 @@ class SeedVCVoicePipeline(VoicePipeline):
         hift_gen.eval()
         hift_gen = _to_device_float32(hift_gen, device)
         fold_all_weight_norms(hift_gen, torch)
+        patch_hift_generator(hift_gen, torch, device, mixed_precision=False)
         patch_seedvc_dit_and_cfm(model, torch, torch_f)
         vocoder_fn = hift_gen
 
@@ -855,7 +866,12 @@ class SeedVCVoicePipeline(VoicePipeline):
                 outputs = w2v(inp)
             return outputs.last_hidden_state.float()
 
-        semantic_fn_streaming = semantic_fn
+        xlsr_graph_cache = XlsrGraphCache(torch, device, semantic_fn, enabled=True)
+        cfm_graph_cache = CfmGraphCache(torch, torch_f, device, dtype, model, enabled=True)
+        hift_graph_cache = HiftGraphCache(torch, device, vocoder_fn, enabled=True)
+
+        def semantic_fn_streaming(waves_16k: Any) -> Any:
+            return xlsr_graph_cache.run(waves_16k, stream=self.cuda_stream)
 
         spect_cfg = config["preprocess_params"]["spect_params"]
         mel_fn_args = {
@@ -886,6 +902,9 @@ class SeedVCVoicePipeline(VoicePipeline):
             vocoder_fn=vocoder_fn,
             campplus_model=campplus_model,
             to_mel=to_mel,
+            xlsr_graph_cache=xlsr_graph_cache,
+            cfm_graph_cache=cfm_graph_cache,
+            hift_graph_cache=hift_graph_cache,
         )
 
         # Fast warmup pass (2 steps by default) to initialize CUDA/cuBLAS/cuDNN/mel caches
@@ -1020,17 +1039,27 @@ class SeedVCVoicePipeline(VoicePipeline):
         )
         cat_cond = torch.cat([self._prompt_condition, cond], dim=1)
 
-        with torch.autocast(device_type=loaded.device.type, dtype=loaded.dtype):
-            vc_target = loaded.model.cfm.inference(
+        if getattr(loaded.device, "type", None) == "cuda":
+            vc_target = loaded.cfm_graph_cache.run(
                 cat_cond,
-                torch.LongTensor([cat_cond.size(1)]).to(self._mel2.device),
                 self._mel2,
                 self._style2,
-                None,
-                n_timesteps=diffusion_steps,
-                inference_cfg_rate=cfg_rate,
+                diffusion_steps=diffusion_steps,
+                cfg_rate=cfg_rate,
+                stream=self.cuda_stream,
             )
-            vc_target = vc_target[:, :, self._mel2.size(-1) :]
+        else:
+            with torch.autocast(device_type=loaded.device.type, dtype=loaded.dtype):
+                vc_target = loaded.model.cfm.inference(
+                    cat_cond,
+                    torch.LongTensor([cat_cond.size(1)]).to(self._mel2.device),
+                    self._mel2,
+                    self._style2,
+                    None,
+                    n_timesteps=diffusion_steps,
+                    inference_cfg_rate=cfg_rate,
+                )
+                vc_target = vc_target[:, :, self._mel2.size(-1) :]
 
         output_len = return_length * loaded.sr // 50
         tail_len = skip_tail * loaded.sr // 50
@@ -1044,7 +1073,14 @@ class SeedVCVoicePipeline(VoicePipeline):
         if vc_target.size(-1) > needed_mel_frames:
             vc_target = vc_target[:, :, -needed_mel_frames:]
 
-        vc_wave = loaded.vocoder_fn(vc_target.float()).squeeze()
+        # Keep HiFT call boundary outside autocast; patched HiFT handles conv bf16 internally.
+        if (
+            getattr(loaded.vocoder_fn, "_metamorph_patched_hift", False)
+            and getattr(loaded.device, "type", None) == "cuda"
+        ):
+            vc_wave = loaded.hift_graph_cache.run(vc_target.float(), stream=self.cuda_stream)
+        else:
+            vc_wave = loaded.vocoder_fn(vc_target.float()).squeeze()
 
         end_idx = -tail_len if tail_len > 0 else None
         return vc_wave[-output_len - tail_len : end_idx]
@@ -1053,6 +1089,10 @@ class SeedVCVoicePipeline(VoicePipeline):
         return SeedVCVoiceSession(self, config)
 
     def close(self) -> None:
+        if self._loaded is not None:
+            self._loaded.xlsr_graph_cache.clear()
+            self._loaded.cfm_graph_cache.clear()
+            self._loaded.hift_graph_cache.clear()
         self._prompt_condition = None
         self._mel2 = None
         self._style2 = None

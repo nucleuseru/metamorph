@@ -15,7 +15,7 @@ export type CacheUrlResolver = (
   contentType: string,
 ) => Effect.Effect<CacheUrlResolution>;
 
-/** Normalizes a GPU name (e.g. `"RTX 5090"`, `"Colab G4"`) into a safe S3 key slug. */
+/** Normalizes a GPU name (e.g. `"RTX 5090"`, `"H200"`) into a safe S3 key slug. */
 export function normalizeGpuCacheSlug(gpuName: string): string {
   const slug = gpuName
     .toLowerCase()

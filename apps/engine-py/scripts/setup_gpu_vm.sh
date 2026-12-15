@@ -245,11 +245,15 @@ else
     if ! compgen -G "${WHEEL_DIR}/joyomni_ops-*.whl" >/dev/null; then
       require_nvcc_128
       log_step "Building joyomni_ops wheel for sm_${CUDA_ARCH}..."
-      rm -rf /tmp/cutlass
+      rm -rf /tmp/cutlass /tmp/joyomni_ops
+      cp -r "${REPO_ROOT}/vendor/JoyAI-Video-Edit/deploy/joyomni_ops" /tmp/joyomni_ops
+      if [[ -f "${REPO_ROOT}/apps/engine-py/patches/joyomni_ops-broadcast-norm.patch" ]]; then
+        (cd /tmp/joyomni_ops && git apply "${REPO_ROOT}/apps/engine-py/patches/joyomni_ops-broadcast-norm.patch")
+      fi
       git clone --filter=blob:none https://github.com/NVIDIA/cutlass.git /tmp/cutlass && git -C /tmp/cutlass checkout dcf215af
       MAX_JOBS="${BUILD_JOBS}" JOYOMNI_OPS_CUTLASS_DIR=/tmp/cutlass JOYOMNI_OPS_CUDA_ARCHS="${CUDA_ARCH}" \
-        uv build --wheel --no-build-isolation --python "$PYTHON_BIN" --out-dir "$WHEEL_DIR" "${REPO_ROOT}/vendor/JoyAI-Video-Edit/deploy/joyomni_ops"
-      rm -rf /tmp/cutlass
+        uv build --wheel --no-build-isolation --python "$PYTHON_BIN" --out-dir "$WHEEL_DIR" /tmp/joyomni_ops
+      rm -rf /tmp/cutlass /tmp/joyomni_ops
       BUILT_WHL="$(compgen -G "${WHEEL_DIR}/joyomni_ops-*.whl" | head -n1 || true)"
       [[ -n "$JOYOMNI_WHEEL_UPLOAD_URL" && -n "$BUILT_WHL" ]] && \
         curl -fsSL -X PUT -H "Content-Type: application/octet-stream" --upload-file "$BUILT_WHL" "$JOYOMNI_WHEEL_UPLOAD_URL" || true

@@ -210,3 +210,43 @@ def test_dlpack_tensor_adapter_preserves_wrapper_across_contiguous() -> None:
     assert unwrapped_attempt is adapter
     assert unwrapped_attempt.__dlpack__(12345) == "capsule"
     assert received_streams == [12345]
+
+
+def test_joyai_runtime_hooks_and_patch_assets_present(monkeypatch: pytest.MonkeyPatch) -> None:
+    """All restored video acceleration hooks run cleanly and patch/script assets exist."""
+    from metamorph_engine.video import accel as video_accel
+
+    called: list[str] = []
+    for fn_name in (
+        "_patch_sgl_fused_ops",
+        "_patch_fp8_gelu_fusion",
+        "_patch_dit_hot_loops",
+        "_patch_graph_runner",
+        "_patch_pipeline_latent_stats",
+        "_patch_load_dit",
+        "_patch_streaming_session",
+    ):
+        monkeypatch.setattr(
+            video_accel,
+            fn_name,
+            lambda *_a, _name=fn_name, **_kw: called.append(_name),
+        )
+    monkeypatch.setattr(
+        "metamorph_engine.video.accel.importlib.import_module",
+        lambda name: SimpleNamespace() if name == "torch" else None,
+    )
+
+    video_accel.install_joyai_runtime_hooks(use_nvenc_pack=True, upscaler=None)
+    assert called == [
+        "_patch_sgl_fused_ops",
+        "_patch_fp8_gelu_fusion",
+        "_patch_dit_hot_loops",
+        "_patch_graph_runner",
+        "_patch_pipeline_latent_stats",
+        "_patch_load_dit",
+        "_patch_streaming_session",
+    ]
+
+    engine_root = Path(__file__).resolve().parents[2]
+    assert (engine_root / "patches" / "joyomni_ops-broadcast-norm.patch").is_file()
+    assert (engine_root / "scripts" / "quantize_dit_fp8.py").is_file()

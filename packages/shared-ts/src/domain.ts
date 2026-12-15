@@ -8,7 +8,7 @@ export type QualityTier = typeof QualityTier.Type;
 export const VideoOrientation = Schema.Literals(["landscape", "portrait"]);
 export type VideoOrientation = typeof VideoOrientation.Type;
 
-export const ProviderName = Schema.Literals(["colab", "vastai", "local"]);
+export const ProviderName = Schema.Literals(["vastai", "local"]);
 export type ProviderName = typeof ProviderName.Type;
 
 export const OrchestratedSessionStatus = Schema.Literals([

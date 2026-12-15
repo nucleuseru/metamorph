@@ -194,15 +194,19 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
 ARG MAX_JOBS=8
 ARG JOYOMNI_OPS_CUDA_ARCHS="89;90a;100a;120a"
 COPY vendor/JoyAI-Video-Edit/deploy/joyomni_ops /tmp/joyomni_ops
+COPY apps/engine-py/patches/joyomni_ops-broadcast-norm.patch /tmp/joyomni_ops-broadcast-norm.patch
 
 RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
-    git clone --filter=blob:none https://github.com/NVIDIA/cutlass.git /tmp/cutlass \
+    cd /tmp/joyomni_ops \
+    && git apply /tmp/joyomni_ops-broadcast-norm.patch \
+    && cd /app \
+    && git clone --filter=blob:none https://github.com/NVIDIA/cutlass.git /tmp/cutlass \
     && git -C /tmp/cutlass checkout dcf215af \
     && MAX_JOBS="${MAX_JOBS}" \
        JOYOMNI_OPS_CUTLASS_DIR=/tmp/cutlass \
        JOYOMNI_OPS_CUDA_ARCHS="${JOYOMNI_OPS_CUDA_ARCHS}" \
        uv pip install --python /app/.venv/bin/python --no-build-isolation --no-deps /tmp/joyomni_ops \
-    && rm -rf /tmp/cutlass /tmp/joyomni_ops
+    && rm -rf /tmp/cutlass /tmp/joyomni_ops /tmp/joyomni_ops-broadcast-norm.patch
 
 # 3) SageAttention 2.2.0 for GeForce GPUs (sm_89 RTX 4090 / sm_120 RTX 5090; datacenter uses SDPA)
 ARG SAGE_EXT_PARALLEL=1

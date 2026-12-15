@@ -68,29 +68,28 @@
   - Generate & apply SQL migrations: `pnpm --filter @metamorph/api db:generate && pnpm --filter @metamorph/api db:migrate`
   - Regenerate Better Auth tables after plugin changes: `pnpm --filter @metamorph/api auth:schema`
 - **Engine JWTs**: [`EngineTokenService`](../apps/api/src/services/engine-tokens.ts) signs EdDSA (Ed25519) JWTs scoped to `aud: instanceId` using `ENGINE_JWT_PRIVATE_KEY` or an auto-generated Ed25519 keypair stored AES-256-GCM encrypted in `engine_signing_key` (derived from `BETTER_AUTH_SECRET`). Engines verify tokens against `ENGINE_JWT_JWKS_URL`.
-- **Orchestrator**: [`apps/api/src/orchestrator`](../apps/api/src/orchestrator) supports **Google Colab REST API** (`colaboratory.googleapis.com` for T4/G4), **Vast.ai REST v0**, and **Local (spawn-on-demand)** providers with ordered failover (`colab,vastai` by default), readiness polling, signed webhook ingestion, and a scoped background orphan/timeout reconciler (`ReconcilerLayer`). Set `ORCHESTRATOR_PROVIDERS=local` in `apps/api/.env` to spawn local `ENGINE_BACKEND=mock` voice/video engines on demand via `uv run` with zero GPU dependencies.
+- **Orchestrator**: [`apps/api/src/orchestrator`](../apps/api/src/orchestrator) supports **Vast.ai REST v0** and **Local (spawn-on-demand)** providers with ordered failover (`vastai` by default), readiness polling, signed webhook ingestion, and a scoped background orphan/timeout reconciler (`ReconcilerLayer`). Set `ORCHESTRATOR_PROVIDERS=local` in `apps/api/.env` to spawn local `ENGINE_BACKEND=mock` voice/video engines on demand via `uv run` with zero GPU dependencies.
 - **Tests**: `pnpm --filter @metamorph/api test` (offline: in-memory repositories, ephemeral Ed25519 keys, mocked HTTP/WS engine servers).
 
 ## Configuration
 
 Copy [`apps/api/.env.example`](../apps/api/.env.example) to `apps/api/.env` (loaded by `dev`/`start` via `NODE_OPTIONS='-r dotenv/config'`).
 
-| Variable                                                                 | Default                     | Description                                                                        |
-| :----------------------------------------------------------------------- | :-------------------------- | :--------------------------------------------------------------------------------- |
-| `PORT` / `API_PUBLIC_URL`                                                | `3001` / `BETTER_AUTH_URL`  | Listen port and public API base URL for webhooks/assets/WS relay                   |
-| `DATABASE_URL`                                                           | required                    | PostgreSQL connection string                                                       |
-| `BETTER_AUTH_SECRET` / `BETTER_AUTH_URL` / `BETTER_AUTH_TRUSTED_ORIGINS` | required / localhost        | Auth secret, base URL, and CORS/CSRF origins                                       |
-| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`                              | unset                       | Enables Google sign-in when both are set                                           |
-| `JWT_ISSUER` / `JWT_AUDIENCE` / `JWT_EXPIRATION_TIME`                    | base URL / base URL / `15m` | Claims and TTL of minted JWTs                                                      |
-| `ENGINE_JWT_PRIVATE_KEY` / `ENGINE_JWT_JWKS_URL`                         | unset                       | Optional static Ed25519 PKCS#8 key and JWKS URL for engine-py                      |
-| `S3_BUCKET` / `S3_REGION` / `S3_ENDPOINT` / `S3_FORCE_PATH_STYLE`        | required / `us-east-1`      | S3-compatible object storage (assets + auto-cached engine artifacts)               |
-| `AUDIO_DENOISE_ENABLED` / `FFMPEG_PATH`                                  | `true` / `ffmpeg`           | Toggle server-side `ref_audio` FFmpeg denoising and binary path                    |
-| `ORCHESTRATOR_PROVIDERS` / `ORCHESTRATOR_ALLOW_OVERRIDES`                | `colab,vastai` / `false`    | Ordered GPU provider list (`colab`, `vastai`, `local`) and override toggle         |
-| `COLAB_REPO_URL` / `COLAB_OAUTH_*` / `COLAB_CREDENTIALS_PATH`            | unset / ADC fallback        | Google Colab REST API repo & OAuth2/ADC credentials (enables `colab` first target) |
-| `LOCAL_ENGINE_BACKEND` / `LOCAL_ENGINE_HOST`                             | `mock` / `127.0.0.1`        | Local provider engine backend (`mock` or `gpu`) and bind host                      |
-| `LOCAL_ENGINE_UV_BIN` / `LOCAL_ENGINE_CWD`                               | `uv` / unset                | `uv` binary path and workspace root for local spawn-on-demand                      |
-| `VASTAI_API_KEY` / `VASTAI_API_URL` / `VASTAI_MAX_PRICE_PER_HR`          | unset / v0 / unset          | Vast.ai REST v0 credentials and price/proxy options                                |
-| `ORCHESTRATOR_STARTUP_TIMEOUT_S` / `ORCHESTRATOR_MAX_SESSION_DURATION_S` | `600` / `7200`              | Provisioning timeout and hard max session duration guardrail                       |
+| Variable                                                                 | Default                     | Description                                                          |
+| :----------------------------------------------------------------------- | :-------------------------- | :------------------------------------------------------------------- |
+| `PORT` / `API_PUBLIC_URL`                                                | `3001` / `BETTER_AUTH_URL`  | Listen port and public API base URL for webhooks/assets/WS relay     |
+| `DATABASE_URL`                                                           | required                    | PostgreSQL connection string                                         |
+| `BETTER_AUTH_SECRET` / `BETTER_AUTH_URL` / `BETTER_AUTH_TRUSTED_ORIGINS` | required / localhost        | Auth secret, base URL, and CORS/CSRF origins                         |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`                              | unset                       | Enables Google sign-in when both are set                             |
+| `JWT_ISSUER` / `JWT_AUDIENCE` / `JWT_EXPIRATION_TIME`                    | base URL / base URL / `15m` | Claims and TTL of minted JWTs                                        |
+| `ENGINE_JWT_PRIVATE_KEY` / `ENGINE_JWT_JWKS_URL`                         | unset                       | Optional static Ed25519 PKCS#8 key and JWKS URL for engine-py        |
+| `S3_BUCKET` / `S3_REGION` / `S3_ENDPOINT` / `S3_FORCE_PATH_STYLE`        | required / `us-east-1`      | S3-compatible object storage (assets + auto-cached engine artifacts) |
+| `AUDIO_DENOISE_ENABLED` / `FFMPEG_PATH`                                  | `true` / `ffmpeg`           | Toggle server-side `ref_audio` FFmpeg denoising and binary path      |
+| `ORCHESTRATOR_PROVIDERS` / `ORCHESTRATOR_ALLOW_OVERRIDES`                | `vastai` / `false`          | Ordered GPU provider list (`vastai`, `local`) and override toggle    |
+| `LOCAL_ENGINE_BACKEND` / `LOCAL_ENGINE_HOST`                             | `mock` / `127.0.0.1`        | Local provider engine backend (`mock` or `gpu`) and bind host        |
+| `LOCAL_ENGINE_UV_BIN` / `LOCAL_ENGINE_CWD`                               | `uv` / unset                | `uv` binary path and workspace root for local spawn-on-demand        |
+| `VASTAI_API_KEY` / `VASTAI_API_URL` / `VASTAI_MAX_PRICE_PER_HR`          | unset / v0 / unset          | Vast.ai REST v0 credentials and price/proxy options                  |
+| `ORCHESTRATOR_STARTUP_TIMEOUT_S` / `ORCHESTRATOR_MAX_SESSION_DURATION_S` | `600` / `7200`              | Provisioning timeout and hard max session duration guardrail         |
 
 ## Commands
 

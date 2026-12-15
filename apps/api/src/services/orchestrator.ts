@@ -7,11 +7,9 @@ import {
   OrchestratorConfig,
   OrchestratorEventBus,
   ProviderRegistry,
-  makeColabProvider,
   makeLocalProvider,
   makeProviderRegistry,
   makeVastAiProvider,
-  resolveColabCredentials,
   type CacheUrlResolver,
   type GpuProvider,
 } from "../orchestrator/index.ts";
@@ -34,7 +32,7 @@ const AppProviderRegistryLayer = Layer.effect(
   ProviderRegistry,
   Effect.gen(function* () {
     const orderRaw = yield* Config.String("ORCHESTRATOR_PROVIDERS").pipe(
-      Config.withDefault("colab,vastai"),
+      Config.withDefault("vastai"),
     );
     const storage = yield* ObjectStorage;
     const resolveCacheUrl: CacheUrlResolver = (key, contentType) =>
@@ -62,15 +60,6 @@ const AppProviderRegistryLayer = Layer.effect(
         ),
       );
 
-    const colabClientIdOpt = yield* Config.option(Config.String("COLAB_OAUTH_CLIENT_ID"));
-    const colabClientSecretOpt = yield* Config.option(Config.Redacted("COLAB_OAUTH_CLIENT_SECRET"));
-    const colabRefreshTokenOpt = yield* Config.option(Config.Redacted("COLAB_OAUTH_REFRESH_TOKEN"));
-    const colabCredsPathOpt = yield* Config.option(Config.String("COLAB_CREDENTIALS_PATH"));
-    const colabApiUrlOpt = yield* Config.option(Config.String("COLAB_API_URL"));
-    const colabRepoUrlOpt = yield* Config.option(Config.String("COLAB_REPO_URL"));
-    const colabRepoRefOpt = yield* Config.option(Config.String("COLAB_REPO_REF"));
-    const colabGitTokenOpt = yield* Config.option(Config.Redacted("COLAB_GIT_TOKEN"));
-
     const vastKeyOpt = yield* Config.option(Config.Redacted("VASTAI_API_KEY"));
     const vastBaseOpt = yield* Config.option(Config.String("VASTAI_API_URL"));
     const vastMaxPriceOpt = yield* Config.option(Config.Number("VASTAI_MAX_PRICE_PER_HR"));
@@ -89,35 +78,7 @@ const AppProviderRegistryLayer = Layer.effect(
     const seen = new Set<ProviderName>();
 
     for (const token of parseCsv(orderRaw)) {
-      if (token === "colab" && !seen.has("colab")) {
-        const repoUrl = cleanOption(colabRepoUrlOpt);
-        const creds = resolveColabCredentials({
-          oauthClientId: cleanOption(colabClientIdOpt),
-          oauthClientSecret: Option.isSome(colabClientSecretOpt)
-            ? Redacted.value(colabClientSecretOpt.value)
-            : undefined,
-          oauthRefreshToken: Option.isSome(colabRefreshTokenOpt)
-            ? Redacted.value(colabRefreshTokenOpt.value)
-            : undefined,
-          credentialsPath: cleanOption(colabCredsPathOpt),
-        });
-        if (repoUrl && creds) {
-          const provider = yield* makeColabProvider({
-            oauthClientId: creds.clientId,
-            oauthClientSecret: creds.clientSecret,
-            oauthRefreshToken: creds.refreshToken,
-            apiBaseUrl: cleanOption(colabApiUrlOpt),
-            repoUrl,
-            repoRef: cleanOption(colabRepoRefOpt),
-            gitToken: Option.isSome(colabGitTokenOpt)
-              ? Redacted.value(colabGitTokenOpt.value).trim() || undefined
-              : undefined,
-            resolveCacheUrl,
-          });
-          providers.push(provider);
-          seen.add("colab");
-        }
-      } else if (token === "local" && !seen.has("local")) {
+      if (token === "local" && !seen.has("local")) {
         const backendRaw = cleanOption(localBackendOpt)?.toLowerCase();
         const backend = backendRaw === "gpu" ? "gpu" : "mock";
         const provider = yield* makeLocalProvider({

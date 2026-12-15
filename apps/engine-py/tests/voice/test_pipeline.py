@@ -115,3 +115,51 @@ def test_seedvc_librosa_mel_shim_overrides_installed_librosa(
     mel = librosa_filters.mel(sr=22050, n_fft=1024, n_mels=80, fmin=0, fmax=8000)
     assert mel.shape == (80, 513)
     assert mel.dtype == np.float32
+
+
+def test_voice_cuda_graph_caches_fallback_to_eager_on_cpu() -> None:
+    """XlsrGraphCache, CfmGraphCache, HiftGraphCache, and patch_hift_generator handle CPU/mocks."""
+    from types import SimpleNamespace
+
+    from metamorph_engine.voice.accel import (
+        CfmGraphCache,
+        HiftGraphCache,
+        XlsrGraphCache,
+        patch_hift_generator,
+    )
+
+    cpu_device = SimpleNamespace(type="cpu")
+    fake_torch = SimpleNamespace(cuda=None)
+
+    assert patch_hift_generator(SimpleNamespace(), fake_torch, cpu_device) is False
+
+    xlsr_calls: list[object] = []
+    xlsr_cache = XlsrGraphCache(
+        fake_torch,
+        cpu_device,
+        lambda wav: (xlsr_calls.append(wav), "xlsr-out")[1],
+        enabled=True,
+    )
+    assert xlsr_cache.run("wave") == "xlsr-out"
+    assert xlsr_calls == ["wave"]
+
+    hift_cache = HiftGraphCache(
+        fake_torch,
+        cpu_device,
+        lambda mel: SimpleNamespace(squeeze=lambda: f"wave-{mel}"),
+        enabled=True,
+    )
+    assert hift_cache.run("mel") == "wave-mel"
+
+    cfm_cache = CfmGraphCache(
+        fake_torch,
+        SimpleNamespace(),
+        cpu_device,
+        "float32",
+        SimpleNamespace(),
+        enabled=True,
+    )
+    assert cfm_cache._cuda_graph_supported() is False
+    xlsr_cache.clear()
+    hift_cache.clear()
+    cfm_cache.clear()

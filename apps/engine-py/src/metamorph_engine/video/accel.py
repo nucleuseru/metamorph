@@ -7,8 +7,10 @@ import functools
 import gc
 import importlib
 import importlib.util
+import json
 import logging
 import os
+import struct
 import threading
 import time
 from dataclasses import dataclass
@@ -60,6 +62,948 @@ def is_nvenc_available() -> bool:
         return bool(torch_mod.cuda.is_available())
     except Exception:
         return False
+
+
+def _probe_broadcast_norm_result() -> bool | None:
+    return _BROADCAST_NORM_OK
+
+
+def _patch_sgl_fused_ops(torch_mod: Any) -> None:
+    """Hook `xvideo.models.dit.sgl_fused_ops` for [1, D] broadcast norm & zero-copy RoPE."""
+    try:
+        sgl_mod: Any = importlib.import_module("xvideo.models.dit.sgl_fused_ops")
+    except Exception:
+        return
+
+    if getattr(sgl_mod, "_metamorph_patched", False) or not hasattr(
+        sgl_mod, "fused_layernorm_modulate"
+    ):
+        return
+
+    orig_qk_norm_rope = sgl_mod.fused_qk_norm_rope_3d
+
+    def _fast_fused_layernorm_modulate(
+        x: Any,
+        shift: Any,
+        scale: Any,
+        *,
+        weight: Any = None,
+        bias: Any = None,
+        eps: float = 1e-6,
+    ) -> Any:
+        global _BROADCAST_NORM_OK
+        if not sgl_mod._try_import():
+            raise RuntimeError("joyomni_ops not available")
+        bsz, seq_len, dim = x.shape
+        x_2d = x.reshape(-1, dim)
+        if hasattr(x_2d, "stride") and x_2d.stride(-1) != 1:
+            x_2d = x_2d.contiguous()
+
+        is_single_mod = (
+            bsz == 1
+            and seq_len > 1
+            and scale.shape == shift.shape
+            and (scale.dim() == 2 or (scale.dim() == 3 and scale.shape[1] == 1))
+        )
+        if is_single_mod and _BROADCAST_NORM_OK is not False:
+            scale_1d = scale.reshape(1, dim).contiguous()
+            shift_1d = shift.reshape(1, dim).contiguous()
+            try:
+                out = sgl_mod._FUSED_NORM_SCALE_SHIFT(
+                    x_2d, weight, bias, scale_1d, shift_1d, "layer", eps
+                )
+                _BROADCAST_NORM_OK = True
+                return out.reshape(bsz, seq_len, dim)
+            except RuntimeError:
+                _BROADCAST_NORM_OK = False
+
+        if scale.dim() == 2:
+            scale = scale.unsqueeze(1)
+            shift = shift.unsqueeze(1)
+        if scale.shape[1] == 1 and seq_len != 1:
+            scale = scale.expand(bsz, seq_len, dim)
+            shift = shift.expand(bsz, seq_len, dim)
+        scale_2d = scale.reshape(-1, dim).contiguous()
+        shift_2d = shift.reshape(-1, dim).contiguous()
+        out = sgl_mod._FUSED_NORM_SCALE_SHIFT(x_2d, weight, bias, scale_2d, shift_2d, "layer", eps)
+        return out.reshape(bsz, seq_len, dim)
+
+    def _fast_fused_qk_norm_rope_3d(
+        q: Any,
+        k: Any,
+        q_norm_weight: Any,
+        k_norm_weight: Any,
+        freqs_cis: tuple[Any, Any],
+        *,
+        eps: float = 1e-6,
+    ) -> tuple[Any, Any]:
+        if not sgl_mod._try_import():
+            raise RuntimeError("joyomni_ops not available")
+        cos, sin = freqs_cis
+        bsz, seq_len, heads, head_dim = q.shape
+        bf16 = torch_mod.bfloat16
+        if (
+            q.dtype == bf16
+            and k.dtype == bf16
+            and cos.dim() == 2
+            and sin.dim() == 2
+            and cos.shape[0] == seq_len
+            and sin.shape[0] == seq_len
+            and cos.shape[-1] == head_dim // 2
+            and sin.shape[-1] == head_dim // 2
+            and cos.device == q.device
+            and sin.device == q.device
+            and cos.dtype == bf16
+            and sin.dtype == bf16
+            and cos.is_contiguous()
+            and sin.is_contiguous()
+        ):
+            q = q.contiguous()
+            k = k.contiguous()
+            qw = q_norm_weight if q_norm_weight.dtype == bf16 else q_norm_weight.to(bf16)
+            kw = k_norm_weight if k_norm_weight.dtype == bf16 else k_norm_weight.to(bf16)
+            sgl_mod._FUSED_QK_NORM_ROPE_3D(
+                q.view(bsz, seq_len * heads, head_dim),
+                k.view(bsz, seq_len * heads, head_dim),
+                seq_len,
+                heads,
+                eps,
+                qw,
+                kw,
+                cos,
+                sin,
+            )
+            return q, k
+        return orig_qk_norm_rope(
+            q,
+            k,
+            q_norm_weight,
+            k_norm_weight,
+            freqs_cis,
+            eps=eps,
+        )
+
+    sgl_mod.fused_layernorm_modulate = _fast_fused_layernorm_modulate
+    sgl_mod.fused_qk_norm_rope_3d = _fast_fused_qk_norm_rope_3d
+    sgl_mod._metamorph_patched = True
+
+
+def _patch_fp8_gelu_fusion(torch_mod: Any) -> None:
+    """Attach fused Triton GELU-tanh + FP8 per-token quantization onto `Fp8Linear`."""
+    try:
+        fp8_mod: Any = importlib.import_module("xvideo.models.dit.fp8_linear")
+    except Exception:
+        return
+
+    fp8_cls = getattr(fp8_mod, "Fp8Linear", None)
+    if fp8_cls is None or hasattr(fp8_cls, "forward_gelu"):
+        return
+
+    if getattr(fp8_mod, "_FAST_ACCUM", False):
+        try:
+            triton = importlib.import_module("triton")
+            tl = importlib.import_module("triton.language")
+
+            @triton.jit
+            def _fa_gelu_quant_kernel(
+                x_ptr,
+                xq_ptr,
+                xs_ptr,
+                m_dim,
+                k_dim,
+                sxm,
+                sxk,
+                BLOCK: tl.constexpr,
+                QMAX: tl.constexpr,
+            ):
+                row = tl.program_id(0)
+                offs = tl.arange(0, BLOCK)
+                amax_acc = tl.zeros((BLOCK,), dtype=tl.float32)
+                for k0 in range(0, tl.cdiv(k_dim, BLOCK)):
+                    idx = k0 * BLOCK + offs
+                    x = tl.load(x_ptr + row * sxm + idx * sxk, mask=idx < k_dim, other=0.0).to(
+                        tl.float32
+                    )
+                    u = 0.7978845608028654 * (x + 0.044715 * x * x * x)
+                    tanh_u = 2.0 * tl.sigmoid(2.0 * u) - 1.0
+                    g = 0.5 * x * (1.0 + tanh_u)
+                    amax_acc = tl.maximum(amax_acc, tl.abs(g))
+                amax = tl.max(amax_acc, axis=0)
+                scale = tl.maximum(amax, 1e-8) / QMAX
+                tl.store(xs_ptr + row, scale)
+                inv = 1.0 / scale
+                for k0 in range(0, tl.cdiv(k_dim, BLOCK)):
+                    idx = k0 * BLOCK + offs
+                    x = tl.load(x_ptr + row * sxm + idx * sxk, mask=idx < k_dim, other=0.0).to(
+                        tl.float32
+                    )
+                    u = 0.7978845608028654 * (x + 0.044715 * x * x * x)
+                    tanh_u = 2.0 * tl.sigmoid(2.0 * u) - 1.0
+                    g = 0.5 * x * (1.0 + tanh_u)
+                    q = (g * inv).to(tl.float8e4nv)
+                    tl.store(xq_ptr + row * k_dim + idx, q, mask=idx < k_dim)
+
+            fp8_mod._fa_gelu_quant_kernel = _fa_gelu_quant_kernel
+
+            def _forward_gelu(self: Any, x: Any) -> Any:
+                orig_shape = x.shape
+                x_2d = x.reshape(-1, orig_shape[-1]).contiguous()
+                m_dim, k_dim = x_2d.shape
+                assert k_dim == self.in_features, (
+                    f"in features mismatch {k_dim} vs {self.in_features}"
+                )
+                x_q = torch_mod.empty((m_dim, k_dim), device=x_2d.device, dtype=fp8_mod.FP8_DTYPE)
+                x_scale = torch_mod.empty((m_dim, 1), device=x_2d.device, dtype=torch_mod.float32)
+                _fa_gelu_quant_kernel[(m_dim,)](
+                    x_2d,
+                    x_q,
+                    x_scale,
+                    m_dim,
+                    k_dim,
+                    x_2d.stride(0),
+                    x_2d.stride(1),
+                    BLOCK=1024,
+                    QMAX=fp8_mod._FA_QMAX_A,
+                    num_warps=4,
+                )
+                n_dim = self.out_features
+                y = torch_mod.empty((m_dim, n_dim), device=x_2d.device, dtype=self.out_dtype)
+                xs_eff = x_scale.view(-1)
+                bm, bn, warps, stages = fp8_mod._fa_pick_config(m_dim, n_dim, k_dim)
+                grid = (triton.cdiv(m_dim, bm) * triton.cdiv(n_dim, bn),)
+                fp8_mod._fa_mm_kernel[grid](
+                    x_q,
+                    self.weight_fp8,
+                    y,
+                    xs_eff,
+                    self.weight_scale,
+                    self.bias if self.bias is not None else y,
+                    m_dim,
+                    n_dim,
+                    k_dim,
+                    x_q.stride(0),
+                    x_q.stride(1),
+                    self.weight_fp8.stride(0),
+                    self.weight_fp8.stride(1),
+                    y.stride(0),
+                    y.stride(1),
+                    HAS_BIAS=self.bias is not None,
+                    BM=bm,
+                    BN=bn,
+                    BK=128,
+                    GROUP=8,
+                    PROMOTE=fp8_mod._FA_PROMOTE,
+                    num_warps=warps,
+                    num_stages=stages,
+                )
+                return y.reshape(*orig_shape[:-1], n_dim)
+
+            fp8_cls.forward_gelu = _forward_gelu
+            return
+        except Exception as exc:
+            logger.debug("Fused Triton GELU+FP8 quant unavailable, falling back: %s", exc)
+
+    def _fallback_gelu(self: Any, x: Any) -> Any:
+        return self.forward(torch_mod.nn.functional.gelu(x, approximate="tanh"))
+
+    fp8_cls.forward_gelu = _fallback_gelu
+
+
+def _embed_time_only(condition_embedder: Any, timestep: Any, target_dtype: Any) -> Any:
+    """Compute timestep modulation embeddings while skipping text_embedder projection."""
+    t_shape = timestep.shape
+    is_seq = timestep.ndim > 1
+    if is_seq:
+        timestep = timestep.flatten()
+    t_proj = condition_embedder.timesteps_proj(timestep)
+    te_dtype = next(iter(condition_embedder.time_embedder.parameters())).dtype
+    if (
+        t_proj.dtype != te_dtype
+        and te_dtype != getattr(condition_embedder.time_embedder, "_int8_sentinel", None)
+        and str(te_dtype) != "torch.int8"
+    ):
+        t_proj = t_proj.to(te_dtype)
+    temb = condition_embedder.time_embedder(t_proj).to(dtype=target_dtype)
+    timestep_proj = condition_embedder.time_proj(condition_embedder.act_fn(temb))
+    if is_seq:
+        timestep_proj = timestep_proj.reshape(*t_shape, timestep_proj.shape[-1])
+    return timestep_proj
+
+
+def _block_uses_gelu_tanh(mlp: Any) -> bool:
+    net = getattr(mlp, "net", None)
+    if net is None or len(net) == 0:
+        return False
+    return getattr(net[0], "approximate", None) == "tanh"
+
+
+def _patch_dit_hot_loops(torch_mod: Any) -> None:
+    """Optimize `MMDoubleStreamBlock` & `Transformer3DModel` without changing numerics."""
+    try:
+        dit_mod: Any = importlib.import_module("xvideo.models.dit.dit")
+    except Exception:
+        return
+
+    block_cls = getattr(dit_mod, "MMDoubleStreamBlock", None)
+    tf_cls = getattr(dit_mod, "Transformer3DModel", None)
+    if block_cls is None or tf_cls is None or getattr(dit_mod, "_metamorph_patched", False):
+        return
+
+    sgl = dit_mod._sgl_fused
+
+    def _fast_block_forward(
+        self: Any,
+        img: Any,
+        txt: Any,
+        vec: Any,
+        vis_freqs_cis: Any = None,
+        kv_cache_reader: Any = None,
+        kv_cache_writer: Any = None,
+        kv_cache_assembler: Any = None,
+        layer_idx: int | None = None,
+        skip_text_stream: bool = False,
+        kv_cache_pre_rope: bool = False,
+        cached_freqs_cis: Any = None,
+        stop_after_kv_write: bool = False,
+    ) -> tuple[Any, Any]:
+        dit_mod._maybe_install_fp8_stream(self, "img")
+        fp8_on = dit_mod._fp8_stream_enabled(self, "img")
+        if not skip_text_stream:
+            dit_mod._maybe_install_fp8_stream(self, "txt")
+        fp8_txt_on = (not skip_text_stream) and dit_mod._fp8_stream_enabled(self, "txt")
+
+        (
+            img_mod1_shift,
+            img_mod1_scale,
+            img_mod1_gate,
+            img_mod2_shift,
+            img_mod2_scale,
+            img_mod2_gate,
+        ) = self.img_mod(vec)
+
+        if not skip_text_stream:
+            (
+                txt_mod1_shift,
+                txt_mod1_scale,
+                txt_mod1_gate,
+                txt_mod2_shift,
+                txt_mod2_scale,
+                txt_mod2_gate,
+            ) = self.txt_mod(vec)
+
+        img_modulated = sgl.fused_layernorm_modulate(
+            img,
+            shift=img_mod1_shift,
+            scale=img_mod1_scale,
+            weight=self.img_norm1.weight if self.img_norm1.elementwise_affine else None,
+            bias=self.img_norm1.bias if self.img_norm1.elementwise_affine else None,
+            eps=self.img_norm1.eps,
+        )
+        img_qkv = (
+            self._fp8_img_attn_qkv(img_modulated) if fp8_on else self.img_attn_qkv(img_modulated)
+        )
+        iv = img_qkv.view(img_qkv.shape[0], img_qkv.shape[1], 3, self.heads_num, -1)
+        img_q, img_k, img_v = iv[:, :, 0], iv[:, :, 1], iv[:, :, 2]
+
+        img_k_for_cache = None
+        if kv_cache_writer is not None and kv_cache_pre_rope:
+            img_k_for_cache = sgl.rmsnorm_qk_bf16(
+                img_k, self.img_attn_k_norm.weight, eps=self.img_attn_k_norm.eps
+            )
+
+        if stop_after_kv_write and kv_cache_writer is not None and kv_cache_pre_rope:
+            kv_cache_writer(layer_idx, img_k_for_cache, img_v)
+            return img, txt
+
+        img_q, img_k = sgl.fused_qk_norm_rope_3d(
+            img_q,
+            img_k,
+            q_norm_weight=self.img_attn_q_norm.weight,
+            k_norm_weight=self.img_attn_k_norm.weight,
+            freqs_cis=vis_freqs_cis,
+            eps=self.img_attn_q_norm.eps,
+        )
+        if kv_cache_writer is not None and not kv_cache_pre_rope:
+            img_k_for_cache = img_k
+
+        if kv_cache_writer is not None:
+            kv_cache_writer(layer_idx, img_k_for_cache, img_v)
+            if stop_after_kv_write:
+                return img, txt
+
+        if skip_text_stream:
+            q, k, v = img_q, img_k, img_v
+        else:
+            txt_modulated = sgl.fused_layernorm_modulate(
+                txt,
+                shift=txt_mod1_shift,
+                scale=txt_mod1_scale,
+                weight=self.txt_norm1.weight if self.txt_norm1.elementwise_affine else None,
+                bias=self.txt_norm1.bias if self.txt_norm1.elementwise_affine else None,
+                eps=self.txt_norm1.eps,
+            )
+            txt_qkv = (
+                self._fp8_txt_attn_qkv(txt_modulated)
+                if fp8_txt_on
+                else self.txt_attn_qkv(txt_modulated)
+            )
+            tv = txt_qkv.view(txt_qkv.shape[0], txt_qkv.shape[1], 3, self.heads_num, -1)
+            txt_q, txt_k, txt_v = tv[:, :, 0], tv[:, :, 1], tv[:, :, 2]
+            if txt_q.dtype == torch_mod.bfloat16 and sgl.available():
+                txt_q = sgl.rmsnorm_qk_bf16(
+                    txt_q, self.txt_attn_q_norm.weight, eps=self.txt_attn_q_norm.eps
+                )
+                txt_k = sgl.rmsnorm_qk_bf16(
+                    txt_k, self.txt_attn_k_norm.weight, eps=self.txt_attn_k_norm.eps
+                )
+            else:
+                txt_q = self.txt_attn_q_norm(txt_q).to(txt_v.dtype)
+                txt_k = self.txt_attn_k_norm(txt_k).to(txt_v.dtype)
+            q = torch_mod.cat((img_q, txt_q), dim=1)
+            k = torch_mod.cat((img_k, txt_k), dim=1)
+            v = torch_mod.cat((img_v, txt_v), dim=1)
+
+        if kv_cache_assembler is not None:
+            cached_key, cached_value = kv_cache_assembler(
+                layer_idx,
+                device=q.device,
+                dtype=q.dtype,
+                cached_freqs_cis=cached_freqs_cis if kv_cache_pre_rope else None,
+            )
+        elif kv_cache_reader is not None:
+            cached_key, cached_value = dit_mod._concat_kv_entries(
+                kv_cache_reader(layer_idx),
+                device=q.device,
+                dtype=q.dtype,
+                cached_freqs_cis=cached_freqs_cis if kv_cache_pre_rope else None,
+            )
+        else:
+            cached_key = cached_value = None
+
+        if cached_key is not None:
+            k = torch_mod.cat([cached_key, k], dim=1)
+            v = torch_mod.cat([cached_value, v], dim=1)
+
+        attn = dit_mod._flash_attention4(q, k, v).flatten(2, 3)
+        if skip_text_stream:
+            img_attn = attn
+        else:
+            img_attn, txt_attn = attn[:, : img.shape[1]], attn[:, img.shape[1] :]
+
+        img_proj_out = self._fp8_img_attn_proj(img_attn) if fp8_on else self.img_attn_proj(img_attn)
+        img = sgl.fused_add_gate(img, img_proj_out, img_mod1_gate)
+        img_mod2 = sgl.fused_layernorm_modulate(
+            img,
+            shift=img_mod2_shift,
+            scale=img_mod2_scale,
+            weight=self.img_norm2.weight if self.img_norm2.elementwise_affine else None,
+            bias=self.img_norm2.bias if self.img_norm2.elementwise_affine else None,
+            eps=self.img_norm2.eps,
+        )
+        if fp8_on:
+            h_img = self._fp8_img_mlp_up(img_mod2)
+            if hasattr(self._fp8_img_mlp_down, "forward_gelu") and _block_uses_gelu_tanh(
+                self.img_mlp
+            ):
+                img_mlp_out = self._fp8_img_mlp_down.forward_gelu(h_img)
+            else:
+                img_mlp_out = self._fp8_img_mlp_down(self._img_mlp_act(h_img))
+        else:
+            img_mlp_out = self.img_mlp(img_mod2)
+        img = sgl.fused_add_gate(img, img_mlp_out, img_mod2_gate)
+
+        if not skip_text_stream:
+            txt_proj_out = (
+                self._fp8_txt_attn_proj(txt_attn) if fp8_txt_on else self.txt_attn_proj(txt_attn)
+            )
+            txt = sgl.fused_add_gate(txt, txt_proj_out, txt_mod1_gate)
+            txt_mod2 = sgl.fused_layernorm_modulate(
+                txt,
+                shift=txt_mod2_shift,
+                scale=txt_mod2_scale,
+                weight=self.txt_norm2.weight if self.txt_norm2.elementwise_affine else None,
+                bias=self.txt_norm2.bias if self.txt_norm2.elementwise_affine else None,
+                eps=self.txt_norm2.eps,
+            )
+            if fp8_txt_on:
+                h_txt = self._fp8_txt_mlp_up(txt_mod2)
+                if hasattr(self._fp8_txt_mlp_down, "forward_gelu") and _block_uses_gelu_tanh(
+                    self.txt_mlp
+                ):
+                    txt_mlp_out = self._fp8_txt_mlp_down.forward_gelu(h_txt)
+                else:
+                    txt_mlp_out = self._fp8_txt_mlp_down(self._txt_mlp_act(h_txt))
+            else:
+                txt_mlp_out = self.txt_mlp(txt_mod2)
+            txt = sgl.fused_add_gate(txt, txt_mlp_out, txt_mod2_gate)
+
+        return img, txt
+
+    def _fast_transformer_forward(
+        self: Any,
+        hidden_states: Any,
+        timestep: Any,
+        encoder_hidden_states: Any,
+        ref_video_latent: Any = None,
+        current_temporal_ids: Any = None,
+        cached_temporal_ids: Any = None,
+        kv_cache_mode: str | None = None,
+        kv_cache_scope: str | None = None,
+        kv_cache_chunk_id: int | None = None,
+        kv_cache_selected_chunk_ids: list[int] | None = None,
+        kv_cache_pre_rope: bool = False,
+        self_attn_input_mode: str | None = None,
+        skip_text_stream: bool = False,
+    ) -> tuple[Any, Any]:
+        import math
+
+        self._ensure_kv_cache_state()
+        self.configure_inference_kv_cache(
+            scope=kv_cache_scope,
+            mode=kv_cache_mode,
+            chunk_id=kv_cache_chunk_id,
+            selected_chunk_ids=kv_cache_selected_chunk_ids,
+            pre_rope=kv_cache_pre_rope,
+        )
+
+        batch_size = hidden_states.shape[0]
+        patch_size = tuple(self.patch_size)
+        current_patch_shape = self._get_patch_shape(hidden_states, patch_size)
+        current_seq_len = math.prod(current_patch_shape)
+        device = hidden_states.device
+
+        hidden_tokens = self.img_in(hidden_states).flatten(2).transpose(1, 2)
+        temporal_ids = None
+        if current_temporal_ids is not None:
+            current_temporal_ids = torch_mod.as_tensor(
+                current_temporal_ids, device=device, dtype=torch_mod.long
+            )
+            assert current_temporal_ids.shape == (batch_size, current_patch_shape[0]), (
+                f"`current_temporal_ids` must have shape {(batch_size, current_patch_shape[0])}, "
+                f"got {tuple(current_temporal_ids.shape)}."
+            )
+            temporal_ids = current_temporal_ids[0]
+
+        src_val = (
+            dit_mod.SOURCE_ID_EXTRA_REF_IMAGE
+            if self_attn_input_mode == dit_mod.SELF_ATTN_MODE_REF_IMAGE_CACHE
+            else dit_mod.SOURCE_ID_TARGET
+        )
+        current_source_id = torch_mod.full(
+            (current_seq_len,), src_val, device=device, dtype=torch_mod.float32
+        )
+        current_frame_ids = self._get_token_frame_ids(
+            current_patch_shape, device, temporal_ids=temporal_ids
+        )
+        current_rotary = self.get_rotary_pos_embed_from_ids(
+            frame_ids=current_frame_ids,
+            spatial_shape=(current_patch_shape[1], current_patch_shape[2]),
+        )
+
+        latent_segments = [hidden_tokens]
+        rotary_segments = [current_rotary]
+        source_id_segments = [current_source_id]
+
+        if ref_video_latent is not None:
+            if ref_video_latent.shape[0] != batch_size:
+                raise ValueError(
+                    f"Ref video latent batch size {ref_video_latent.shape[0]} "
+                    f"does not match hidden states batch size {batch_size}."
+                )
+            ref_video_patch_shape = self._get_patch_shape(ref_video_latent, patch_size)
+            if ref_video_patch_shape[1:] != current_patch_shape[1:]:
+                raise ValueError(
+                    "Ref video latent spatial patch shape must match noisy latent "
+                    f"spatial patch shape: {ref_video_patch_shape[1:]} != "
+                    f"{current_patch_shape[1:]}."
+                )
+            ref_video_tokens = self.img_in(ref_video_latent).flatten(2).transpose(1, 2)
+            video_frame_ids = self._get_token_frame_ids(
+                ref_video_patch_shape, device, temporal_ids=temporal_ids
+            )
+            latent_segments.append(ref_video_tokens)
+            rotary_segments.append(
+                self.get_rotary_pos_embed_from_ids(
+                    frame_ids=video_frame_ids,
+                    spatial_shape=(ref_video_patch_shape[1], ref_video_patch_shape[2]),
+                )
+            )
+            source_id_segments.append(
+                torch_mod.full(
+                    (ref_video_tokens.shape[1],),
+                    dit_mod.SOURCE_ID_EDIT_CONDITION,
+                    device=device,
+                    dtype=torch_mod.float32,
+                )
+            )
+
+        img = (
+            torch_mod.cat(latent_segments, dim=1)
+            if len(latent_segments) > 1
+            else hidden_tokens.contiguous()
+        )
+        visual_source_id = torch_mod.cat(source_id_segments, dim=0).unsqueeze(0)
+        cos_3d = (
+            torch_mod.cat([rot[0] for rot in rotary_segments], dim=0).unsqueeze(0)
+            if len(rotary_segments) > 1
+            else current_rotary[0].unsqueeze(0)
+        )
+        sin_3d = (
+            torch_mod.cat([rot[1] for rot in rotary_segments], dim=0).unsqueeze(0)
+            if len(rotary_segments) > 1
+            else current_rotary[1].unsqueeze(0)
+        )
+
+        head_dim = self.hidden_size // self.heads_num
+        cos_role, sin_role = self.generate_source_id_rope(
+            source_id=visual_source_id,
+            head_dim=head_dim,
+            device=cos_3d.device,
+            dtype=cos_3d.dtype,
+        )
+        new_cos = cos_3d * cos_role - sin_3d * sin_role
+        new_sin = sin_3d * cos_role + cos_3d * sin_role
+        # Pre-halve and cast vis_freqs_cis once per forward instead of slicing per block.
+        if img.dtype == torch_mod.bfloat16 and new_cos.shape[0] == 1:
+            vis_freqs_cis = (
+                new_cos.squeeze(0)[..., ::2].to(torch_mod.bfloat16).contiguous(),
+                new_sin.squeeze(0)[..., ::2].to(torch_mod.bfloat16).contiguous(),
+            )
+        else:
+            vis_freqs_cis = (new_cos, new_sin)
+
+        precomputed_txt = getattr(self, "_metamorph_precomputed_txt", None)
+        target_dtype = (
+            encoder_hidden_states.dtype if encoder_hidden_states is not None else img.dtype
+        )
+        if skip_text_stream:
+            vec = _embed_time_only(self.condition_embedder, timestep, target_dtype)
+            txt = None
+        elif precomputed_txt is not None:
+            vec = _embed_time_only(self.condition_embedder, timestep, target_dtype)
+            txt = precomputed_txt
+        else:
+            vec, txt = self.condition_embedder(timestep, encoder_hidden_states)
+        vec = vec.unflatten(-1, (dit_mod.NUM_MODULATION_CHUNKS, -1))
+
+        use_memo = bool(
+            kv_cache_pre_rope
+            and cached_temporal_ids is not None
+            and kv_cache_mode in {"reuse", "reuse_store"}
+        )
+        assembly_stamp = None
+        if use_memo:
+            cached_ids_src = torch_mod.as_tensor(cached_temporal_ids, dtype=torch_mod.long)
+            temporal_sig = (
+                tuple(cached_ids_src.shape),
+                tuple(cached_ids_src.reshape(-1).tolist()),
+            )
+            assembly_stamp = (
+                self._kv_cache_scope,
+                tuple(self._kv_cache_selected_chunk_ids or ()),
+                bool(self._kv_cache_pre_rope),
+                temporal_sig,
+                self._kv_cache_generation,
+            )
+
+        cached_freqs_cis = None
+        if use_memo and assembly_stamp == self._kv_assembly_version:
+            cached_freqs_cis = self._kv_assembly_freqs
+        elif kv_cache_pre_rope and cached_temporal_ids is not None:
+            cached_ids_tensor = torch_mod.as_tensor(
+                cached_temporal_ids, device=device, dtype=torch_mod.long
+            )
+            cached_frame_ids = self._get_token_frame_ids(
+                (cached_ids_tensor.shape[1], current_patch_shape[1], current_patch_shape[2]),
+                device,
+                temporal_ids=cached_ids_tensor[0],
+            )
+            cached_vis_freqs = self.get_rotary_pos_embed_from_ids(
+                frame_ids=cached_frame_ids,
+                spatial_shape=(current_patch_shape[1], current_patch_shape[2]),
+            )
+            cached_freqs_cis = (
+                cached_vis_freqs[0].unsqueeze(0),
+                cached_vis_freqs[1].unsqueeze(0),
+            )
+            if use_memo:
+                self._kv_assembly_version = assembly_stamp
+                self._kv_assembly_freqs = cached_freqs_cis
+                self._kv_assembly_cache = {}
+
+        graph_assembler = getattr(self, "_graph_kv_assembler", None)
+        graph_writer = getattr(self, "_graph_kv_writer", None)
+        kv_reader_fn = (
+            self._read_layer_kv_cache if kv_cache_mode in {"reuse", "reuse_store"} else None
+        )
+        kv_writer_fn = (
+            graph_writer
+            if graph_writer is not None
+            else (self._write_layer_kv_cache if kv_cache_mode in {"store", "reuse_store"} else None)
+        )
+        kv_assembler_fn = (
+            graph_assembler
+            if graph_assembler is not None
+            else (self._assemble_layer_kv_cache_cached if use_memo else None)
+        )
+
+        store_only_no_out = bool(
+            skip_text_stream and kv_cache_mode == "store" and kv_writer_fn is not None
+        )
+        last_layer = len(self.double_blocks) - 1
+        for layer_idx, block in enumerate(self.double_blocks):
+            img, txt = block(
+                img,
+                txt,
+                vec,
+                vis_freqs_cis,
+                layer_idx=layer_idx,
+                kv_cache_reader=None if graph_assembler is not None else kv_reader_fn,
+                kv_cache_writer=kv_writer_fn,
+                kv_cache_assembler=kv_assembler_fn,
+                skip_text_stream=skip_text_stream,
+                kv_cache_pre_rope=kv_cache_pre_rope,
+                cached_freqs_cis=cached_freqs_cis,
+                stop_after_kv_write=(store_only_no_out and layer_idx == last_layer),
+            )
+
+        if store_only_no_out:
+            return hidden_states, txt
+
+        img = img[:, :current_seq_len]
+        img = self.proj_out(self.norm_out(img))
+        img = self.unpatchify(
+            img, current_patch_shape[0], current_patch_shape[1], current_patch_shape[2]
+        )
+        return (img, txt)
+
+    block_cls.forward = _fast_block_forward
+    tf_cls.forward = _fast_transformer_forward
+    dit_mod._metamorph_patched = True
+
+
+def _patch_graph_runner(torch_mod: Any) -> None:
+    """Hoist per-chunk text projection in CUDA graph & add `seed_prev1_only` helper."""
+    try:
+        gr_mod: Any = importlib.import_module("xvideo.serving.graph_runner")
+    except Exception:
+        return
+
+    runner_cls = getattr(gr_mod, "StreamingGraphRunner", None)
+    if runner_cls is None or getattr(gr_mod, "_metamorph_patched", False):
+        return
+
+    orig_bind = runner_cls.bind_session
+    orig_seed = runner_cls.seed_from_cache
+
+    def _bind_session(self: Any, token: int, prompt_embeds: Any) -> None:
+        orig_bind(self, token, prompt_embeds)
+        self._metamorph_last_prev1_id = None
+
+    def _detach_pub_alias(
+        runner: Any,
+        scope_store: dict[Any, Any],
+        mem_id: Any,
+    ) -> dict[Any, Any] | None:
+        store = scope_store.get(mem_id)
+        if store is None:
+            return None
+        # Detach frozen anchor entries if they alias the 2-slot pub_k/pub_v ring buffer.
+        sample_k = store[0]["key"] if 0 in store and isinstance(store[0], dict) else None
+        pub_k = getattr(runner, "pub_k", None)
+        if (
+            sample_k is not None
+            and pub_k is not None
+            and hasattr(sample_k, "untyped_storage")
+            and hasattr(pub_k, "untyped_storage")
+            and sample_k.untyped_storage().data_ptr() == pub_k.untyped_storage().data_ptr()
+        ):
+            detached = {
+                li: {
+                    "key": entry["key"].clone(),
+                    "value": entry["value"].clone(),
+                    "pre_rope": entry.get("pre_rope", True),
+                }
+                for li, entry in store.items()
+            }
+            scope_store[mem_id] = detached
+            return detached
+        return store
+
+    def _seed_from_cache(
+        self: Any,
+        scope_store: dict[Any, Any],
+        *,
+        sink_mem_id: int,
+        prev1_mem_id: int,
+        prev1_pos: int,
+        ref_mem_id: int | None,
+    ) -> None:
+        _detach_pub_alias(self, scope_store, sink_mem_id)
+        _detach_pub_alias(self, scope_store, prev1_mem_id)
+        orig_seed(
+            self,
+            scope_store,
+            sink_mem_id=sink_mem_id,
+            prev1_mem_id=prev1_mem_id,
+            prev1_pos=prev1_pos,
+            ref_mem_id=ref_mem_id,
+        )
+        self._metamorph_last_prev1_id = prev1_mem_id
+
+    def _seed_prev1_only(
+        self: Any,
+        scope_store: dict[Any, Any],
+        *,
+        prev1_mem_id: int,
+        prev1_pos: int,
+    ) -> None:
+        store = _detach_pub_alias(self, scope_store, prev1_mem_id)
+        if store is None:
+            raise RuntimeError(f"graph seed_prev1_only: python cache missing mem_id={prev1_mem_id}")
+        self._seed_segment(store, self.prev1_off, self.chunk_tokens, self._pos_freqs(prev1_pos))
+        self.pool_dirty = False
+        self._metamorph_last_prev1_id = prev1_mem_id
+
+    def _capture_hoisted_txt(self: Any, *, timesteps: Any, sigmas: Any) -> None:
+        tf = self.transformer
+        mem_pool = torch_mod.cuda.graph_pool_handle()
+        torch_mod.cuda.synchronize(self.device)
+
+        def run_denoise() -> Any:
+            with self.autocast_ctx(), tf.cache_context("cond"):
+                return tf(
+                    hidden_states=self.in_latent,
+                    timestep=self.in_timestep,
+                    encoder_hidden_states=self.in_prompt,
+                    ref_video_latent=self.in_ref_latent,
+                    current_temporal_ids=self.in_current_ids,
+                    cached_temporal_ids=None,
+                    kv_cache_mode="reuse",
+                    kv_cache_scope="cond",
+                    kv_cache_chunk_id=None,
+                    kv_cache_selected_chunk_ids=[],
+                    kv_cache_pre_rope=True,
+                )[0]
+
+        def run_store() -> None:
+            with self.autocast_ctx(), tf.cache_context("cond"):
+                tf(
+                    hidden_states=self.in_store_latent,
+                    timestep=self.in_store_timestep,
+                    encoder_hidden_states=self.in_prompt,
+                    current_temporal_ids=self.in_current_ids,
+                    cached_temporal_ids=None,
+                    kv_cache_mode="store",
+                    kv_cache_scope="cond",
+                    kv_cache_chunk_id=None,
+                    kv_cache_selected_chunk_ids=[],
+                    kv_cache_pre_rope=True,
+                    skip_text_stream=True,
+                )
+
+        def run_commit() -> None:
+            seg = slice(self.prev1_off, self.prev1_off + self.chunk_tokens)
+            for li in range(self.num_layers):
+                roped = gr_mod.apply_rotary_emb(
+                    self.stage_k[li], (self.commit_cos, self.commit_sin)
+                )
+                self.pool_k[li, :, seg].copy_(roped)
+                self.pool_v[li, :, seg].copy_(self.stage_v[li])
+
+        ts_vals = [float(t) for t in timesteps]
+        dt_vals = [float(sigmas[i + 1] - sigmas[i]) for i in range(len(ts_vals))]
+
+        def run_full() -> Any:
+            lat32 = self.in_noise.to(torch_mod.float32)
+            tf._graph_kv_assembler = self._pool_assembler
+            tf._graph_kv_writer = None
+            has_text_embedder = hasattr(getattr(tf, "condition_embedder", None), "text_embedder")
+            if has_text_embedder:
+                with self.autocast_ctx():
+                    tf._metamorph_precomputed_txt = tf.condition_embedder.text_embedder(
+                        self.in_prompt
+                    )
+            try:
+                for t_val, dt in zip(ts_vals, dt_vals, strict=True):
+                    self.in_latent.copy_(lat32.to(self.dtype))
+                    self.in_timestep.fill_(t_val)
+                    pred = run_denoise()
+                    lat32 = lat32 + pred.to(torch_mod.float32) * dt
+            finally:
+                tf._metamorph_precomputed_txt = None
+            self.in_store_latent.copy_(lat32.to(self.dtype))
+            tf._graph_kv_assembler = None
+            tf._graph_kv_writer = self._stage_writer
+            try:
+                run_store()
+            finally:
+                tf._graph_kv_writer = None
+            run_commit()
+            return lat32
+
+        try:
+            run_full()
+            torch_mod.cuda.synchronize(self.device)
+            g = torch_mod.cuda.CUDAGraph()
+            with torch_mod.cuda.graph(g, pool=mem_pool, capture_error_mode="thread_local"):
+                self.out_latents = run_full()
+            self.full_graph = g
+        finally:
+            tf._graph_kv_assembler = None
+            tf._graph_kv_writer = None
+            tf._metamorph_precomputed_txt = None
+
+        torch_mod.cuda.synchronize(self.device)
+        self.ready = True
+
+    runner_cls.bind_session = _bind_session
+    runner_cls.seed_from_cache = _seed_from_cache
+    runner_cls.seed_prev1_only = _seed_prev1_only
+    runner_cls.capture = _capture_hoisted_txt
+    gr_mod._metamorph_patched = True
+
+
+def _patch_pipeline_latent_stats(torch_mod: Any) -> None:
+    """Cache `latents_mean` / `latents_std` GPU tensors per `(device, dtype)` on `Pipeline`."""
+    try:
+        pipe_mod: Any = importlib.import_module("xvideo.models.pipeline")
+    except Exception:
+        return
+
+    pipe_cls = getattr(pipe_mod, "Pipeline", None)
+    if pipe_cls is None or getattr(pipe_mod, "_metamorph_patched", False):
+        return
+
+    def _get_stats(self: Any, device: Any, dtype: Any) -> tuple[Any, Any]:
+        cache = getattr(self, "_metamorph_latent_stats_cache", None)
+        if cache is None:
+            cache = {}
+            self._metamorph_latent_stats_cache = cache
+        key = (str(device), str(dtype))
+        pair = cache.get(key)
+        if pair is None:
+            mean = torch_mod.tensor(self.vae.config.latents_mean, device=device, dtype=dtype).view(
+                1, -1, 1, 1, 1
+            )
+            std = torch_mod.tensor(self.vae.config.latents_std, device=device, dtype=dtype).view(
+                1, -1, 1, 1, 1
+            )
+            pair = (mean, std)
+            cache[key] = pair
+        return pair
+
+    def _normalize_latents(self: Any, latent: Any) -> Any:
+        mean, std = _get_stats(self, latent.device, latent.dtype)
+        return (latent - mean) / std
+
+    def _denormalize_latents(self: Any, latent: Any) -> Any:
+        mean, std = _get_stats(self, latent.device, latent.dtype)
+        return latent * std + mean
+
+    pipe_cls.normalize_latents = _normalize_latents
+    pipe_cls.denormalize_latents = _denormalize_latents
+    pipe_mod._metamorph_patched = True
 
 
 def _patch_streaming_session(
@@ -514,6 +1458,146 @@ def _patch_streaming_session(
     stream_mod._metamorph_patched = True
 
 
+def _read_safetensors_metadata(path: Path) -> dict[str, str]:
+    with open(path, "rb") as fh:
+        header_len_bytes = fh.read(8)
+        if len(header_len_bytes) != 8:
+            return {}
+        header_len = struct.unpack("<Q", header_len_bytes)[0]
+        header = json.loads(fh.read(header_len).decode("utf-8"))
+    meta = header.get("__metadata__", {})
+    return dict(meta) if isinstance(meta, dict) else {}
+
+
+def _find_mlp_up_down_and_act(ff: Any, torch_mod: Any) -> tuple[Any, Any, Any]:
+    up_lin = down_lin = gelu_mod = None
+    for m in ff.net:
+        if isinstance(m, torch_mod.nn.Linear) and down_lin is None and up_lin is not None:
+            down_lin = m
+            continue
+        if isinstance(m, torch_mod.nn.Linear) and up_lin is None:
+            up_lin = m
+            continue
+        if hasattr(m, "proj") and isinstance(m.proj, torch_mod.nn.Linear) and up_lin is None:
+            up_lin = m.proj
+            gelu_mod = m
+    approx = getattr(gelu_mod, "approximate", "tanh") if gelu_mod is not None else "tanh"
+    return up_lin, down_lin, approx
+
+
+def load_prequantized_fp8_dit(
+    cfg: Any,
+    device_obj: Any,
+    *,
+    models_mod: Any,
+    torch_mod: Any,
+) -> Any:
+    """Load a pre-quantized FP8 `.safetensors` DiT directly to GPU without 31 GiB bf16 RAM."""
+    dit_path = Path(cfg.dit_ckpt)
+    meta = _read_safetensors_metadata(dit_path)
+    if "metamorph_fp8_format" not in meta:
+        raise ValueError(f"{dit_path} does not have metamorph_fp8_format metadata")
+
+    load_file = importlib.import_module("safetensors.torch").load_file
+
+    fp8_mod: Any = importlib.import_module("xvideo.models.dit.fp8_linear")
+    dit_mod: Any = importlib.import_module("xvideo.models.dit.dit")
+    pipe_mod: Any = importlib.import_module("xvideo.models.pipeline")
+    dtype = pipe_mod.PRECISION_TO_TYPE[cfg.dit_precision]
+
+    ckpt_fa = meta.get("metamorph_fp8_fast_accum", "1") == "1"
+    runtime_fa = bool(getattr(fp8_mod, "_FAST_ACCUM", False))
+
+    tensors = load_file(str(dit_path), device=str(device_obj))
+
+    with torch_mod.device("meta"):
+        model = models_mod.Transformer3DModel(
+            dtype=dtype, device="meta", **models_mod._arch_params(cfg.dit_arch_config)
+        )
+
+    stream_specs = {
+        "img": (
+            ("attn_qkv", "_fp8_img_attn_qkv"),
+            ("attn_proj", "_fp8_img_attn_proj"),
+            ("mlp.net.0.proj", "_fp8_img_mlp_up"),
+            ("mlp.net.2", "_fp8_img_mlp_down"),
+        ),
+        "txt": (
+            ("attn_qkv", "_fp8_txt_attn_qkv"),
+            ("attn_proj", "_fp8_txt_attn_proj"),
+            ("mlp.net.0.proj", "_fp8_txt_mlp_up"),
+            ("mlp.net.2", "_fp8_txt_mlp_down"),
+        ),
+    }
+
+    for idx, block in enumerate(model.double_blocks):
+        for stream, entries in stream_specs.items():
+            all_present = all(
+                f"double_blocks.{idx}.{stream}_{suffix}.weight_fp8" in tensors
+                and f"double_blocks.{idx}.{stream}_{suffix}.weight_scale" in tensors
+                for suffix, _ in entries
+            )
+            if not all_present:
+                continue
+
+            for suffix, attr_name in entries:
+                key_base = f"double_blocks.{idx}.{stream}_{suffix}"
+                w_nk = tensors.pop(f"{key_base}.weight_fp8")
+                w_s = tensors.pop(f"{key_base}.weight_scale")
+                bias = tensors.pop(f"{key_base}.bias", None)
+
+                w_cm = w_nk.t()
+                if ckpt_fa != runtime_fa:
+                    # Rescale cleanly if runtime JOYOMNI_FP8_FAST_ACCUM differs from file.
+                    w_bf16 = (w_cm.t().float() * w_s.unsqueeze(1)).to(torch_mod.bfloat16)
+                    w_cm, w_s = fp8_mod._quantize_weight_per_channel(w_bf16)
+
+                if bias is not None:
+                    bias = bias.to(device=device_obj, dtype=dtype)
+                fp8_lin = fp8_mod.Fp8Linear(w_cm, w_s, bias, out_dtype=dtype)
+                setattr(block, attr_name, fp8_lin)
+
+            ff = getattr(block, f"{stream}_mlp")
+            up_lin, down_lin, approx = _find_mlp_up_down_and_act(ff, torch_mod)
+            setattr(
+                block,
+                f"_{stream}_mlp_act",
+                lambda x, _a=approx: torch_mod.nn.functional.gelu(x, approximate=_a),
+            )
+            for lin in (
+                getattr(block, f"{stream}_attn_qkv"),
+                getattr(block, f"{stream}_attn_proj"),
+                up_lin,
+                down_lin,
+            ):
+                if lin is not None:
+                    lin.weight = torch_mod.nn.Parameter(
+                        torch_mod.empty(0, device=device_obj, dtype=dtype),
+                        requires_grad=False,
+                    )
+                    if lin.bias is not None:
+                        lin.bias = None
+            setattr(block, f"_fp8_{stream}_installed", True)
+
+    remaining = {k: (v.to(dtype=dtype) if v.is_floating_point() else v) for k, v in tensors.items()}
+    if (
+        "img_in.weight" in remaining
+        and hasattr(model, "img_in")
+        and model.img_in.weight.shape != remaining["img_in.weight"].shape
+    ):
+        w_img = remaining["img_in.weight"]
+        logger.info("Inflate img_in.weight from %s to %s", w_img.shape, model.img_in.weight.shape)
+        remaining["img_in.weight"] = w_img.reshape_as(w_img.new_zeros(model.img_in.weight.shape))
+    model.load_state_dict(remaining, assign=True, strict=False)
+    model = model.to(device=device_obj)
+    if getattr(model.config, "causal", False):
+        model.config.use_inference_kv_cache = True
+    model.requires_grad_(False)
+    dit_mod._metamorph_fp8_direct_loaded = True
+    logger.info("Loaded pre-quantized FP8 DiT directly onto %s from %s", device_obj, dit_path)
+    return model.eval()
+
+
 def _load_pth_dit_low_ram(
     cfg: Any,
     device_obj: Any,
@@ -606,6 +1690,12 @@ def _patch_load_dit(torch_mod: Any) -> None:
     def _fast_load_dit(cfg: Any, device: Any) -> Any:
         ckpt = getattr(cfg, "dit_ckpt", None)
         if isinstance(ckpt, str) and Path(ckpt).is_file():
+            if ckpt.endswith(".safetensors"):
+                meta = _read_safetensors_metadata(Path(ckpt))
+                if "metamorph_fp8_format" in meta:
+                    return load_prequantized_fp8_dit(
+                        cfg, torch_mod.device(device), models_mod=models_mod, torch_mod=torch_mod
+                    )
             return _load_pth_dit_low_ram(
                 cfg, torch_mod.device(device), models_mod=models_mod, torch_mod=torch_mod
             )
@@ -631,6 +1721,11 @@ def install_joyai_runtime_hooks(
         except Exception:
             return
 
+        _patch_sgl_fused_ops(torch_mod)
+        _patch_fp8_gelu_fusion(torch_mod)
+        _patch_dit_hot_loops(torch_mod)
+        _patch_graph_runner(torch_mod)
+        _patch_pipeline_latent_stats(torch_mod)
         _patch_load_dit(torch_mod)
         _patch_streaming_session(
             torch_mod,
