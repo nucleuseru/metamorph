@@ -30,7 +30,7 @@ function drawVideoCover(
 }
 
 const VIDEO_CAPTURE_BACKPRESSURE_BYTES = 512 * 1024;
-const VIDEO_UPLOAD_BITRATE = 1_500_000;
+const VIDEO_UPLOAD_BITRATE = 2_500_000;
 const H264_PROFILE_CANDIDATES = ["avc1.64001f", "avc1.4d001f", "avc1.42001f"] as const;
 
 export interface VideoPipelineCallbacks {
@@ -50,14 +50,12 @@ export class VideoPipeline {
   private presenter: SyncedVideoPresenter | null = null;
   private readonly captureClock = new VideoCaptureClock();
   private readonly syncEngine: AVSyncEngine<Uint8Array>;
-  private forceNextKeyframe = false;
   private encodingInFlight = false;
   private paused = false;
   private width = 840;
   private height = 480;
   private baseFps = 24;
   private effectiveFps = 24;
-  private frameCounter = 0;
   private readonly callbacks: VideoPipelineCallbacks;
 
   constructor(callbacks: VideoPipelineCallbacks) {
@@ -82,8 +80,6 @@ export class VideoPipeline {
     this.baseFps = Math.max(1, options.fps);
     this.effectiveFps = this.baseFps;
     this.paused = options.paused ?? false;
-    this.frameCounter = 0;
-    this.forceNextKeyframe = false;
 
     this.captureCanvas = document.createElement("canvas");
     this.captureCanvas.width = this.width;
@@ -163,7 +159,7 @@ export class VideoPipeline {
   }
 
   requestKeyframe(): void {
-    this.forceNextKeyframe = true;
+    // Uplink is all-intra (every frame is encoded as a keyframe to avoid P-frame smearing).
   }
 
   notifyBackpressure(): void {
@@ -211,11 +207,10 @@ export class VideoPipeline {
         const frame = new VideoFrame(this.captureCanvas, {
           timestamp: Number(ptsUs),
         });
-        const isKey = this.forceNextKeyframe || this.frameCounter % (this.baseFps * 2) === 0;
-        this.forceNextKeyframe = false;
-        this.encoder.encode(frame, { keyFrame: isKey });
+        // Encode every uplink frame as an independent I-frame (like MJPEG) so H.264 P-frames
+        // never smear facial motion into JoyAI's xVAE/DiT input.
+        this.encoder.encode(frame, { keyFrame: true });
         frame.close();
-        this.frameCounter++;
       }
     } finally {
       this.encodingInFlight = false;
