@@ -13,6 +13,7 @@ import {
   mintSessionToken,
   refreshWebRtcIceServers,
   sendWebRtcIceCandidate,
+  sendWebRtcIceRestart,
   sendWebRtcOffer,
   type HotSwapConfigInput,
   type SessionDetail,
@@ -43,6 +44,7 @@ export type TimerHandle = ReturnType<typeof setTimeout>;
 export interface RealtimeSessionClientDeps {
   readonly sendOffer?: typeof sendWebRtcOffer;
   readonly sendIce?: typeof sendWebRtcIceCandidate;
+  readonly sendIceRestart?: typeof sendWebRtcIceRestart;
   readonly closePeer?: typeof closeWebRtcPeer;
   readonly refreshIceServers?: typeof refreshWebRtcIceServers;
   readonly mintToken?: typeof mintSessionToken;
@@ -66,7 +68,10 @@ interface PendingIceCandidate {
 
 const INITIAL_CONNECT_BACKOFF_MS = [1_500, 2_500, 4_000, 5_000, 6_000] as const;
 const RECONNECT_BACKOFF_MS = [1_000, 2_000, 4_000, 6_000] as const;
-const DISCONNECTED_GRACE_MS = 5_000;
+const ICE_RESTART_DELAY_MS = 1_500;
+const ICE_RESTART_TIMEOUT_MS = 6_000;
+const MAX_ICE_RESTARTS_PER_PEER = 2;
+const NETWORK_STATS_INTERVAL_MS = 1_500;
 
 function toRtcIceServers(servers: ReadonlyArray<IceServerConfig>): RTCIceServer[] {
   return servers.map((s) => ({
@@ -187,9 +192,14 @@ export class RealtimeSessionClient {
   private lastRttMs: number | null = null;
 
   private pingTimer: TimerHandle | null = null;
+  private statsTimer: TimerHandle | null = null;
   private refreshTimer: TimerHandle | null = null;
   private reconnectTimer: TimerHandle | null = null;
   private disconnectGraceTimer: TimerHandle | null = null;
+  private iceRestartFallbackTimer: TimerHandle | null = null;
+  private iceRestartInFlight = false;
+  private iceRestartCount = 0;
+  private prevRxStats = new Map<string, { readonly received: number; readonly lost: number }>();
   private connectGen = 0;
 
   constructor(
@@ -208,6 +218,7 @@ export class RealtimeSessionClient {
     this.deps = {
       sendOffer: deps.sendOffer ?? sendWebRtcOffer,
       sendIce: deps.sendIce ?? sendWebRtcIceCandidate,
+      sendIceRestart: deps.sendIceRestart ?? sendWebRtcIceRestart,
       closePeer: deps.closePeer ?? closeWebRtcPeer,
       refreshIceServers: deps.refreshIceServers ?? refreshWebRtcIceServers,
       mintToken: deps.mintToken ?? mintSessionToken,
@@ -453,6 +464,9 @@ export class RealtimeSessionClient {
 
         if (connState === "connected" || iceState === "connected" || iceState === "completed") {
           this.clearDisconnectGraceTimer();
+          this.clearIceRestartFallbackTimer();
+          this.iceRestartInFlight = false;
+          this.iceRestartCount = 0;
           this.hasConnectedOnce = true;
           this.initialConnectAttempts = 0;
           this.reconnectAttempts = 0;
@@ -462,12 +476,22 @@ export class RealtimeSessionClient {
 
         if (connState === "failed" || iceState === "failed") {
           this.clearDisconnectGraceTimer();
+          this.clearIceRestartFallbackTimer();
+          if (
+            this.hasConnectedOnce &&
+            this.peerId &&
+            !this.iceRestartInFlight &&
+            this.iceRestartCount < MAX_ICE_RESTARTS_PER_PEER
+          ) {
+            void this.attemptIceRestart(pc, gen);
+            return;
+          }
           this.handleTransientFailure(gen);
           return;
         }
 
         if (connState === "disconnected" || iceState === "disconnected") {
-          if (this.disconnectGraceTimer === null) {
+          if (this.disconnectGraceTimer === null && !this.iceRestartInFlight) {
             this.disconnectGraceTimer = this.deps.setTimeoutFn(() => {
               this.disconnectGraceTimer = null;
               if (this.pc !== pc || this.intentionalStop) return;
@@ -475,9 +499,13 @@ export class RealtimeSessionClient {
                 pc.connectionState === "disconnected" ||
                 pc.iceConnectionState === "disconnected"
               ) {
-                this.handleTransientFailure(gen);
+                if (this.peerId && this.iceRestartCount < MAX_ICE_RESTARTS_PER_PEER) {
+                  void this.attemptIceRestart(pc, gen);
+                } else {
+                  this.handleTransientFailure(gen);
+                }
               }
-            }, DISCONNECTED_GRACE_MS);
+            }, ICE_RESTART_DELAY_MS);
           }
         }
       };
@@ -529,6 +557,67 @@ export class RealtimeSessionClient {
     }
   }
 
+  private async attemptIceRestart(pc: RTCPeerConnection, gen: number): Promise<void> {
+    if (this.pc !== pc || this.intentionalStop || gen !== this.connectGen || !this.peerId) {
+      return;
+    }
+    const activePeerId = this.peerId;
+    this.iceRestartInFlight = true;
+    this.iceRestartCount += 1;
+    this.setPhase("reconnecting");
+
+    try {
+      const freshIce = await this.resolveIceServers(true);
+      if (this.pc !== pc || this.intentionalStop || gen !== this.connectGen) return;
+
+      if (typeof pc.setConfiguration === "function") {
+        try {
+          pc.setConfiguration({ iceServers: freshIce, bundlePolicy: "max-bundle" });
+        } catch {
+          // Some browsers disallow mutating ICE configuration on an existing peer
+        }
+      }
+      if (typeof pc.restartIce === "function") {
+        pc.restartIce();
+      }
+
+      const offer = await pc.createOffer({ iceRestart: true });
+      if (this.pc !== pc || this.intentionalStop || gen !== this.connectGen) return;
+      await pc.setLocalDescription(offer);
+      if (this.pc !== pc || this.intentionalStop || gen !== this.connectGen) return;
+
+      const offerSdp = pc.localDescription?.sdp ?? offer.sdp ?? "";
+      const answer = await this.deps.sendIceRestart(this.session.id, {
+        peer_id: activePeerId,
+        sdp: offerSdp,
+        type: "offer",
+      });
+      if (this.pc !== pc || this.intentionalStop || gen !== this.connectGen) return;
+
+      await pc.setRemoteDescription({ type: "answer", sdp: answer.sdp });
+      if (this.pc !== pc || this.intentionalStop || gen !== this.connectGen) return;
+
+      this.clearIceRestartFallbackTimer();
+      this.iceRestartFallbackTimer = this.deps.setTimeoutFn(() => {
+        this.iceRestartFallbackTimer = null;
+        this.iceRestartInFlight = false;
+        if (this.pc !== pc || this.intentionalStop || gen !== this.connectGen) return;
+        const ok =
+          pc.connectionState === "connected" ||
+          pc.iceConnectionState === "connected" ||
+          pc.iceConnectionState === "completed";
+        if (!ok) {
+          this.handleTransientFailure(gen);
+        }
+      }, ICE_RESTART_TIMEOUT_MS);
+    } catch (err) {
+      this.iceRestartInFlight = false;
+      this.clearIceRestartFallbackTimer();
+      if (this.pc !== pc || this.intentionalStop || gen !== this.connectGen) return;
+      this.handleTransientFailure(gen, err);
+    }
+  }
+
   private handleTransientFailure(gen: number, err?: unknown): void {
     if (this.intentionalStop || gen !== this.connectGen) return;
     this.teardownPeer({ notifyEngine: true, keepalive: false });
@@ -574,6 +663,7 @@ export class RealtimeSessionClient {
     dc.addEventListener("open", () => {
       if (this.pc !== pc || this.intentionalStop || gen !== this.connectGen) return;
       this.startPingLoop();
+      this.startNetworkStatsLoop(pc);
       if (this.camPaused || this.micMuted) {
         this.sendControl({
           type: "track_state",
@@ -813,6 +903,89 @@ export class RealtimeSessionClient {
     }, 5_000);
   }
 
+  private startNetworkStatsLoop(pc: RTCPeerConnection): void {
+    if (this.statsTimer !== null) {
+      this.deps.clearIntervalFn(this.statsTimer);
+      this.statsTimer = null;
+    }
+    if (typeof pc.getStats !== "function") return;
+    this.statsTimer = this.deps.setIntervalFn(() => {
+      if (this.pc !== pc || this.intentionalStop) return;
+      void this.collectAndReportNetworkStats(pc);
+    }, NETWORK_STATS_INTERVAL_MS);
+  }
+
+  private async collectAndReportNetworkStats(pc: RTCPeerConnection): Promise<void> {
+    if (this.pc !== pc || this.intentionalStop || this.controlDc?.readyState !== "open") return;
+    try {
+      const report = await pc.getStats();
+      if (this.pc !== pc || this.intentionalStop) return;
+
+      let maxLoss: number | undefined;
+      let maxJitterMs: number | undefined;
+      let rttMs: number | undefined;
+      let availableDownlinkBps: number | undefined;
+
+      report.forEach((rawStat) => {
+        const stat = rawStat as Record<string, unknown>;
+        const kind = stat["type"];
+        if (kind === "inbound-rtp") {
+          const id = String(stat["id"] ?? stat["ssrc"] ?? "inbound");
+          const received = Number(stat["packetsReceived"] ?? 0);
+          const lost = Number(stat["packetsLost"] ?? 0);
+          const prev = this.prevRxStats.get(id);
+          if (prev) {
+            const dRecv = Math.max(0, received - prev.received);
+            const dLost = Math.max(0, lost - prev.lost);
+            const total = dRecv + dLost;
+            if (total > 0) {
+              const frac = Math.min(1, dLost / total);
+              maxLoss = maxLoss === undefined ? frac : Math.max(maxLoss, frac);
+            }
+          }
+          this.prevRxStats.set(id, { received, lost });
+
+          const jitterS = Number(stat["jitter"]);
+          if (Number.isFinite(jitterS) && jitterS >= 0) {
+            const jMs = jitterS * 1000;
+            maxJitterMs = maxJitterMs === undefined ? jMs : Math.max(maxJitterMs, jMs);
+          }
+        } else if (kind === "candidate-pair") {
+          const state = stat["state"];
+          const selected = stat["nominated"] === true || state === "succeeded";
+          if (!selected) return;
+          const curRttS = Number(stat["currentRoundTripTime"]);
+          if (Number.isFinite(curRttS) && curRttS >= 0) {
+            rttMs = curRttS * 1000;
+          }
+          const bwe = Number(stat["availableIncomingBitrate"]);
+          if (Number.isFinite(bwe) && bwe > 0) {
+            availableDownlinkBps = bwe;
+          }
+        }
+      });
+
+      if (
+        maxLoss !== undefined ||
+        rttMs !== undefined ||
+        maxJitterMs !== undefined ||
+        availableDownlinkBps !== undefined
+      ) {
+        this.sendControl({
+          type: "network_stats",
+          ...(maxLoss !== undefined ? { rx_loss_fraction: Number(maxLoss.toFixed(4)) } : {}),
+          ...(rttMs !== undefined ? { rtt_ms: Number(rttMs.toFixed(1)) } : {}),
+          ...(maxJitterMs !== undefined ? { jitter_ms: Number(maxJitterMs.toFixed(1)) } : {}),
+          ...(availableDownlinkBps !== undefined
+            ? { available_downlink_bps: Math.round(availableDownlinkBps) }
+            : {}),
+        });
+      }
+    } catch {
+      // Non-fatal: engine still polls RTCP Receiver Reports directly
+    }
+  }
+
   private scheduleTokenRefresh(expiresAtIso: string | null): void {
     if (this.refreshTimer !== null) {
       this.deps.clearTimeoutFn(this.refreshTimer);
@@ -974,6 +1147,10 @@ export class RealtimeSessionClient {
       this.deps.clearIntervalFn(this.pingTimer);
       this.pingTimer = null;
     }
+    if (this.statsTimer !== null) {
+      this.deps.clearIntervalFn(this.statsTimer);
+      this.statsTimer = null;
+    }
     if (this.refreshTimer !== null) {
       this.deps.clearTimeoutFn(this.refreshTimer);
       this.refreshTimer = null;
@@ -983,12 +1160,20 @@ export class RealtimeSessionClient {
       this.reconnectTimer = null;
     }
     this.clearDisconnectGraceTimer();
+    this.clearIceRestartFallbackTimer();
   }
 
   private clearDisconnectGraceTimer(): void {
     if (this.disconnectGraceTimer !== null) {
       this.deps.clearTimeoutFn(this.disconnectGraceTimer);
       this.disconnectGraceTimer = null;
+    }
+  }
+
+  private clearIceRestartFallbackTimer(): void {
+    if (this.iceRestartFallbackTimer !== null) {
+      this.deps.clearTimeoutFn(this.iceRestartFallbackTimer);
+      this.iceRestartFallbackTimer = null;
     }
   }
 
@@ -1043,6 +1228,9 @@ export class RealtimeSessionClient {
     const activePeerId = this.peerId;
     this.peerId = null;
     this.pendingIce = [];
+    this.iceRestartInFlight = false;
+    this.iceRestartCount = 0;
+    this.prevRxStats.clear();
 
     if (opts.notifyEngine && activePeerId) {
       void this.deps

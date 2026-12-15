@@ -9,6 +9,8 @@ from metamorph_engine.server.lifecycle import LifecycleConflictError
 from metamorph_engine.server.protocol import (
     WebRtcAnswerResponse,
     WebRtcIceCandidateRequest,
+    WebRtcIceRestartRequest,
+    WebRtcIceRestartResponse,
     WebRtcOfferRequest,
     WebRtcOkResponse,
 )
@@ -59,6 +61,22 @@ async def post_webrtc_ice(
     except WebRtcPeerNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return WebRtcOkResponse(ok=True)
+
+
+@router.post("/ice-restart")
+async def post_webrtc_ice_restart(
+    request: Request,
+    payload: WebRtcIceRestartRequest,
+    _claims: RequireAuthDep,
+) -> WebRtcIceRestartResponse:
+    """Perform an in-place ICE restart on an active peer without tearing down media pipelines."""
+    controller: WebRtcSessionController = request.app.state.webrtc
+    try:
+        return await controller.handle_ice_restart(payload)
+    except WebRtcPeerNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.delete("/sessions/{peer_id}")

@@ -13,6 +13,7 @@ import {
   VideoStartConfig,
   WebRtcAnswerResponse,
   WebRtcIceCandidateRequest,
+  WebRtcIceRestartResponse,
   WebRtcOkResponse,
 } from "@metamorph/shared";
 import { Schema } from "effect";
@@ -128,6 +129,12 @@ const SessionWebRtcOfferRequest = Schema.Struct({
   config: Schema.optionalKey(HotSwapConfigRequest),
 });
 
+const SessionWebRtcIceRestartRequest = Schema.Struct({
+  peer_id: Schema.String,
+  sdp: Schema.String,
+  type: Schema.optionalKey(Schema.Literal("offer")),
+});
+
 const SessionIceServersResponse = Schema.Struct({
   iceServers: Schema.Array(IceServerConfig),
   expiresAt: Schema.String,
@@ -215,6 +222,14 @@ export class SessionsGroup extends HttpApiGroup.make("sessions")
       params: { id: Schema.String },
       payload: WebRtcIceCandidateRequest,
       success: WebRtcOkResponse,
+      error: [BadRequest, Forbidden, NotFound, Conflict, UnprocessableEntity, BadGateway],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("webrtcIceRestart", "/:id/webrtc/ice-restart", {
+      params: { id: Schema.String },
+      payload: SessionWebRtcIceRestartRequest,
+      success: WebRtcIceRestartResponse,
       error: [BadRequest, Forbidden, NotFound, Conflict, UnprocessableEntity, BadGateway],
     }),
   )

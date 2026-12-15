@@ -21,6 +21,7 @@ from metamorph_engine.config import EngineSettings
 from metamorph_engine.server.protocol import IceServerConfig
 from metamorph_engine.video.base import VideoFrameIn, VideoFrameOut
 from metamorph_engine.voice.base import AudioChunkIn
+from metamorph_engine.webrtc.abr import NetworkFeedback
 from metamorph_engine.webrtc.gst_peer import PeerCallbacks, WebRtcPeerTransport
 from PIL import Image
 
@@ -76,6 +77,10 @@ class FakeWebRtcPeerTransport(WebRtcPeerTransport):
         self.video_out: list[tuple[VideoFrameOut, int, int]] = []
         self.audio_out: list[tuple[np.ndarray, int, int, int]] = []
         self.bitrates: list[int] = []
+        self.opus_fec_pcts: list[int] = []
+        self.keyframe_requests: int = 0
+        self.ice_restart_offers: list[tuple[str, list[IceServerConfig]]] = []
+        self.next_network_feedback: NetworkFeedback | None = None
         self.closed = False
 
     async def accept_offer(
@@ -124,6 +129,33 @@ class FakeWebRtcPeerTransport(WebRtcPeerTransport):
 
     def update_video_bitrate(self, bitrate_bps: int) -> None:
         self.bitrates.append(bitrate_bps)
+
+    def update_audio_fec(self, loss_pct: int) -> None:
+        self.opus_fec_pcts.append(loss_pct)
+
+    def request_keyframe(self) -> None:
+        self.keyframe_requests += 1
+
+    async def collect_network_feedback(self) -> NetworkFeedback | None:
+        fb = self.next_network_feedback
+        self.next_network_feedback = None
+        return fb
+
+    async def restart_ice(
+        self,
+        sdp: str,
+        *,
+        ice_servers: list[IceServerConfig],
+    ) -> str:
+        self.ice_restart_offers.append((sdp, list(ice_servers)))
+        self.keyframe_requests += 1
+        return (
+            "v=0\r\n"
+            "o=- 1 3 IN IP4 127.0.0.1\r\n"
+            "s=metamorph-fake-ice-restart\r\n"
+            "t=0 0\r\n"
+            "a=candidate:2 1 UDP 2122260223 127.0.0.1 50001 typ host\r\n"
+        )
 
     async def close(self) -> None:
         self.closed = True

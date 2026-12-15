@@ -117,6 +117,21 @@ export const WebRtcIceCandidateRequest = Schema.Struct({
 });
 export type WebRtcIceCandidateRequest = typeof WebRtcIceCandidateRequest.Type;
 
+export const WebRtcIceRestartRequest = Schema.Struct({
+  peer_id: Schema.String,
+  sdp: Schema.String,
+  type: Schema.Literal("offer"),
+  ice_servers: Schema.optionalKey(Schema.Array(IceServerConfig)),
+});
+export type WebRtcIceRestartRequest = typeof WebRtcIceRestartRequest.Type;
+
+export const WebRtcIceRestartResponse = Schema.Struct({
+  peer_id: Schema.String,
+  sdp: Schema.String,
+  type: Schema.Literal("answer"),
+});
+export type WebRtcIceRestartResponse = typeof WebRtcIceRestartResponse.Type;
+
 export const WebRtcOkResponse = Schema.Struct({
   ok: Schema.Boolean,
 });
@@ -189,6 +204,14 @@ export const EngineControlClientTrackStateMessage = Schema.Struct({
   audio_muted: Schema.optionalKey(Schema.Boolean),
 });
 
+export const EngineControlClientNetworkStatsMessage = Schema.Struct({
+  type: Schema.Literal("network_stats"),
+  rx_loss_fraction: Schema.optionalKey(Schema.Finite),
+  rtt_ms: Schema.optionalKey(Schema.Finite),
+  jitter_ms: Schema.optionalKey(Schema.Finite),
+  available_downlink_bps: Schema.optionalKey(Schema.Finite),
+});
+
 export const EngineControlClientPingMessage = Schema.Struct({
   type: Schema.Literal("ping"),
   t: Schema.optionalKey(Schema.Unknown),
@@ -202,6 +225,7 @@ export const EngineControlClientMessage = Schema.Union([
   EngineControlClientAuthRefreshMessage,
   EngineControlClientUpdateConfigMessage,
   EngineControlClientTrackStateMessage,
+  EngineControlClientNetworkStatsMessage,
   EngineControlClientPingMessage,
   EngineControlClientStopMessage,
 ]);

@@ -10,6 +10,8 @@ import {
   SessionConnectionMode,
   WebRtcAnswerResponse,
   WebRtcIceCandidateRequest,
+  WebRtcIceRestartRequest,
+  WebRtcIceRestartResponse,
   WebRtcOfferRequest,
 } from "../src/index.ts";
 
@@ -87,6 +89,32 @@ describe("@metamorph/shared WebRTC schemas", () => {
     assert.equal(
       decodeClient({ type: "track_state", video_paused: true, audio_muted: false }).type,
       "track_state",
+    );
+    assert.equal(
+      decodeClient({
+        type: "network_stats",
+        rx_loss_fraction: 0.06,
+        rtt_ms: 145,
+        jitter_ms: 18,
+        available_downlink_bps: 2_400_000,
+      }).type,
+      "network_stats",
+    );
+    assert.equal(
+      Schema.decodeSync(WebRtcIceRestartRequest)({
+        peer_id: "peer-1",
+        sdp: "v=0\r\n",
+        type: "offer",
+      }).peer_id,
+      "peer-1",
+    );
+    assert.equal(
+      Schema.decodeSync(WebRtcIceRestartResponse)({
+        peer_id: "peer-1",
+        sdp: "v=0\r\n",
+        type: "answer",
+      }).type,
+      "answer",
     );
     assert.equal(decodeClient({ type: "auth_refresh", token: "jwt-token" }).type, "auth_refresh");
     assert.equal(decodeServer({ type: "speech_active", active: true }).type, "speech_active");

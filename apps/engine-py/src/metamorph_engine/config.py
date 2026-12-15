@@ -59,10 +59,15 @@ class EngineSettings(BaseSettings):
 
     # WebRTC & GStreamer transport
     webrtc_ice_gather_timeout_s: float = Field(default=3.0, gt=0.0, le=30.0)
-    webrtc_disconnect_grace_s: float = Field(default=5.0, gt=0.0, le=60.0)
+    webrtc_disconnect_grace_s: float = Field(default=10.0, gt=0.0, le=60.0)
     webrtc_heartbeat_timeout_s: float = Field(default=20.0, gt=0.0, le=120.0)
     webrtc_ice_transport_policy: Literal["all", "relay"] = "all"
     webrtc_audio_bitrate: int = Field(default=64_000, ge=16_000, le=256_000)
+    webrtc_jitter_buffer_ms: int = Field(default=100, ge=20, le=500)
+    webrtc_opus_fec_loss_pct: int = Field(default=10, ge=0, le=50)
+    webrtc_abr_enabled: bool = True
+    webrtc_min_video_bitrate: int = Field(default=600_000, ge=250_000, le=10_000_000)
+    webrtc_abr_poll_interval_s: float = Field(default=1.0, gt=0.2, le=10.0)
 
     # Engine-side A/V latency alignment
     av_sync_enabled: bool = True

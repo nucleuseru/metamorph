@@ -70,6 +70,30 @@ export const makeSessionWebRtcHandlers = <R>(
             .pipe(Effect.mapError(mapEngineClientError));
         }),
       )
+      .handle("webrtcIceRestart", ({ params, payload }) =>
+        Effect.gen(function* () {
+          const { user } = yield* CurrentSession;
+          const ready = yield* getControllableSession(params.id, user.id);
+
+          if (!payload.sdp.trim()) {
+            return yield* new BadRequest({ message: "SDP offer must be non-empty." });
+          }
+
+          const [{ token }, engineIce] = yield* Effect.all([
+            mintShortLivedToken(user.id, ready),
+            turnService.mintIceServers({ sessionId: ready.id, role: "engine" }),
+          ]);
+
+          return yield* engineClient
+            .webrtcIceRestart(ready.httpUrl, ready.id, token, {
+              peer_id: payload.peer_id,
+              sdp: payload.sdp,
+              type: payload.type ?? "offer",
+              ice_servers: [...engineIce.iceServers],
+            })
+            .pipe(Effect.mapError(mapEngineClientError));
+        }),
+      )
       .handle("webrtcClose", ({ params }) =>
         Effect.gen(function* () {
           const { user } = yield* CurrentSession;

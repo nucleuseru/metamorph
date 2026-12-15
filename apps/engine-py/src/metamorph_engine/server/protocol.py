@@ -135,6 +135,23 @@ class WebRtcIceCandidateRequest(BaseModel):
     sdp_mid: str | None = None
 
 
+class WebRtcIceRestartRequest(BaseModel):
+    """In-place ICE restart SDP offer posted for an existing peer."""
+
+    peer_id: str
+    sdp: str
+    type: Literal["offer"] = "offer"
+    ice_servers: list[IceServerConfig] = Field(default_factory=list)
+
+
+class WebRtcIceRestartResponse(BaseModel):
+    """Engine SDP answer (with fresh ICE candidates) for an in-place ICE restart."""
+
+    peer_id: str
+    sdp: str
+    type: Literal["answer"] = "answer"
+
+
 class WebRtcOkResponse(BaseModel):
     """Generic acknowledgement for WebRTC ICE and peer teardown endpoints."""
 

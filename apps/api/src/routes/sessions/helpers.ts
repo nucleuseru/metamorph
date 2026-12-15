@@ -46,6 +46,7 @@ export const mapEngineClientError = (err: {
   readonly message: string;
 }) => {
   if (err.status === 403) return new Forbidden({ message: err.message });
+  if (err.status === 404) return new NotFound({ message: err.message });
   if (err.status === 422) return new UnprocessableEntity({ message: err.message });
   if (err.status === 503) return new Conflict({ message: err.message });
   return new BadGateway({ message: err.message });

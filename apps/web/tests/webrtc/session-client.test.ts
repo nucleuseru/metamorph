@@ -125,13 +125,16 @@ class FakeSender {
 }
 
 class FakePeerConnection {
-  readonly config: RTCConfiguration;
+  config: RTCConfiguration;
   readonly senders: FakeSender[] = [];
   readonly dataChannels: FakeDataChannel[] = [];
   localDescription: RTCSessionDescriptionInit | null = null;
   remoteDescription: RTCSessionDescriptionInit | null = null;
   connectionState: RTCPeerConnectionState = "new";
   iceConnectionState: RTCIceConnectionState = "new";
+  restartIceCalls = 0;
+  offerOptionsHistory: Array<RTCOfferOptions | undefined> = [];
+  statsReport: Map<string, Record<string, unknown>> = new Map();
   closed = false;
 
   ontrack: ((ev: { track: FakeTrack }) => void) | null = null;
@@ -141,6 +144,18 @@ class FakePeerConnection {
 
   constructor(config: RTCConfiguration) {
     this.config = config;
+  }
+
+  setConfiguration(next: RTCConfiguration): void {
+    this.config = next;
+  }
+
+  restartIce(): void {
+    this.restartIceCalls += 1;
+  }
+
+  async getStats(): Promise<Map<string, Record<string, unknown>>> {
+    return this.statsReport;
   }
 
   addTransceiver(track: FakeTrack): { sender: FakeSender; setCodecPreferences: () => void } {
@@ -158,10 +173,13 @@ class FakePeerConnection {
     return dc;
   }
 
-  async createOffer(): Promise<RTCSessionDescriptionInit> {
+  async createOffer(options?: RTCOfferOptions): Promise<RTCSessionDescriptionInit> {
+    this.offerOptionsHistory.push(options);
     return {
       type: "offer",
-      sdp: "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\n",
+      sdp: options?.iceRestart
+        ? "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=restart\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\n"
+        : "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\n",
     };
   }
 
@@ -491,6 +509,9 @@ describe("RealtimeSessionClient (native WebRTC + DataChannel)", () => {
           },
         }),
         sendIce: async () => ({ ok: true }),
+        sendIceRestart: async () => {
+          throw new Error("Peer expired on engine");
+        },
         closePeer: async () => ({ ok: true }),
         setTimeoutFn: (fn, ms) => {
           if (ms === 1_000) {
@@ -509,17 +530,170 @@ describe("RealtimeSessionClient (native WebRTC + DataChannel)", () => {
     firstPc.emitConnectionState("connected");
     assert.equal(phases.at(-1), "streaming");
 
-    // Simulate ICE failure -> triggers reconnecting backoff & fresh ICE servers
+    // Simulate ICE failure -> attempts in-place ICE restart, which rejects -> falls back to full rebuild
     firstPc.emitConnectionState("failed");
+    await new Promise((r) => setTimeout(r, 15));
     assert.equal(phases.at(-1), "reconnecting");
     assert.equal(scheduledCallbacks.length, 1);
 
     scheduledCallbacks[0]!();
     await new Promise((r) => setTimeout(r, 15));
 
-    assert.equal(refreshCount, 1);
+    assert.equal(refreshCount, 2);
     assert.equal(peers.length, 2);
-    assert.equal(peers[1]?.config.iceServers?.[0]?.username, "fresh-1:sess-webrtc-1:client");
+    assert.equal(peers[1]?.config.iceServers?.[0]?.username, "fresh-2:sess-webrtc-1:client");
+
+    client.stop();
+  });
+
+  test("performs in-place ICE restart on disconnect and reports pc.getStats() network telemetry", async () => {
+    const peers: FakePeerConnection[] = [];
+    const restartRequests: Array<{ peer_id: string; sdp: string }> = [];
+    const phases: EngineStreamPhase[] = [];
+    const timeoutCallbacks: Array<{ fn: () => void; ms: number }> = [];
+    const intervalCallbacks: Array<{ fn: () => void; ms: number }> = [];
+
+    const client = new RealtimeSessionClient(
+      makeSession(["voice", "video"]),
+      {
+        onPhaseChange: (p) => phases.push(p),
+      },
+      {
+        createPeerConnection: (cfg) => {
+          const pc = new FakePeerConnection(cfg);
+          peers.push(pc);
+          return pc as unknown as RTCPeerConnection;
+        },
+        createMediaStream: (tracks) =>
+          new FakeMediaStream((tracks as unknown as FakeTrack[]) ?? []) as unknown as MediaStream,
+        getUserMedia: async (constraints) =>
+          new FakeMediaStream([
+            new FakeTrack(constraints.video ? "video" : "audio", "track-1"),
+          ]) as unknown as MediaStream,
+        createAudioElement: () => null,
+        createAudioContext: () => null,
+        refreshIceServers: async () => ({
+          iceServers: [
+            {
+              urls: ["turn:203.0.113.10:3478?transport=udp"],
+              username: "9999999999:sess-webrtc-1:client",
+              credential: "refreshed-cred",
+            },
+          ],
+          expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        }),
+        sendOffer: async () => ({
+          peer_id: "peer-keepalive",
+          sdp: "v=0\r\n",
+          type: "answer",
+          voice_active: true,
+          video_active: true,
+          video_config: null,
+          audio_config: null,
+          assets: {
+            has_prompt: true,
+            has_ref_image: true,
+            has_ref_audio: true,
+            voice_ready: true,
+            video_ready: true,
+          },
+        }),
+        sendIce: async () => ({ ok: true }),
+        sendIceRestart: async (_id, body) => {
+          restartRequests.push({ peer_id: body.peer_id, sdp: body.sdp });
+          return {
+            peer_id: body.peer_id,
+            sdp: "v=0\r\no=- 1 3 IN IP4 127.0.0.1\r\ns=restarted\r\nt=0 0\r\n",
+            type: "answer",
+          };
+        },
+        closePeer: async () => ({ ok: true }),
+        setTimeoutFn: (fn, ms) => {
+          timeoutCallbacks.push({ fn, ms });
+          return timeoutCallbacks.length as unknown as ReturnType<typeof setTimeout>;
+        },
+        clearTimeoutFn: () => {},
+        setIntervalFn: (fn, ms) => {
+          intervalCallbacks.push({ fn, ms });
+          return intervalCallbacks.length as unknown as ReturnType<typeof setTimeout>;
+        },
+        clearIntervalFn: () => {},
+      },
+    );
+
+    await client.connect({});
+    const pc = peers[0]!;
+    const dc = pc.dataChannels[0]!;
+    pc.emitConnectionState("connected");
+    dc.simulateOpen();
+
+    // Exercise pc.getStats() telemetry loop (first tick establishes baseline, second computes delta)
+    const statsPoll = intervalCallbacks.find((c) => c.ms === 1_500);
+    assert.ok(statsPoll);
+    pc.statsReport = new Map([
+      [
+        "v-in",
+        { id: "v-in", type: "inbound-rtp", packetsReceived: 100, packetsLost: 0, jitter: 0.01 },
+      ],
+      [
+        "pair-1",
+        {
+          id: "pair-1",
+          type: "candidate-pair",
+          nominated: true,
+          state: "succeeded",
+          currentRoundTripTime: 0.12,
+          availableIncomingBitrate: 2_500_000,
+        },
+      ],
+    ]);
+    statsPoll!.fn();
+    await new Promise((r) => setTimeout(r, 10));
+
+    pc.statsReport = new Map([
+      [
+        "v-in",
+        { id: "v-in", type: "inbound-rtp", packetsReceived: 180, packetsLost: 20, jitter: 0.025 },
+      ],
+      [
+        "pair-1",
+        {
+          id: "pair-1",
+          type: "candidate-pair",
+          nominated: true,
+          state: "succeeded",
+          currentRoundTripTime: 0.18,
+          availableIncomingBitrate: 1_800_000,
+        },
+      ],
+    ]);
+    statsPoll!.fn();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const netMsg = dc.sent.filter((m) => m.type === "network_stats").at(-1);
+    assert.ok(netMsg);
+    assert.equal(netMsg.rx_loss_fraction, 0.2);
+    assert.equal(netMsg.rtt_ms, 180);
+    assert.equal(netMsg.jitter_ms, 25);
+    assert.equal(netMsg.available_downlink_bps, 1_800_000);
+
+    // Simulate transient network switch (disconnected -> 1.5s timer -> in-place ICE restart -> connected)
+    pc.emitConnectionState("disconnected");
+    const restartDelay = timeoutCallbacks.find((c) => c.ms === 1_500);
+    assert.ok(restartDelay);
+    restartDelay!.fn();
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(peers.length, 1);
+    assert.equal(pc.closed, false);
+    assert.equal(pc.restartIceCalls, 1);
+    assert.equal(pc.offerOptionsHistory.at(-1)?.iceRestart, true);
+    assert.equal(restartRequests.length, 1);
+    assert.equal(restartRequests[0]?.peer_id, "peer-keepalive");
+    assert.equal(pc.remoteDescription?.sdp?.includes("s=restarted"), true);
+
+    pc.emitConnectionState("connected");
+    assert.equal(phases.at(-1), "streaming");
 
     client.stop();
   });

@@ -20,6 +20,11 @@ from metamorph_engine.config import EngineSettings
 from metamorph_engine.server.protocol import FrameFlags, IceServerConfig
 from metamorph_engine.video.base import VideoFrameIn, VideoFrameOut
 from metamorph_engine.voice.base import AudioChunkIn
+from metamorph_engine.webrtc.abr import (
+    NetworkFeedback,
+    extract_gst_stats_entries,
+    parse_webrtc_stats_entries,
+)
 from metamorph_engine.webrtc.codecs import (
     create_h264_decoder,
     create_video_encoder,
@@ -97,6 +102,27 @@ class WebRtcPeerTransport(ABC):
         """Dynamically update outgoing video encoder target bitrate."""
 
     @abstractmethod
+    def update_audio_fec(self, loss_pct: int) -> None:
+        """Dynamically update outgoing Opus FEC expected packet-loss percentage."""
+
+    @abstractmethod
+    def request_keyframe(self) -> None:
+        """Request an immediate IDR keyframe from the outgoing video encoder."""
+
+    @abstractmethod
+    async def collect_network_feedback(self) -> NetworkFeedback | None:
+        """Poll RTCP/transport downlink stats from the active peer connection."""
+
+    @abstractmethod
+    async def restart_ice(
+        self,
+        sdp: str,
+        *,
+        ice_servers: list[IceServerConfig],
+    ) -> str:
+        """Renegotiate ICE in place on the existing peer and return gathered answer SDP."""
+
+    @abstractmethod
     async def close(self) -> None:
         """Close the peer connection and release all media resources."""
 
@@ -124,6 +150,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         self._audio_appsrc: Any | None = None
         self._video_encoder: Any | None = None
         self._video_encoder_name: str = ""
+        self._audio_encoder: Any | None = None
         self._control_dc: Any | None = None
 
         self._dc_lock = threading.Lock()
@@ -355,8 +382,10 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
             raise RuntimeError("GStreamer element 'opusenc' is unavailable.")
         set_if_property(opusenc, "bitrate", self._settings.webrtc_audio_bitrate)
         set_if_property(opusenc, "inband-fec", True)
+        set_if_property(opusenc, "packet-loss-percentage", self._settings.webrtc_opus_fec_loss_pct)
         set_enum_property_any(opusenc, "frame-size", ("20", 20))
         set_enum_property_any(opusenc, "audio-type", ("voice", 2048))
+        self._audio_encoder = opusenc
 
         pay = gst.ElementFactory.make("rtpopuspay", "audio-pay")
         if pay is None:
@@ -508,6 +537,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
             logger.error("Failed creating GStreamer audio ingress elements.")
             return
 
+        set_if_property(dec, "plc", True)
         set_if_property(dec, "use-inband-fec", True)
         capsf.set_property(
             "caps",
@@ -730,6 +760,8 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
             raise RuntimeError("Failed creating GStreamer pipeline or webrtcbin.")
 
         self._configure_ice_servers(webrtc, ice_servers)
+        set_if_property(webrtc, "latency", self._settings.webrtc_jitter_buffer_ms)
+        set_if_property(webrtc, "reuse-source-pads", True)
         pipeline.add(webrtc)
 
         # Link egress branches in the exact m-line order of the browser's offer SDP
@@ -793,6 +825,8 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         promise_remote = gst.Promise.new_with_change_func(_on_remote_set, None)
         webrtc.emit("set-remote-description", offer_desc, promise_remote)
         await asyncio.wait_for(remote_set_fut, timeout=5.0)
+
+        self._enable_transceiver_nack(webrtc)
 
         # 2) Create SDP answer
         answer_fut: asyncio.Future[Any] = self._loop.create_future()
@@ -907,9 +941,159 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         buf.duration = duration_ns
         self._audio_appsrc.emit("push-buffer", buf)
 
+    def _enable_transceiver_nack(self, webrtc: Any) -> None:
+        """Enable RTCP NACK retransmission on all active `webrtcbin` transceivers."""
+        for idx in range(8):
+            try:
+                transceiver = webrtc.emit("get-transceiver", idx)
+            except Exception:
+                break
+            if transceiver is None:
+                break
+            set_if_property(transceiver, "do-nack", True)
+
     def update_video_bitrate(self, bitrate_bps: int) -> None:
         if self._video_encoder is not None:
             update_encoder_bitrate(self._video_encoder, self._video_encoder_name, bitrate_bps)
+
+    def update_audio_fec(self, loss_pct: int) -> None:
+        if self._audio_encoder is not None:
+            clamped = max(0, min(50, int(loss_pct)))
+            set_if_property(self._audio_encoder, "packet-loss-percentage", clamped)
+
+    def request_keyframe(self) -> None:
+        if self._closed or self._video_encoder is None:
+            return
+        gst = self._rt.Gst
+        gst_video = self._rt.GstVideo
+        src_pad = self._video_encoder.get_static_pad("src")
+        if src_pad is None:
+            return
+        with contextlib.suppress(Exception):
+            event = gst_video.video_event_new_upstream_force_key_unit(gst.CLOCK_TIME_NONE, True, 0)
+            src_pad.send_event(event)
+
+    async def collect_network_feedback(self) -> NetworkFeedback | None:
+        if self._closed or self._webrtc is None:
+            return None
+        gst = self._rt.Gst
+        webrtc = self._webrtc
+        stats_fut: asyncio.Future[Any] = self._loop.create_future()
+
+        def _on_stats(promise: Any, _user_data: Any) -> None:
+            reply = promise.get_reply()
+            if not stats_fut.done():
+                with contextlib.suppress(RuntimeError):
+                    self._loop.call_soon_threadsafe(stats_fut.set_result, reply)
+
+        promise = gst.Promise.new_with_change_func(_on_stats, None)
+        webrtc.emit("get-stats", None, promise)
+        try:
+            reply = await asyncio.wait_for(stats_fut, timeout=1.0)
+        except TimeoutError:
+            return None
+        entries = extract_gst_stats_entries(reply)
+        return parse_webrtc_stats_entries(entries)
+
+    async def restart_ice(
+        self,
+        sdp: str,
+        *,
+        ice_servers: list[IceServerConfig],
+    ) -> str:
+        if self._closed or self._webrtc is None:
+            raise RuntimeError("WebRTC peer is closed.")
+        gst = self._rt.Gst
+        gst_sdp = self._rt.GstSdp
+        gst_webrtc = self._rt.GstWebRTC
+        webrtc = self._webrtc
+
+        if self._disconnect_timer is not None:
+            self._disconnect_timer.cancel()
+            self._disconnect_timer = None
+        self._disconnect_emitted = False
+
+        if ice_servers:
+            self._configure_ice_servers(webrtc, ice_servers)
+
+        with self._ice_candidates_lock:
+            self._gathered_candidates.clear()
+        self._gather_done_fut = self._loop.create_future()
+
+        res, sdp_msg = gst_sdp.SDPMessage.new_from_text(sdp)
+        if res != gst_sdp.SDPResult.OK:
+            raise ValueError("Invalid ICE restart SDP offer text.")
+        offer_desc = gst_webrtc.WebRTCSessionDescription.new(
+            gst_webrtc.WebRTCSDPType.OFFER, sdp_msg
+        )
+
+        remote_set_fut: asyncio.Future[None] = self._loop.create_future()
+
+        def _on_remote_set(promise: Any, _user_data: Any) -> None:
+            promise.wait()
+            if not remote_set_fut.done():
+                with contextlib.suppress(RuntimeError):
+                    self._loop.call_soon_threadsafe(remote_set_fut.set_result, None)
+
+        webrtc.emit(
+            "set-remote-description",
+            offer_desc,
+            gst.Promise.new_with_change_func(_on_remote_set, None),
+        )
+        await asyncio.wait_for(remote_set_fut, timeout=5.0)
+        self._enable_transceiver_nack(webrtc)
+
+        answer_fut: asyncio.Future[Any] = self._loop.create_future()
+
+        def _on_answer_created(promise: Any, _user_data: Any) -> None:
+            reply = promise.get_reply()
+            ans = reply.get_value("answer") if reply is not None else None
+            if ans is None:
+                err = RuntimeError("webrtcbin ICE restart create-answer returned empty answer.")
+                if not answer_fut.done():
+                    with contextlib.suppress(RuntimeError):
+                        self._loop.call_soon_threadsafe(answer_fut.set_exception, err)
+                return
+            if not answer_fut.done():
+                with contextlib.suppress(RuntimeError):
+                    self._loop.call_soon_threadsafe(answer_fut.set_result, ans)
+
+        webrtc.emit(
+            "create-answer", None, gst.Promise.new_with_change_func(_on_answer_created, None)
+        )
+        answer_desc = await asyncio.wait_for(answer_fut, timeout=5.0)
+
+        local_set_fut: asyncio.Future[None] = self._loop.create_future()
+
+        def _on_local_set(promise: Any, _user_data: Any) -> None:
+            promise.wait()
+            if not local_set_fut.done():
+                with contextlib.suppress(RuntimeError):
+                    self._loop.call_soon_threadsafe(local_set_fut.set_result, None)
+
+        webrtc.emit(
+            "set-local-description",
+            answer_desc,
+            gst.Promise.new_with_change_func(_on_local_set, None),
+        )
+        await asyncio.wait_for(local_set_fut, timeout=5.0)
+
+        if (
+            webrtc.get_property("ice-gathering-state")
+            != gst_webrtc.WebRTCICEGatheringState.COMPLETE
+        ):
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(
+                    self._gather_done_fut,
+                    timeout=self._settings.webrtc_ice_gather_timeout_s,
+                )
+
+        local_desc = webrtc.get_property("local-description")
+        base_sdp = local_desc.sdp.as_text() if local_desc is not None else answer_desc.sdp.as_text()
+        with self._ice_candidates_lock:
+            candidates = list(self._gathered_candidates)
+        self.request_keyframe()
+        return embed_ice_candidates_in_sdp(base_sdp, candidates)
 
     async def close(self) -> None:
         if self._closed:
@@ -936,6 +1120,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         self._video_appsrc = None
         self._audio_appsrc = None
         self._video_encoder = None
+        self._audio_encoder = None
 
         if pipeline is not None:
             gst = self._rt.Gst

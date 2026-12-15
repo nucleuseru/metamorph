@@ -55,6 +55,7 @@
 - `GET /sessions/:id/events` — Server-Sent Events (`text/event-stream`) streaming initial state snapshot and live updates (`session_status`, `session_ready`, `session_config_updated`, `session_stopped`, `session_failed`).
 - `POST /sessions/:id/webrtc/offer` — Resolve optional persona/asset IDs in `config`, mint ephemeral engine-role `coturn` TURN credentials via [`TurnService`](../apps/api/src/services/turn.ts), and forward the browser SDP offer to `POST /webrtc/offer` on the engine (`201` with answer SDP + `peer_id`).
 - `POST /sessions/:id/webrtc/ice` — Forward a trickled browser ICE candidate to `POST /webrtc/ice` on the engine.
+- `POST /sessions/:id/webrtc/ice-restart` — Mint fresh engine-role TURN credentials and proxy an in-place ICE restart SDP offer to `POST /webrtc/ice-restart` on the engine.
 - `DELETE /sessions/:id/webrtc/:peerId` — Forward peer teardown to `DELETE /webrtc/sessions/:peerId` on the engine.
 - `POST /sessions/:id/webrtc/ice-servers` — Mint fresh ephemeral client-role STUN/TURN `iceServers` for ICE restarts and reconnects.
 

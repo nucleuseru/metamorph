@@ -4,9 +4,11 @@ import {
   EngineSessionStatusResponse,
   EngineShutdownResponse,
   WebRtcAnswerResponse,
+  WebRtcIceRestartResponse,
   WebRtcOkResponse,
   type SessionConfigPatch,
   type WebRtcIceCandidateRequest,
+  type WebRtcIceRestartRequest,
   type WebRtcOfferRequest,
 } from "@metamorph/shared";
 import { Context, type Duration, Effect, Layer, Option, Schema } from "effect";
@@ -50,6 +52,12 @@ export interface EngineClientShape {
     token: string,
     body: WebRtcIceCandidateRequest,
   ) => Effect.Effect<WebRtcOkResponse, EngineClientError>;
+  readonly webrtcIceRestart: (
+    baseUrl: string,
+    instanceId: string,
+    token: string,
+    body: WebRtcIceRestartRequest,
+  ) => Effect.Effect<WebRtcIceRestartResponse, EngineClientError>;
   readonly webrtcClose: (
     baseUrl: string,
     instanceId: string,
@@ -63,6 +71,7 @@ const decodeStatus = Schema.decodeUnknownEffect(EngineSessionStatusResponse);
 const decodeConfigUpdate = Schema.decodeUnknownEffect(EngineConfigUpdateResponse);
 const decodeShutdown = Schema.decodeUnknownEffect(EngineShutdownResponse);
 const decodeWebRtcAnswer = Schema.decodeUnknownEffect(WebRtcAnswerResponse);
+const decodeWebRtcIceRestart = Schema.decodeUnknownEffect(WebRtcIceRestartResponse);
 const decodeWebRtcOk = Schema.decodeUnknownEffect(WebRtcOkResponse);
 
 const formatSchemaError = (cause: Schema.SchemaError): string => cause.issue.toString();
@@ -261,6 +270,28 @@ export class EngineClient extends Context.Service<EngineClient, EngineClientShap
         },
       );
 
+      const webrtcIceRestart: EngineClientShape["webrtcIceRestart"] = Effect.fn(
+        "EngineClient.webrtcIceRestart",
+      )(function* (
+        baseUrl: string,
+        instanceId: string,
+        token: string,
+        body: WebRtcIceRestartRequest,
+      ) {
+        const clean = baseUrl.replace(/\/+$/, "");
+        const req = HttpClientRequest.post(`${clean}/webrtc/ice-restart`).pipe(
+          HttpClientRequest.bearerToken(token),
+          HttpClientRequest.acceptJson,
+          HttpClientRequest.bodyJsonUnsafe(body),
+        );
+        const resp = yield* execute(instanceId, "/webrtc/ice-restart", req, "20 seconds");
+        return yield* decodeJsonResponse(
+          instanceId,
+          "/webrtc/ice-restart",
+          decodeWebRtcIceRestart,
+        )(resp);
+      });
+
       const webrtcClose: EngineClientShape["webrtcClose"] = Effect.fn("EngineClient.webrtcClose")(
         function* (baseUrl: string, instanceId: string, token: string, peerId: string) {
           const clean = baseUrl.replace(/\/+$/, "");
@@ -281,6 +312,7 @@ export class EngineClient extends Context.Service<EngineClient, EngineClientShap
         shutdown,
         webrtcOffer,
         webrtcIce,
+        webrtcIceRestart,
         webrtcClose,
       });
     }),

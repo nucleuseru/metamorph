@@ -35,6 +35,7 @@ interface MockEngineState {
   }>;
   readonly webrtcOffers: Array<{ readonly auth: string | undefined; readonly body: unknown }>;
   readonly webrtcIce: Array<{ readonly auth: string | undefined; readonly body: unknown }>;
+  readonly webrtcIceRestarts: Array<{ readonly auth: string | undefined; readonly body: unknown }>;
   readonly webrtcCloses: Array<{ readonly auth: string | undefined; readonly peerId: string }>;
   shutdownCalls: number;
 }
@@ -103,6 +104,7 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WebRTC Signaling", (
     multipartUploads: [],
     webrtcOffers: [],
     webrtcIce: [],
+    webrtcIceRestarts: [],
     webrtcCloses: [],
     shutdownCalls: 0,
   };
@@ -256,6 +258,20 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WebRTC Signaling", (
       mockState.webrtcIce.push({ auth: authHeader, body });
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (req.method === "POST" && url === "/webrtc/ice-restart") {
+      const body = JSON.parse((await readNodeBody(req)).toString("utf8")) as { peer_id?: string };
+      mockState.webrtcIceRestarts.push({ auth: authHeader, body });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          peer_id: body.peer_id ?? "peer-1",
+          sdp: "v=0\r\no=- 1 3 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n",
+          type: "answer",
+        }),
+      );
       return;
     }
 
@@ -858,6 +874,30 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WebRTC Signaling", (
     assert.equal(iceRes.status, 200);
     assert.deepEqual(await iceRes.json(), { ok: true });
     assert.equal(mockState.webrtcIce.length, 1);
+
+    // POST /sessions/:id/webrtc/ice-restart renegotiates in place with fresh engine TURN creds
+    const restartRes = await fetch(apiUrl(`/sessions/${created.id}/webrtc/ice-restart`), {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-test-user": "user-5" },
+      body: JSON.stringify({
+        peer_id: answerJson.peer_id,
+        sdp: "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n",
+      }),
+    });
+    assert.equal(restartRes.status, 200);
+    const restartJson = (await restartRes.json()) as {
+      peer_id: string;
+      type: string;
+      sdp: string;
+    };
+    assert.equal(restartJson.peer_id, answerJson.peer_id);
+    assert.equal(restartJson.type, "answer");
+    const forwardedRestart = mockState.webrtcIceRestarts.at(-1)!.body as {
+      peer_id: string;
+      ice_servers: Array<IceServerConfig>;
+    };
+    assert.equal(forwardedRestart.peer_id, answerJson.peer_id);
+    assert.match(forwardedRestart.ice_servers[1]?.username ?? "", /:engine$/);
 
     // POST /sessions/:id/webrtc/ice-servers refreshes client-role ICE servers
     const iceServersRes = await fetch(apiUrl(`/sessions/${created.id}/webrtc/ice-servers`), {

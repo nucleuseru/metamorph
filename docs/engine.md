@@ -32,13 +32,14 @@ Metamorph's Python GPU inference server (`metamorph-engine`) unifies real-time v
 
 All media (H.264 video + Opus audio) and live JSON control/telemetry flow over a single `webrtcbin` `RTCPeerConnection` negotiated via HTTP SDP/ICE endpoints proxied by `apps/api`:
 
-- `POST /webrtc/offer` — Accepts browser SDP offer, ephemeral `ice_servers` (STUN + engine-role `coturn` TURN credentials), and optional initial `config` patch; probes NVENC/NVDEC (falling back to `x264enc`/`avdec_h264`), creates `webrtcbin` egress/ingress pipelines in offer `m=` order, gathers ICE candidates, and returns `201` with `{peer_id, sdp, type: "answer", voice_active, video_active, video_config, audio_config, assets}`.
+- `POST /webrtc/offer` — Accepts browser SDP offer, ephemeral `ice_servers` (STUN + engine-role `coturn` TURN credentials), and optional initial `config` patch; probes NVENC/NVDEC (falling back to `x264enc`/`avdec_h264`), enables transceiver NACK and bidirectional Opus FEC/PLC, creates `webrtcbin` egress/ingress pipelines in offer `m=` order, gathers ICE candidates, and returns `201` with `{peer_id, sdp, type: "answer", voice_active, video_active, video_config, audio_config, assets}`.
 - `POST /webrtc/ice` — Adds a trickled remote ICE candidate (`{peer_id, candidate, sdp_mline_index, sdp_mid}`) to the active `webrtcbin` peer.
+- `POST /webrtc/ice-restart` — Renegotiates ICE in place on the active `webrtcbin` peer (`reuse-source-pads=true`, fresh TURN creds, immediate forced IDR keyframe) without tearing down media or inference pipelines.
 - `DELETE /webrtc/sessions/{peer_id}` — Cleanly tears down the peer connection and transitions lifecycle into `disconnect_grace`.
 
 #### WebRTC DataChannel (`"control"`, Ordered JSON)
 
-- **Client -> Server**: `auth_refresh` (extends JWT `exp` mid-session), `update_config`, `track_state` (`video_paused`, `audio_muted` — pauses cross-track A/V hold while a track is muted/paused), `ping`, `stop`.
+- **Client -> Server**: `auth_refresh` (extends JWT `exp` mid-session), `update_config`, `track_state` (`video_paused`, `audio_muted` — pauses cross-track A/V hold while a track is muted/paused), `network_stats` (browser `pc.getStats()` loss/RTT/jitter/downlink BWE complementing RTCP Receiver Reports for ABR), `ping`, `stop`.
 - **Server -> Client**: `ready`, `auth_ok`, `config_updated`, `pong`, `sync_stats`, `speech_active`, `dropped`, `session_superseded`, `stopped`, `error`.
 
 ## JWT Claims Contract (`apps/api` -> engines)
@@ -178,6 +179,8 @@ metamorph-engine
 | `ENGINE_VOICE_CFG_RATE` / `_VAD_THRESHOLD`                      | `0.75` / `0.5`                                 | Classifier-free guidance rate and Silero VAD speech probability threshold (`0.0` disables gating)                                                         |
 | `ENGINE_WEBRTC_ICE_GATHER_TIMEOUT_S` / `_HEARTBEAT_TIMEOUT_S`   | `3.0` / `20.0`                                 | Max wait for ICE gathering before returning SDP answer, and DataChannel ping/heartbeat timeout                                                            |
 | `ENGINE_WEBRTC_ICE_TRANSPORT_POLICY`                            | `all`                                          | `webrtcbin` ICE transport policy (`all` or `relay`)                                                                                                       |
+| `ENGINE_WEBRTC_ABR_ENABLED` / `_MIN_VIDEO_BITRATE`              | `true` / `600000`                              | Enable RTCP/telemetry AIMD downlink video bitrate adaptation and minimum video bitrate floor (bps)                                                        |
+| `ENGINE_WEBRTC_JITTER_BUFFER_MS` / `_OPUS_FEC_LOSS_PCT`         | `100` / `10`                                   | `webrtcbin` jitter buffer latency (ms) and baseline `opusenc` in-band FEC `packet-loss-percentage`                                                        |
 | `ENGINE_AV_SYNC_ENABLED` / `_SAFETY_MARGIN_MS` / `_MAX_HOLD_MS` | `true` / `40.0` / `1500.0`                     | Engine-side `EngineAVSyncAligner` dual-track latency hold and pacing before GStreamer `appsrc`                                                            |
 
 ## Commands

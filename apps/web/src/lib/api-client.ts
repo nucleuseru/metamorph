@@ -14,6 +14,7 @@ import type {
   VideoStartConfig,
   WebRtcAnswerResponse,
   WebRtcIceCandidateRequest,
+  WebRtcIceRestartResponse,
   WebRtcOkResponse,
 } from "@metamorph/shared";
 
@@ -106,6 +107,12 @@ export interface WebRtcOfferPayload {
   readonly sdp: string;
   readonly type?: "offer";
   readonly config?: HotSwapConfigInput;
+}
+
+export interface WebRtcIceRestartPayload {
+  readonly peer_id: string;
+  readonly sdp: string;
+  readonly type?: "offer";
 }
 
 export interface SessionInitialConfig {
@@ -381,6 +388,19 @@ export async function sendWebRtcIceCandidate(
     method: "POST",
     body: JSON.stringify(body),
   });
+}
+
+export async function sendWebRtcIceRestart(
+  id: string,
+  body: WebRtcIceRestartPayload,
+): Promise<WebRtcIceRestartResponse> {
+  return apiFetch<WebRtcIceRestartResponse>(
+    `/sessions/${encodeURIComponent(id)}/webrtc/ice-restart`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
 }
 
 export async function closeWebRtcPeer(

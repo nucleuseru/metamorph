@@ -288,6 +288,7 @@ describe("HTTP reference audio noise cancellation", () => {
       shutdown: () => Effect.die("unused"),
       webrtcOffer: () => Effect.die("unused"),
       webrtcIce: () => Effect.die("unused"),
+      webrtcIceRestart: () => Effect.die("unused"),
       webrtcClose: () => Effect.die("unused"),
     }),
   );
