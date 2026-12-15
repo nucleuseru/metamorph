@@ -195,7 +195,7 @@ class WebRtcSessionController:
         if peer.closing:
             return
         decision = peer.abr.observe(feedback)
-        if decision.video_bitrate_bps is not None:
+        if decision.video_bitrate_bps is not None and peer.stream.video_active:
             logger.info(
                 "ABR adjusted video bitrate -> %d kbps (peer=%s, loss=%.1f%%, rtt=%s)",
                 decision.video_bitrate_bps // 1000,
@@ -204,7 +204,7 @@ class WebRtcSessionController:
                 f"{feedback.rtt_ms:.0f}ms" if feedback.rtt_ms is not None else "n/a",
             )
             peer.transport.update_video_bitrate(decision.video_bitrate_bps)
-        if decision.opus_fec_loss_pct is not None:
+        if decision.opus_fec_loss_pct is not None and peer.stream.voice_active:
             logger.info(
                 "ABR adjusted Opus FEC loss-pct -> %d%% (peer=%s)",
                 decision.opus_fec_loss_pct,

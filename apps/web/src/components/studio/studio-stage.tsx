@@ -414,7 +414,10 @@ export function StudioStage({
               autoPlay
               playsInline
               muted
-              className={cn("h-full w-full bg-background object-contain", !isStreaming && "hidden")}
+              className={cn(
+                "h-full w-full bg-background object-contain",
+                !isStreaming && "pointer-events-none invisible absolute inset-0",
+              )}
             />
 
             {/* Local Self-View Video (Full in Preview, PiP or Split when Streaming) */}

@@ -124,8 +124,8 @@ async function applyOutboundVideoConstraints(sender: RTCRtpSender | null): Promi
     const params = sender.getParameters();
     const encodings = params.encodings && params.encodings.length > 0 ? params.encodings : [{}];
     const first = encodings[0] ?? {};
-    first.maxBitrate = 3_000_000;
-    first.maxFramerate = 30;
+    first.maxBitrate = 1_800_000;
+    first.maxFramerate = 24;
     params.encodings = [first, ...encodings.slice(1)];
     await sender.setParameters(params);
   } catch {
@@ -471,6 +471,15 @@ export class RealtimeSessionClient {
           this.initialConnectAttempts = 0;
           this.reconnectAttempts = 0;
           this.setPhase("streaming");
+          if (this.remoteVideoEl && this.remoteStream) {
+            if (this.remoteVideoEl.srcObject !== this.remoteStream) {
+              this.remoteVideoEl.srcObject = this.remoteStream;
+            }
+            void this.remoteVideoEl.play?.().catch(() => {});
+          }
+          if (this.remoteAudioEl && !this.monitorMuted) {
+            void this.remoteAudioEl.play?.().catch(() => {});
+          }
           return;
         }
 
@@ -757,11 +766,20 @@ export class RealtimeSessionClient {
     this.remoteStream.addTrack(track);
 
     if (track.kind === "video") {
-      if (this.remoteVideoEl) {
+      const attachAndPlay = () => {
+        if (!this.remoteVideoEl || !this.remoteStream) return;
         this.remoteVideoEl.muted = true;
-        this.remoteVideoEl.srcObject = this.remoteStream;
+        if (this.remoteVideoEl.srcObject !== this.remoteStream) {
+          this.remoteVideoEl.srcObject = this.remoteStream;
+        }
         void this.remoteVideoEl.play?.().catch(() => {});
-      }
+      };
+      attachAndPlay();
+      track.onunmute = () => {
+        if (!this.intentionalStop) {
+          attachAndPlay();
+        }
+      };
       return;
     }
 

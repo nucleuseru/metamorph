@@ -320,16 +320,20 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
             rtp_caps.set_property(
                 "caps",
                 gst.Caps.from_string(
-                    f"application/x-rtp,media=video,encoding-name=H264,payload={payload_type},clock-rate=90000"
+                    f"application/x-rtp,media=video,encoding-name=H264,payload={payload_type},clock-rate=90000,packetization-mode=(string)1"
                 ),
             )
             elems.extend([h264_caps, parser, pay, rtp_caps])
 
+        # Never make the post-payloader queue leaky or small-buffer-capped: a single H.264
+        # keyframe expands into 20-80 RTP packet buffers, so dropping individual RTP packets
+        # corrupts every frame before it reaches webrtcbin. Frame-level dropping happens
+        # upstream at appsrc (1 buffer = 1 raw I420 frame).
         queue = gst.ElementFactory.make("queue", "video-egress-q")
-        set_if_property(queue, "max-size-buffers", 4)
-        set_if_property(queue, "max-size-time", 0)
-        set_if_property(queue, "max-size-bytes", 0)
-        set_if_property(queue, "leaky", 2)
+        set_if_property(queue, "max-size-buffers", 0)
+        set_if_property(queue, "max-size-time", 200_000_000)
+        set_if_property(queue, "max-size-bytes", 4 * 1024 * 1024)
+        set_if_property(queue, "leaky", 0)
         elems.append(queue)
 
         for elem in elems:
@@ -704,6 +708,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
                 if self._disconnect_timer is not None:
                     self._disconnect_timer.cancel()
                     self._disconnect_timer = None
+                self.request_keyframe()
             elif state == ice_enum.DISCONNECTED:
                 if self._disconnect_timer is None:
                     self._disconnect_timer = self._loop.call_later(

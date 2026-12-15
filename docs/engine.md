@@ -118,7 +118,7 @@ By default, `metamorph-engine` runs JoyAI DiT + xVAE at **480p @ 24 FPS** (`840x
 - **Video pipeline defaults** (`EngineSettings` in [`config.py`](../apps/engine-py/src/metamorph_engine/config.py)):
   - Landscape: `ENGINE_VIDEO_WIDTH=840`, `ENGINE_VIDEO_HEIGHT=480`, `ENGINE_VIDEO_OUTPUT_WIDTH=1280`, `ENGINE_VIDEO_OUTPUT_HEIGHT=720`
   - Portrait (`9:16`): `ENGINE_VIDEO_WIDTH=480`, `ENGINE_VIDEO_HEIGHT=840`, `ENGINE_VIDEO_OUTPUT_WIDTH=720`, `ENGINE_VIDEO_OUTPUT_HEIGHT=1280`
-  - Common: `ENGINE_VIDEO_FPS=24`, `ENGINE_VIDEO_UPSCALE=true`, `ENGINE_VIDEO_OUTPUT_BITRATE=8000000`, `ENGINE_VIDEO_USE_NVENC=true`
+  - Common: `ENGINE_VIDEO_FPS=24`, `ENGINE_VIDEO_UPSCALE=true`, `ENGINE_VIDEO_OUTPUT_BITRATE=3000000`, `ENGINE_VIDEO_USE_NVENC=true`
 - **Compile cache**: Keep `ENGINE_VIDEO_COMPILE_MODE=auto` and let `apps/api` inject per-GPU S3 presigned GET/PUT URLs (`ENGINE_VIDEO_COMPILE_CACHE_URL` / `ENGINE_VIDEO_COMPILE_CACHE_UPLOAD_URL`). Never share a `torch.compile` / Triton cache across different GPU architectures or models.
 - **Hardware H.264 encode/decode**: `ENGINE_VIDEO_USE_NVENC=true` probes GStreamer `nvh264enc` / `nvh264dec` (`libgstnvcodec.so`) on GeForce/Workstation/Ada GPUs and automatically falls back to `x264enc` (`tune=zerolatency`) / `avdec_h264` on datacenter GPUs without NVENC (B200, H100, H200) or CPU hosts.
 

@@ -116,7 +116,7 @@ class EngineSettings(BaseSettings):
     video_num_inference_steps: int = Field(default=2, ge=1, le=50)
     video_seed: int = 42
     video_output_quality: int = Field(default=75, ge=1, le=100)
-    video_output_bitrate: int = Field(default=8_000_000, ge=500_000, le=50_000_000)
+    video_output_bitrate: int = Field(default=3_000_000, ge=500_000, le=50_000_000)
     video_model_dir: str = "/models/checkpoints"
     video_cache_dir: str = "/tmp/metamorph-cache"
     video_compile_cache_url: str | None = None
