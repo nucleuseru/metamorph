@@ -46,7 +46,7 @@ from metamorph_engine.voice.dsp import (
 
 logger = logging.getLogger("metamorph_engine.voice.seedvc")
 
-VOICE_BLOCK_TIME_S = 0.5
+VOICE_BLOCK_TIME_S = 0.4
 VOICE_CROSSFADE_S = 0.04
 VOICE_EXTRA_CONTEXT_LEFT_S = 5.0
 VOICE_EXTRA_DIT_CONTEXT_LEFT_S = 1.0

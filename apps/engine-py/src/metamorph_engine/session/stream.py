@@ -99,7 +99,7 @@ class EngineStreamSession:
             else None
         )
 
-        block_time_s = voice_config.block_time_s if voice_config is not None else 0.5
+        block_time_s = voice_config.block_time_s if voice_config is not None else 0.4
         self._voice_block_chunks = max(16, round(block_time_s * 50))
         self._voice_in_q: asyncio.Queue[AudioChunkIn | None] = asyncio.Queue(
             maxsize=self._voice_block_chunks + 12
