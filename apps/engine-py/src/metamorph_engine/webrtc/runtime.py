@@ -11,22 +11,28 @@ logger = logging.getLogger("metamorph_engine.webrtc.runtime")
 
 
 def _load_gst_modules() -> tuple[Any, Any, Any, Any, Any, Any, Any]:
-    """Import PyGObject GI namespaces for GStreamer WebRTC."""
+    """Import PyGObject GI namespaces for GStreamer WebRTC.
+
+    PyGObject loads typelibs through a `sys.meta_path` dynamic importer (`gi.repository.<NS>`),
+    not via attributes on a bare `gi.repository` module, so each namespace must be imported
+    directly via `importlib.import_module("gi.repository.<NS>")`.
+    """
     gi: Any = importlib.import_module("gi")
+    gi.require_version("GLib", "2.0")
+    gi.require_version("GObject", "2.0")
     gi.require_version("Gst", "1.0")
     gi.require_version("GstApp", "1.0")
     gi.require_version("GstSdp", "1.0")
     gi.require_version("GstWebRTC", "1.0")
     gi.require_version("GstVideo", "1.0")
-    repo: Any = importlib.import_module("gi.repository")
     return (
-        repo.GLib,
-        repo.GObject,
-        repo.Gst,
-        repo.GstApp,
-        repo.GstSdp,
-        repo.GstWebRTC,
-        repo.GstVideo,
+        importlib.import_module("gi.repository.GLib"),
+        importlib.import_module("gi.repository.GObject"),
+        importlib.import_module("gi.repository.Gst"),
+        importlib.import_module("gi.repository.GstApp"),
+        importlib.import_module("gi.repository.GstSdp"),
+        importlib.import_module("gi.repository.GstWebRTC"),
+        importlib.import_module("gi.repository.GstVideo"),
     )
 
 

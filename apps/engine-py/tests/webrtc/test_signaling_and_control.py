@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+from unittest.mock import patch
+
 from _testing import SAMPLE_OFFER_SDP, mint_jwt
 from conftest import build_engine_test_settings, create_mock_engine_app
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -13,6 +16,7 @@ from metamorph_engine.webrtc.codecs import (
     format_turn_uri,
     parse_offer_sdp_codecs,
 )
+from metamorph_engine.webrtc.runtime import _load_gst_modules
 
 
 def test_turn_and_stun_uri_percent_encoding() -> None:
@@ -136,3 +140,48 @@ def test_webrtc_ice_candidate_and_disconnect_transitions_to_grace(
         status = client.get("/session/status", headers=headers).json()
         assert status["connected"] is False
         assert status["lifecycle_state"] == LifecycleState.DISCONNECT_GRACE
+
+
+def test_load_gst_modules_imports_gi_repository_namespaces_via_meta_path() -> None:
+    """PyGObject loads typelibs via gi.repository.<NS>, not gi.repository attributes."""
+    required: list[tuple[str, str]] = []
+    imported: list[str] = []
+
+    fake_gi = SimpleNamespace(require_version=lambda ns, ver: required.append((ns, ver)))
+    fake_namespaces = {
+        f"gi.repository.{ns}": SimpleNamespace(name=ns)
+        for ns in (
+            "GLib",
+            "GObject",
+            "Gst",
+            "GstApp",
+            "GstSdp",
+            "GstWebRTC",
+            "GstVideo",
+        )
+    }
+
+    def _fake_import(name: str) -> object:
+        imported.append(name)
+        if name == "gi":
+            return fake_gi
+        if name == "gi.repository":
+            # Bare module with NO attributes (matches real PyGObject DynamicImporter behavior)
+            return SimpleNamespace()
+        return fake_namespaces[name]
+
+    with patch("metamorph_engine.webrtc.runtime.importlib.import_module", side_effect=_fake_import):
+        mods = _load_gst_modules()
+
+    assert [m.name for m in mods] == [
+        "GLib",
+        "GObject",
+        "Gst",
+        "GstApp",
+        "GstSdp",
+        "GstWebRTC",
+        "GstVideo",
+    ]
+    assert ("GLib", "2.0") in required
+    assert ("GstWebRTC", "1.0") in required
+    assert "gi.repository" not in imported

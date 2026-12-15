@@ -637,6 +637,8 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
 
     def _on_dc_open(self, channel: Any) -> None:
         with self._dc_lock:
+            if self._dc_open:
+                return
             self._dc_open = True
             pending = list(self._dc_pending)
             self._dc_pending.clear()

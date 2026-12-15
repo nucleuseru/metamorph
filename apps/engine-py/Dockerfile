@@ -110,6 +110,7 @@ RUN --mount=type=cache,id=apt-debian-cache,target=/var/cache/apt,sharing=locked 
     && apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
+        gir1.2-glib-2.0 \
         gir1.2-gst-plugins-bad-1.0 \
         gir1.2-gst-plugins-base-1.0 \
         gir1.2-gstreamer-1.0 \
@@ -139,7 +140,7 @@ RUN --mount=from=uv-bin,source=/uv,target=/usr/local/bin/uv \
     --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
     UV_LINK_MODE=copy uv pip install --python /app/.venv/bin/python --no-deps \
         --editable ./apps/engine-py \
-    && python -c "from pathlib import Path; import gi, torch, torchaudio, transformers, scipy, einops, munch, yaml, metamorph_engine, metamorph_engine.main; gi.require_version('Gst', '1.0'); gi.require_version('GstWebRTC', '1.0'); gi.require_version('GstSdp', '1.0'); gi.require_version('GstApp', '1.0'); from gi.repository import Gst, GstWebRTC, GstSdp, GstApp; Gst.init(None); assert all(Gst.ElementFactory.find(x) is not None for x in ('webrtcbin', 'opusenc', 'opusdec', 'rtpopuspay', 'rtpopusdepay')); assert Path('/app/vendor/seed-vc/configs/hifigan.yml').is_file()"
+    && python -c "from pathlib import Path; import torch, torchaudio, transformers, scipy, einops, munch, yaml, metamorph_engine, metamorph_engine.main; from metamorph_engine.webrtc.runtime import GstRuntime, is_gstreamer_available; assert is_gstreamer_available(); rt = GstRuntime.get(); assert all(rt.Gst.ElementFactory.find(x) is not None for x in ('webrtcbin', 'dtlssrtpenc', 'dtlssrtpdec', 'sctpenc', 'sctpdec', 'nicesrc', 'nicesink', 'opusenc', 'opusdec', 'rtpopuspay', 'rtpopusdepay')); GstRuntime.stop_if_running(); assert Path('/app/vendor/seed-vc/configs/hifigan.yml').is_file()"
 
 EXPOSE 8000
 
@@ -319,6 +320,7 @@ RUN --mount=type=cache,id=apt-ubuntu22-cache,target=/var/cache/apt,sharing=locke
         curl \
         g++ \
         gcc \
+        gir1.2-glib-2.0 \
         gir1.2-gst-plugins-bad-1.0 \
         gir1.2-gst-plugins-base-1.0 \
         gir1.2-gstreamer-1.0 \
@@ -359,7 +361,7 @@ RUN --mount=from=uv-bin,source=/uv,target=/usr/local/bin/uv \
     --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
     UV_LINK_MODE=copy uv pip install --python /app/.venv/bin/python --no-deps \
         --editable ./apps/engine-py \
-    && python -c "from pathlib import Path; import gi, torch, torchvision, torchaudio, transformers, diffusers, cv2, numpy, PIL, scipy, munch, metamorph_engine, metamorph_engine.main, joyomni_ops, sageattention; gi.require_version('Gst', '1.0'); gi.require_version('GstWebRTC', '1.0'); gi.require_version('GstSdp', '1.0'); gi.require_version('GstApp', '1.0'); gi.require_version('GstVideo', '1.0'); from gi.repository import Gst, GstWebRTC, GstSdp, GstApp, GstVideo; Gst.init(None); assert all(Gst.ElementFactory.find(x) is not None for x in ('webrtcbin', 'x264enc', 'avdec_h264', 'rtph264pay', 'rtph264depay', 'aspectratiocrop', 'opusenc', 'opusdec', 'rtpopuspay', 'rtpopusdepay')); assert Path('/usr/lib/x86_64-linux-gnu/gstreamer-1.0/libgstnvcodec.so').is_file(); assert Path('/app/vendor/seed-vc/configs/hifigan.yml').is_file(); assert numpy.__version__ == '2.2.6' and PIL.__version__ == '12.2.0'; print('full runtime ok:', torch.__version__, Gst.version_string(), numpy.__version__, PIL.__version__)"
+    && python -c "from pathlib import Path; import torch, torchvision, torchaudio, transformers, diffusers, cv2, numpy, PIL, scipy, munch, metamorph_engine, metamorph_engine.main, joyomni_ops, sageattention; from metamorph_engine.webrtc.runtime import GstRuntime, is_gstreamer_available; assert is_gstreamer_available(); rt = GstRuntime.get(); assert all(rt.Gst.ElementFactory.find(x) is not None for x in ('webrtcbin', 'dtlssrtpenc', 'dtlssrtpdec', 'sctpenc', 'sctpdec', 'nicesrc', 'nicesink', 'x264enc', 'avdec_h264', 'rtph264pay', 'rtph264depay', 'aspectratiocrop', 'opusenc', 'opusdec', 'rtpopuspay', 'rtpopusdepay')); version = rt.Gst.version_string(); GstRuntime.stop_if_running(); assert Path('/usr/lib/x86_64-linux-gnu/gstreamer-1.0/libgstnvcodec.so').is_file(); assert Path('/app/vendor/seed-vc/configs/hifigan.yml').is_file(); assert numpy.__version__ == '2.2.6' and PIL.__version__ == '12.2.0'; print('full runtime ok:', torch.__version__, version, numpy.__version__, PIL.__version__)"
 
 EXPOSE 8000
 
