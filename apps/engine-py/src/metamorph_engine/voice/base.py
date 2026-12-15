@@ -1,4 +1,4 @@
-"""Abstract voice pipeline interfaces and streaming audio dataclasses."""
+"""Abstract voice pipeline interfaces and raw float32 PCM audio dataclasses."""
 
 from __future__ import annotations
 
@@ -7,15 +7,13 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from metamorph_engine.server.protocol import AudioCodec, FrameFlags
+from metamorph_engine.server.protocol import FrameFlags
 
 
 @dataclass(frozen=True, slots=True)
 class AudioSessionConfig:
     """Resolved runtime parameters for a voice conversion stream."""
 
-    input_codec: AudioCodec = AudioCodec.PCM_F32LE
-    output_codec: AudioCodec = AudioCodec.PCM_F32LE
     input_sample_rate: int = 22050
     output_sample_rate: int = 22050
     diffusion_steps: int = 20
@@ -27,11 +25,10 @@ class AudioSessionConfig:
 
 @dataclass(frozen=True, slots=True)
 class AudioChunkIn:
-    """Incoming PCM audio block with capture timestamp."""
+    """Incoming mono float32 PCM audio block decoded by GStreamer with capture timestamp."""
 
-    samples: np.ndarray
+    samples: np.ndarray  # float32 1D in [-1, 1]
     sample_rate: int
-    codec: AudioCodec
     seq: int
     pts_us: int
     flags: FrameFlags = FrameFlags.NONE
@@ -39,10 +36,9 @@ class AudioChunkIn:
 
 @dataclass(frozen=True, slots=True)
 class AudioChunkOut:
-    """Processed PCM audio block with compensated capture timestamp."""
+    """Processed mono float32 PCM audio block with compensated capture timestamp."""
 
-    payload: bytes
-    codec: AudioCodec
+    samples: np.ndarray  # float32 1D in [-1, 1]
     sample_rate: int
     seq: int
     pts_us: int

@@ -36,7 +36,6 @@ interface LocalProcessRecord {
   readonly instanceId: string;
   readonly child: ChildProcess;
   readonly httpUrl: string;
-  readonly wsUrl: string;
   readonly createdAtMs: number;
   status: ProviderInstanceStatus["status"];
   reason?: string | undefined;
@@ -138,7 +137,6 @@ export function makeLocalProvider(config: LocalProviderConfig = {}): Effect.Effe
       const modalityLabel = request.hardware.enableVideo ? "video" : "voice";
       const providerInstanceId = `local-${modalityLabel}-${seq}-${port}`;
       const httpUrl = `http://${host}:${port}`;
-      const wsUrl = `ws://${host}:${port}/ws/session`;
 
       const childEnv: NodeJS.ProcessEnv = {
         ...process.env,
@@ -168,7 +166,6 @@ export function makeLocalProvider(config: LocalProviderConfig = {}): Effect.Effe
         instanceId: request.instanceId,
         child,
         httpUrl,
-        wsUrl,
         createdAtMs: Date.now(),
         status: "running",
       };
@@ -205,7 +202,6 @@ export function makeLocalProvider(config: LocalProviderConfig = {}): Effect.Effe
         gpuType: backend === "mock" ? "local-cpu-sim" : "local-gpu",
         hourlyRateUsd: 0,
         httpUrl,
-        wsUrl,
         tlsSupported: false,
       } satisfies ProvisionedInstance;
     });
@@ -217,14 +213,12 @@ export function makeLocalProvider(config: LocalProviderConfig = {}): Effect.Effe
           return {
             status: "terminated",
             httpUrl: null,
-            wsUrl: null,
             tlsSupported: false,
           } satisfies ProviderInstanceStatus;
         }
         return {
           status: record.status,
           httpUrl: record.status === "running" ? record.httpUrl : null,
-          wsUrl: record.status === "running" ? record.wsUrl : null,
           tlsSupported: false,
           reason: record.reason,
         } satisfies ProviderInstanceStatus;

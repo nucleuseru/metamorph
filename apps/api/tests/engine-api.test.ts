@@ -3,8 +3,8 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, describe, test } from "node:test";
 
-import { NodeCrypto, NodeHttpServer, NodeWS } from "@effect/platform-node";
-import { FrameFlags, Track, VideoCodec, packFrame, unpackFrame } from "@metamorph/shared";
+import { NodeCrypto, NodeHttpServer } from "@effect/platform-node";
+import type { IceServerConfig } from "@metamorph/shared";
 import { Effect, Exit, Layer, Scope } from "effect";
 import { FetchHttpClient, HttpRouter } from "effect/http";
 
@@ -25,6 +25,7 @@ import { AudioProcessor } from "../src/services/audio-processor.ts";
 import { Auth, type AuthShape } from "../src/services/auth.ts";
 import { EngineTokenService } from "../src/services/engine-tokens.ts";
 import { ObjectStorage } from "../src/services/storage.ts";
+import { TurnService } from "../src/services/turn.ts";
 
 interface MockEngineState {
   readonly configPatches: Array<{ readonly auth: string | undefined; readonly body: unknown }>;
@@ -32,9 +33,10 @@ interface MockEngineState {
     readonly auth: string | undefined;
     readonly bodyText: string;
   }>;
+  readonly webrtcOffers: Array<{ readonly auth: string | undefined; readonly body: unknown }>;
+  readonly webrtcIce: Array<{ readonly auth: string | undefined; readonly body: unknown }>;
+  readonly webrtcCloses: Array<{ readonly auth: string | undefined; readonly peerId: string }>;
   shutdownCalls: number;
-  readonly wsTextReceived: Array<string>;
-  readonly wsBinarySeqs: Array<number>;
 }
 
 const TEST_USERS: Readonly<
@@ -95,13 +97,14 @@ async function readNodeBody(req: import("node:http").IncomingMessage): Promise<B
   return Buffer.concat(chunks);
 }
 
-describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
+describe("Engine API, Orchestrator, Assets, Personas, SSE & WebRTC Signaling", () => {
   const mockState: MockEngineState = {
     configPatches: [],
     multipartUploads: [],
+    webrtcOffers: [],
+    webrtcIce: [],
+    webrtcCloses: [],
     shutdownCalls: 0,
-    wsTextReceived: [],
-    wsBinarySeqs: [],
   };
 
   let tokenServiceRef: EngineTokenService["Service"] | undefined;
@@ -213,69 +216,59 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
       return;
     }
 
+    if (req.method === "POST" && url === "/webrtc/offer") {
+      const body = JSON.parse((await readNodeBody(req)).toString("utf8")) as unknown;
+      mockState.webrtcOffers.push({ auth: authHeader, body });
+      res.writeHead(201, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          peer_id: `peer-${mockState.webrtcOffers.length}`,
+          sdp: "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n",
+          type: "answer",
+          voice_active: true,
+          video_active: true,
+          video_config: {
+            width: 512,
+            height: 512,
+            output_width: 512,
+            output_height: 512,
+            fps: 24,
+          },
+          audio_config: {
+            sample_rate: 22050,
+            block_time_s: 0.32,
+          },
+          assets: {
+            has_prompt: true,
+            prompt_preview: "cyberpunk",
+            has_ref_image: true,
+            has_ref_audio: true,
+            voice_ready: true,
+            video_ready: true,
+          },
+        }),
+      );
+      return;
+    }
+
+    if (req.method === "POST" && url === "/webrtc/ice") {
+      const body = JSON.parse((await readNodeBody(req)).toString("utf8")) as unknown;
+      mockState.webrtcIce.push({ auth: authHeader, body });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (req.method === "DELETE" && url.startsWith("/webrtc/sessions/")) {
+      const peerId = decodeURIComponent(url.slice("/webrtc/sessions/".length));
+      mockState.webrtcCloses.push({ auth: authHeader, peerId });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
     res.writeHead(404);
     res.end();
-  });
-
-  const mockWss = new NodeWS.WebSocketServer({ noServer: true });
-  mockEngineServer.on("upgrade", (req, socket, head) => {
-    if ((req.url ?? "").startsWith("/ws/session")) {
-      mockWss.handleUpgrade(req, socket, head, (ws) => {
-        ws.on("message", async (data, isBinary) => {
-          if (!isBinary) {
-            const text = data.toString("utf8");
-            mockState.wsTextReceived.push(text);
-            const msg = JSON.parse(text) as { type?: string; token?: string };
-            if (msg.type === "auth" && msg.token && tokenServiceRef) {
-              const verified = await Effect.runPromise(
-                tokenServiceRef.verifySessionToken(msg.token).pipe(Effect.result),
-              );
-              if (verified._tag === "Success") {
-                ws.send(
-                  JSON.stringify({
-                    type: "auth_ok",
-                    user_id: verified.success.sub,
-                    instance_id: verified.success.aud,
-                    authorized_modalities: verified.success.modalities,
-                    enabled_modalities: ["voice", "video"],
-                    assets: {
-                      has_prompt: true,
-                      has_ref_image: false,
-                      has_ref_audio: false,
-                      voice_ready: true,
-                      video_ready: true,
-                    },
-                  }),
-                );
-                return;
-              }
-            }
-            ws.send(JSON.stringify({ type: "error", message: "unauthorized" }));
-            return;
-          }
-
-          const raw =
-            data instanceof ArrayBuffer
-              ? new Uint8Array(data)
-              : Array.isArray(data)
-                ? new Uint8Array(Buffer.concat(data))
-                : new Uint8Array(data);
-          const { header, payload } = unpackFrame(raw);
-          mockState.wsBinarySeqs.push(header.seq);
-          const echoed = packFrame({
-            track: header.track,
-            codec: header.codec,
-            flags: header.flags,
-            seq: header.seq + 1,
-            ptsUs: header.ptsUs,
-            payload,
-          });
-          ws.send(echoed, { binary: true });
-        });
-      });
-    } else {
-      socket.destroy();
-    }
   });
 
   const apiHttpServer = createServer();
@@ -297,14 +290,12 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
           gpuType: "NVIDIA RTX 5090",
           hourlyRateUsd: 1.5,
           httpUrl: `http://127.0.0.1:${mockEnginePort}`,
-          wsUrl: `ws://127.0.0.1:${mockEnginePort}/ws/session`,
           tlsSupported: false,
         }),
       getStatus: () =>
         Effect.succeed({
           status: "running",
           httpUrl: `http://127.0.0.1:${mockEnginePort}`,
-          wsUrl: `ws://127.0.0.1:${mockEnginePort}/ws/session`,
           tlsSupported: false,
         }),
       terminate: (id) =>
@@ -314,16 +305,18 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
       listManaged: Effect.succeed([]),
     };
 
-    const infraLayer = Layer.mergeAll(
-      NodeCrypto.layer,
-      FetchHttpClient.layer,
-      NodeWS.layerWebSocketConstructor,
-    );
+    const infraLayer = Layer.mergeAll(NodeCrypto.layer, FetchHttpClient.layer);
     const baseServices = Layer.mergeAll(
       makeTestAuthLayer(),
       AudioProcessor.layerNoop,
       ObjectStorage.layerMemory({ baseUrl: "http://127.0.0.1:3001" }),
       EngineTokenService.layerEphemeral(),
+      TurnService.layerFrom({
+        host: "203.0.113.55",
+        port: 3478,
+        secret: "test-turn-secret",
+        ttlSeconds: 1800,
+      }),
       AssetRepository.layerMemory,
       PersonaRepository.layerMemory,
       InstanceStore.layerMemory,
@@ -366,7 +359,6 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
     if (appScope) {
       await Effect.runPromise(Scope.close(appScope, Exit.void)).catch(() => {});
     }
-    mockWss.close();
     await new Promise<void>((resolve) => mockEngineServer.close(() => resolve()));
   });
 
@@ -640,7 +632,13 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
       id: string;
       status: string;
       modalities: Array<string>;
-      connection: { mode: string; wsUrl: string | null; token: string | null };
+      connection: {
+        mode: string;
+        signalingUrl: string;
+        iceServers: Array<IceServerConfig>;
+        iceServersExpiresAt: string | null;
+        token: string | null;
+      };
       initialConfig: {
         prompt: string | null;
         refImageUrl: string | null;
@@ -649,9 +647,12 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
       };
     };
     assert.deepEqual(session.modalities, ["voice", "video"]);
-    assert.equal(session.connection.mode, "relay");
+    assert.equal(session.connection.mode, "webrtc");
     assert.ok(session.connection.token);
-    assert.match(session.connection.wsUrl!, /\/sessions\/[^/]+\/ws$/);
+    assert.match(session.connection.signalingUrl, /\/sessions\/[^/]+\/webrtc$/);
+    assert.equal(session.connection.iceServers.length, 2);
+    assert.match(session.connection.iceServers[1]?.username ?? "", /:client$/);
+    assert.ok(session.connection.iceServersExpiresAt);
     assert.equal(session.initialConfig.prompt, "Updated cyberpunk suit");
     assert.ok(session.initialConfig.refImageUrl?.includes(imgAsset.id));
     assert.deepEqual(session.initialConfig.video, { num_inference_steps: 4, seed: 77 });
@@ -789,8 +790,10 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
     });
   });
 
-  test("5. WebSocket relay (/sessions/:id/ws) preserves frames and enforces auth/status/upstream errors", async () => {
+  test("5. WebRTC signaling (/sessions/:id/webrtc/*) proxies SDP/ICE with engine TURN creds and removes /ws", async () => {
     await setupDone;
+    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 5, 6, 7, 8]);
+    const imgAsset = await uploadAsset("user-5", "ref_image", pngBytes, "webrtc.png", "image/png");
     const created = (await (
       await fetch(apiUrl("/sessions"), {
         method: "POST",
@@ -800,67 +803,104 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
     ).json()) as { id: string; connection: { token: string } };
     await waitForReadySession("user-5", created.id);
 
-    // Happy-path binary & JSON relay
-    const wsUrl = `ws://127.0.0.1:${apiPort}/sessions/${created.id}/ws?token=${encodeURIComponent(created.connection.token)}`;
-    const ws = new NodeWS.WebSocket(wsUrl);
-    await new Promise<void>((resolve, reject) => {
-      ws.once("open", () => resolve());
-      ws.once("error", reject);
+    // Legacy WebSocket relay route is completely removed (404)
+    const legacyWsRes = await fetch(apiUrl(`/sessions/${created.id}/ws`), {
+      headers: { "x-test-user": "user-5" },
     });
+    assert.equal(legacyWsRes.status, 404);
 
-    const authReplyPromise = new Promise<{ text: string; isBinary: boolean }>((resolve) => {
-      ws.once("message", (data, isBinary) => {
-        resolve({ text: data.toString("utf8"), isBinary });
-      });
+    // POST /sessions/:id/webrtc/offer resolves asset IDs and injects engine-role TURN creds
+    const beforeOfferCount = mockState.webrtcOffers.length;
+    const offerRes = await fetch(apiUrl(`/sessions/${created.id}/webrtc/offer`), {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-test-user": "user-5" },
+      body: JSON.stringify({
+        sdp: "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n",
+        config: {
+          prompt: "neon samurai",
+          refImageAssetId: imgAsset.id,
+        },
+      }),
     });
-    ws.send(JSON.stringify({ type: "auth", token: created.connection.token }));
-    const authReply = await authReplyPromise;
-    assert.equal(authReply.isBinary, false);
-    const authJson = JSON.parse(authReply.text) as { type: string; user_id: string };
-    assert.equal(authJson.type, "auth_ok");
-    assert.equal(authJson.user_id, "user-5");
+    assert.equal(offerRes.status, 201);
+    const answerJson = (await offerRes.json()) as {
+      peer_id: string;
+      type: string;
+      sdp: string;
+      voice_active: boolean;
+      video_active: boolean;
+    };
+    assert.equal(answerJson.type, "answer");
+    assert.equal(answerJson.voice_active, true);
+    assert.equal(answerJson.video_active, true);
 
-    const mediaPayload = new Uint8Array([0xaa, 0xbb, 0xcc, 0xdd]);
-    const packed = packFrame({
-      track: Track.VIDEO,
-      codec: VideoCodec.H264_ANNEXB,
-      flags: FrameFlags.KEYFRAME,
-      seq: 7,
-      ptsUs: 90_000n,
-      payload: mediaPayload,
+    const forwardedOffer = mockState.webrtcOffers[beforeOfferCount]!.body as {
+      sdp: string;
+      ice_servers: Array<IceServerConfig>;
+      config?: { prompt?: string; ref_image_url?: string };
+    };
+    assert.equal(forwardedOffer.ice_servers.length, 2);
+    assert.match(forwardedOffer.ice_servers[1]?.username ?? "", /:engine$/);
+    assert.equal(forwardedOffer.config?.prompt, "neon samurai");
+    assert.ok(forwardedOffer.config?.ref_image_url?.includes(imgAsset.id));
+
+    // POST /sessions/:id/webrtc/ice forwards trickle candidate
+    const iceRes = await fetch(apiUrl(`/sessions/${created.id}/webrtc/ice`), {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-test-user": "user-5" },
+      body: JSON.stringify({
+        peer_id: answerJson.peer_id,
+        candidate: "candidate:1 1 UDP 2122252543 127.0.0.1 54321 typ host",
+        sdp_mline_index: 0,
+        sdp_mid: "0",
+      }),
     });
-    const binaryReplyPromise = new Promise<{ data: Uint8Array; isBinary: boolean }>((resolve) => {
-      ws.once("message", (data, isBinary) => {
-        const bytes =
-          data instanceof ArrayBuffer
-            ? new Uint8Array(data)
-            : Array.isArray(data)
-              ? new Uint8Array(Buffer.concat(data))
-              : new Uint8Array(data);
-        resolve({ data: bytes, isBinary });
-      });
+    assert.equal(iceRes.status, 200);
+    assert.deepEqual(await iceRes.json(), { ok: true });
+    assert.equal(mockState.webrtcIce.length, 1);
+
+    // POST /sessions/:id/webrtc/ice-servers refreshes client-role ICE servers
+    const iceServersRes = await fetch(apiUrl(`/sessions/${created.id}/webrtc/ice-servers`), {
+      method: "POST",
+      headers: { "x-test-user": "user-5" },
     });
-    ws.send(packed, { binary: true });
-    const binaryReply = await binaryReplyPromise;
-    assert.equal(binaryReply.isBinary, true);
-    const unpacked = unpackFrame(binaryReply.data);
-    assert.equal(unpacked.header.seq, 8);
-    assert.equal(unpacked.header.ptsUs, 90_000n);
-    assert.deepEqual([...unpacked.payload], [...mediaPayload]);
+    assert.equal(iceServersRes.status, 200);
+    const iceServersJson = (await iceServersRes.json()) as {
+      iceServers: Array<IceServerConfig>;
+      expiresAt: string;
+    };
+    assert.equal(iceServersJson.iceServers.length, 2);
+    assert.match(iceServersJson.iceServers[1]?.username ?? "", /:client$/);
+    assert.ok(iceServersJson.expiresAt);
 
-    ws.close(1000, "done");
-    await new Promise<void>((resolve) => ws.once("close", () => resolve()));
+    // DELETE /sessions/:id/webrtc/:peerId tears down peer on engine
+    const closeRes = await fetch(
+      apiUrl(`/sessions/${created.id}/webrtc/${encodeURIComponent(answerJson.peer_id)}`),
+      {
+        method: "DELETE",
+        headers: { "x-test-user": "user-5" },
+      },
+    );
+    assert.equal(closeRes.status, 200);
+    assert.deepEqual(await closeRes.json(), { ok: true });
+    assert.equal(mockState.webrtcCloses.at(-1)?.peerId, answerJson.peer_id);
 
-    // Error paths over HTTP before upgrade
-    const unauthRes = await fetch(apiUrl(`/sessions/${created.id}/ws`));
-    assert.equal(unauthRes.status, 401);
-
-    const wrongUserRes = await fetch(apiUrl(`/sessions/${created.id}/ws`), {
-      headers: { "x-test-user": "user-1" },
+    // Auth & isolation guards
+    const unauthOffer = await fetch(apiUrl(`/sessions/${created.id}/webrtc/offer`), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sdp: "v=0\r\n" }),
     });
-    assert.equal(wrongUserRes.status, 404);
+    assert.equal(unauthOffer.status, 401);
 
-    // Seed an unreachable ready session -> 502 Bad Gateway
+    const wrongUserOffer = await fetch(apiUrl(`/sessions/${created.id}/webrtc/offer`), {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-test-user": "user-1" },
+      body: JSON.stringify({ sdp: "v=0\r\n" }),
+    });
+    assert.equal(wrongUserOffer.status, 404);
+
+    // Unreachable engine -> 502 Bad Gateway
     await Effect.runPromise(
       instanceStoreRef!.create({
         id: "sess-unreachable",
@@ -875,7 +915,6 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
         image: "metamorph-engine:voice",
         hourlyRateUsd: 1,
         httpUrl: "http://127.0.0.1:1",
-        wsUrl: "ws://127.0.0.1:1/ws/session",
         tlsSupported: false,
         webhookSecret: "sec-unreach",
         idleTimeoutS: 120,
@@ -886,20 +925,30 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
         refAudioAssetId: null,
       }),
     );
-    const badGatewayRes = await fetch(apiUrl("/sessions/sess-unreachable/ws"), {
-      headers: { "x-test-user": "user-6" },
+    const badGatewayRes = await fetch(apiUrl("/sessions/sess-unreachable/webrtc/offer"), {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-test-user": "user-6" },
+      body: JSON.stringify({ sdp: "v=0\r\n" }),
     });
     assert.equal(badGatewayRes.status, 502);
 
-    // Stop user-5 session -> subsequent WS upgrade yields 409 Conflict
+    // Stop user-5 session -> subsequent WebRTC offer & ice-servers yield 409 Conflict
     await fetch(apiUrl(`/sessions/${created.id}`), {
       method: "DELETE",
       headers: { "x-test-user": "user-5" },
     });
-    const stoppedWsRes = await fetch(
-      apiUrl(`/sessions/${created.id}/ws?token=${encodeURIComponent(created.connection.token)}`),
-    );
-    assert.equal(stoppedWsRes.status, 409);
+    const stoppedOfferRes = await fetch(apiUrl(`/sessions/${created.id}/webrtc/offer`), {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-test-user": "user-5" },
+      body: JSON.stringify({ sdp: "v=0\r\n" }),
+    });
+    assert.equal(stoppedOfferRes.status, 409);
+
+    const stoppedIceRes = await fetch(apiUrl(`/sessions/${created.id}/webrtc/ice-servers`), {
+      method: "POST",
+      headers: { "x-test-user": "user-5" },
+    });
+    assert.equal(stoppedIceRes.status, 409);
   });
 
   test("6. Signed lifecycle webhooks, validation guards, stop & usage summary", async () => {
@@ -1013,34 +1062,34 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
     assert.equal(voicePersonaRes.status, 201);
     const voicePersona = (await voicePersonaRes.json()) as { id: string };
 
-    const relayCreate = await fetch(apiUrl("/sessions"), {
+    const webrtcCreate = await fetch(apiUrl("/sessions"), {
       method: "POST",
       headers: { "content-type": "application/json", "x-test-user": "user-8" },
       body: JSON.stringify({ modalities: ["voice"], personaId: voicePersona.id }),
     });
-    assert.equal(relayCreate.status, 201);
-    const relaySession = (await relayCreate.json()) as {
+    assert.equal(webrtcCreate.status, 201);
+    const webrtcSession = (await webrtcCreate.json()) as {
       id: string;
-      connection: { mode: string; wsUrl: string; relayWsUrl: string };
+      connection: { mode: string; signalingUrl: string };
       initialConfig: { prompt: string | null; refImageUrl: string | null };
     };
-    assert.equal(relaySession.connection.mode, "relay");
-    assert.equal(relaySession.connection.wsUrl, relaySession.connection.relayWsUrl);
-    assert.equal(relaySession.initialConfig.prompt, null);
-    assert.equal(relaySession.initialConfig.refImageUrl, null);
+    assert.equal(webrtcSession.connection.mode, "webrtc");
+    assert.match(webrtcSession.connection.signalingUrl, /\/sessions\/[^/]+\/webrtc$/);
+    assert.equal(webrtcSession.initialConfig.prompt, null);
+    assert.equal(webrtcSession.initialConfig.refImageUrl, null);
 
-    const badModToken = await fetch(apiUrl(`/sessions/${relaySession.id}/token`), {
+    const badModToken = await fetch(apiUrl(`/sessions/${webrtcSession.id}/token`), {
       method: "POST",
       headers: { "content-type": "application/json", "x-test-user": "user-8" },
       body: JSON.stringify({ modalities: ["video"] }),
     });
     assert.equal(badModToken.status, 403);
 
-    const rec2 = await Effect.runPromise(instanceStoreRef!.getById(relaySession.id));
+    const rec2 = await Effect.runPromise(instanceStoreRef!.getById(webrtcSession.id));
     const shutBody = new TextEncoder().encode(
       JSON.stringify({
         event: "shutting_down",
-        instance_id: relaySession.id,
+        instance_id: webrtcSession.id,
         timestamp: 3,
         user_id: "user-8",
         reason: "idle",
@@ -1049,7 +1098,7 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WS Relay", () => {
     const shutSig = await Effect.runPromise(
       signWebhookPayload(shutBody, rec2!.webhookSecret).pipe(Effect.provide(NodeCrypto.layer)),
     );
-    const shutRes = await fetch(apiUrl(`/internal/webhooks/engine/${relaySession.id}`), {
+    const shutRes = await fetch(apiUrl(`/internal/webhooks/engine/${webrtcSession.id}`), {
       method: "POST",
       headers: { "content-type": "application/json", "x-metamorph-signature": shutSig },
       body: shutBody,

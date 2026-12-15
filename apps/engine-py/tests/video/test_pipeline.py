@@ -1,24 +1,19 @@
-"""Functional tests for video compile cache archiving and spatial framing helpers."""
+"""Functional tests for video compile cache archiving, runtime hooks, and spatial framing."""
 
 from __future__ import annotations
 
 import threading
-from fractions import Fraction
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 
-import numpy as np
 import pytest
-from metamorph_engine.video.accel import _CpuI420Chunk
 from metamorph_engine.video.cache import (
     _CACHE_MODE_MARKER,
     _configure_and_seed_compile_cache,
     _pack_and_upload_compile_cache,
     _resolve_video_compile_mode,
 )
-from metamorph_engine.video.codecs import _DlpackTensorAdapter, _H264Encoder
 from metamorph_engine.video.upscaler import compute_aspect_crop_box
 
 
@@ -104,116 +99,8 @@ def test_compute_aspect_crop_box() -> None:
         compute_aspect_crop_box(840, 480, 1280, -1)
 
 
-def test_h264_encoder_sets_time_base_framerate_and_monotonic_pts(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """_H264Encoder must set time_base, framerate, gop_size, and monotonic pts so VBV works."""
-    created_contexts: list[Any] = []
-    encoded_pts: list[int | None] = []
-
-    class _FakePacket(bytes):
-        is_keyframe: bool = True
-
-    class _FakeVideoFrame:
-        def __init__(self, arr: np.ndarray, fmt: str) -> None:
-            self.arr = arr
-            self.fmt = fmt
-            self.pts: int | None = None
-
-        @classmethod
-        def from_ndarray(cls, arr: np.ndarray, format: str) -> _FakeVideoFrame:
-            return cls(arr, format)
-
-    class _FakeCodecContext:
-        def __init__(self) -> None:
-            self.width = 0
-            self.height = 0
-            self.pix_fmt = ""
-            self.time_base: Fraction | None = None
-            self.framerate: Fraction | None = None
-            self.gop_size = 0
-            self.bit_rate = 0
-            self.thread_count = 0
-            self.thread_type = ""
-            self.options: dict[str, str] = {}
-            self.opened = False
-
-        @classmethod
-        def create(cls, name: str, mode: str) -> _FakeCodecContext:
-            assert name == "libx264"
-            assert mode == "w"
-            ctx = cls()
-            created_contexts.append(ctx)
-            return ctx
-
-        def open(self) -> None:
-            self.opened = True
-
-        def encode(self, vframe: _FakeVideoFrame) -> list[_FakePacket]:
-            encoded_pts.append(vframe.pts)
-            pkt = _FakePacket(b"\x00\x00\x00\x01\x65fake")
-            pkt.is_keyframe = vframe.pts == 0
-            return [pkt]
-
-    fake_av = SimpleNamespace(CodecContext=_FakeCodecContext, VideoFrame=_FakeVideoFrame)
-    fake_cv2 = SimpleNamespace()
-
-    def _fake_import_module(name: str) -> Any:
-        if name == "av":
-            return fake_av
-        if name == "cv2":
-            return fake_cv2
-        raise ImportError(name)
-
-    monkeypatch.setattr(
-        "metamorph_engine.video.codecs.importlib.import_module", _fake_import_module
-    )
-
-    encoder = _H264Encoder(quality=75, bitrate=8_000_000, fps=24)
-    frame = _CpuI420Chunk(
-        planes=np.zeros((480 * 3 // 2, 840), dtype=np.uint8), width=840, height=480
-    )
-
-    pkts1 = encoder.encode_one(frame)
-    pkts2 = encoder.encode_one(frame)
-
-    assert len(created_contexts) == 1
-    ctx = created_contexts[0]
-    assert ctx.opened is True
-    assert ctx.time_base == Fraction(1, 24)
-    assert ctx.framerate == Fraction(24, 1)
-    assert ctx.gop_size == 16
-    assert ctx.bit_rate == 8_000_000
-    assert "keyint=16:" in ctx.options["x264-params"]
-    assert encoded_pts == [0, 1]
-    assert pkts1[0][1] is True
-    assert pkts2[0][1] is False
-
-
-def test_dlpack_tensor_adapter_preserves_wrapper_across_contiguous() -> None:
-    """PyNvVideoCodec calling .contiguous() must not unwrap _DlpackTensorAdapter."""
-    received_streams: list[int | None] = []
-
-    class _FakeTensor:
-        def contiguous(self) -> _FakeTensor:
-            return self
-
-        def __dlpack__(self, *, stream: int | None = None) -> str:
-            received_streams.append(stream)
-            return "capsule"
-
-        def __dlpack_device__(self) -> tuple[int, int]:
-            return (2, 0)
-
-    adapter = _DlpackTensorAdapter(_FakeTensor())
-    unwrapped_attempt = adapter.contiguous().detach().cuda()
-    assert unwrapped_attempt is adapter
-    assert unwrapped_attempt.__dlpack__(12345) == "capsule"
-    assert received_streams == [12345]
-
-
 def test_joyai_runtime_hooks_and_patch_assets_present(monkeypatch: pytest.MonkeyPatch) -> None:
-    """All restored video acceleration hooks run cleanly and patch/script assets exist."""
+    """All video acceleration hooks run cleanly and patch/script assets exist."""
     from metamorph_engine.video import accel as video_accel
 
     called: list[str] = []
@@ -236,7 +123,7 @@ def test_joyai_runtime_hooks_and_patch_assets_present(monkeypatch: pytest.Monkey
         lambda name: SimpleNamespace() if name == "torch" else None,
     )
 
-    video_accel.install_joyai_runtime_hooks(use_nvenc_pack=True, upscaler=None)
+    video_accel.install_joyai_runtime_hooks(upscaler=None)
     assert called == [
         "_patch_sgl_fused_ops",
         "_patch_fp8_gelu_fusion",

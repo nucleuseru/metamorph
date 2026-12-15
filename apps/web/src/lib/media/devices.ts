@@ -45,10 +45,20 @@ export async function enumerateMediaDevices(): Promise<EnumeratedMediaDevices> {
   return { cameras, microphones, speakers };
 }
 
-export async function captureCanvasSnapshot(canvas: HTMLCanvasElement): Promise<File> {
-  if (canvas.width === 0 || canvas.height === 0) {
+export async function captureVideoSnapshot(video: HTMLVideoElement): Promise<File> {
+  const width = video.videoWidth;
+  const height = video.videoHeight;
+  if (width === 0 || height === 0) {
     throw new Error("No video frame is available to capture yet.");
   }
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    throw new Error("Unable to initialize snapshot canvas.");
+  }
+  ctx.drawImage(video, 0, 0, width, height);
   const blob = await new Promise<Blob | null>((resolve) => {
     canvas.toBlob((b) => resolve(b), "image/jpeg", 0.94);
   });
@@ -111,38 +121,26 @@ export class MicLevelMonitor {
   }
 }
 
-/** Records live transformed video canvas and/or cloned audio output stream into a WebM file. */
+/** Records live transformed remote WebRTC video/audio MediaStream into a WebM file. */
 export class LiveOutputRecorder {
   private recorder: MediaRecorder | null = null;
-  private canvasStream: MediaStream | null = null;
   private chunks: BlobPart[] = [];
   private isVideo = false;
 
-  start(options: {
-    canvas?: HTMLCanvasElement | null;
-    audioStream?: MediaStream | null;
-    fps?: number;
-  }): void {
+  start(options: { stream?: MediaStream | null }): void {
     if (this.recorder) {
       throw new Error("Output recording is already in progress.");
     }
 
-    const tracks: MediaStreamTrack[] = [];
-    if (options.canvas && options.canvas.width > 0 && options.canvas.height > 0) {
-      this.canvasStream = options.canvas.captureStream(options.fps ?? 24);
-      for (const track of this.canvasStream.getVideoTracks()) {
-        tracks.push(track);
-      }
-      this.isVideo = tracks.length > 0;
-    } else {
-      this.isVideo = false;
-    }
-
-    if (options.audioStream) {
-      for (const track of options.audioStream.getAudioTracks()) {
-        tracks.push(track);
-      }
-    }
+    const stream = options.stream;
+    const videoTracks = stream
+      ? stream.getVideoTracks().filter((t) => t.readyState === "live")
+      : [];
+    const audioTracks = stream
+      ? stream.getAudioTracks().filter((t) => t.readyState === "live")
+      : [];
+    const tracks: MediaStreamTrack[] = [...videoTracks, ...audioTracks];
+    this.isVideo = videoTracks.length > 0;
 
     if (tracks.length === 0) {
       throw new Error("No active video or audio output stream is available to record.");
@@ -209,12 +207,6 @@ export class LiveOutputRecorder {
   }
 
   private cleanup(): void {
-    if (this.canvasStream) {
-      for (const track of this.canvasStream.getTracks()) {
-        track.stop();
-      }
-      this.canvasStream = null;
-    }
     this.recorder = null;
     this.chunks = [];
   }

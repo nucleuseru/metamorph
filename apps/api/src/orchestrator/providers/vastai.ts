@@ -102,12 +102,11 @@ const extractVastEndpoints = (inst: typeof VastInstance.Type) => {
   const ip = inst.public_ipaddr?.trim();
   const portEntry = inst.ports?.["8000/tcp"]?.[0];
   if (!ip || !portEntry) {
-    return { httpUrl: null, wsUrl: null };
+    return { httpUrl: null };
   }
   const hostPort = String(portEntry.HostPort);
   return {
     httpUrl: `http://${ip}:${hostPort}`,
-    wsUrl: `ws://${ip}:${hostPort}/ws/session`,
   };
 };
 
@@ -431,7 +430,6 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
           gpuType: offer.gpu_name ?? "vastai-gpu",
           hourlyRateUsd: offer.dph_total ?? null,
           httpUrl: null,
-          wsUrl: null,
           tlsSupported: false,
         } satisfies ProvisionedInstance;
       }
@@ -464,7 +462,6 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
       return {
         status: "terminated" as const,
         httpUrl: null,
-        wsUrl: null,
         tlsSupported: false,
         reason: "not_found",
       };
@@ -483,7 +480,6 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
     return {
       status,
       httpUrl: status === "terminated" ? null : endpoints.httpUrl,
-      wsUrl: status === "terminated" ? null : endpoints.wsUrl,
       tlsSupported: false,
       reason: inst.actual_status ?? undefined,
     };

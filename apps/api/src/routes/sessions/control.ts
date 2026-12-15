@@ -1,12 +1,11 @@
-import { TERMINAL_SESSION_STATUSES, type SessionConfigPatch } from "@metamorph/shared";
+import { TERMINAL_SESSION_STATUSES } from "@metamorph/shared";
 import { Effect } from "effect";
 import type { HttpApiBuilder } from "effect/http-api";
 
-import { BadRequest, Conflict, Forbidden, NotFound } from "../../api/index.ts";
+import { BadRequest, Conflict, Forbidden } from "../../api/index.ts";
 import type { SessionsGroup } from "../../api/sessions.ts";
 import { CurrentSession } from "../../middleware/auth.ts";
 import { EngineClient, OrchestratorEventBus } from "../../orchestrator/index.ts";
-import { PersonaRepository } from "../../repositories/index.ts";
 import { EngineTokenService } from "../../services/engine-tokens.ts";
 import { mapEngineClientError, type SessionHelpers } from "./helpers.ts";
 
@@ -20,9 +19,8 @@ export const makeSessionControlHandlers = <R>(
     const engineClient = yield* EngineClient;
     const eventBus = yield* OrchestratorEventBus;
     const tokenService = yield* EngineTokenService;
-    const personas = yield* PersonaRepository;
 
-    const { resolveSignedAssetUrl, getOwnedSession, getControllableSession, mintShortLivedToken } =
+    const { resolveConfigPatch, getOwnedSession, getControllableSession, mintShortLivedToken } =
       helpers;
 
     return handlers
@@ -91,89 +89,7 @@ export const makeSessionControlHandlers = <R>(
         Effect.gen(function* () {
           const { user } = yield* CurrentSession;
           const ready = yield* getControllableSession(params.id, user.id);
-
-          const personaRecord = payload.personaId
-            ? yield* personas.getByIdForUser(payload.personaId, user.id).pipe(Effect.orDie)
-            : null;
-          if (payload.personaId && !personaRecord) {
-            return yield* new NotFound({
-              message: `Persona '${payload.personaId}' not found.`,
-            });
-          }
-
-          const hasVideo = ready.modalities.includes("video");
-          const hasVoice = ready.modalities.includes("voice");
-
-          const effectiveRefImageAssetId =
-            payload.refImageAssetId !== undefined
-              ? payload.refImageAssetId
-              : hasVideo &&
-                  !payload.clearRefImage &&
-                  payload.refImageUrl === undefined &&
-                  payload.refImageBase64 === undefined
-                ? personaRecord?.refImageAssetId
-                : null;
-          const effectiveRefAudioAssetId =
-            payload.refAudioAssetId !== undefined
-              ? payload.refAudioAssetId
-              : hasVoice &&
-                  payload.refAudioUrl === undefined &&
-                  payload.refAudioBase64 === undefined
-                ? personaRecord?.refAudioAssetId
-                : null;
-
-          const [signedImgUrl, signedAudUrl] = yield* Effect.all([
-            resolveSignedAssetUrl(user.id, effectiveRefImageAssetId, "ref_image"),
-            resolveSignedAssetUrl(user.id, effectiveRefAudioAssetId, "ref_audio"),
-          ]);
-
-          const patchPrompt =
-            payload.prompt !== undefined
-              ? payload.prompt
-              : hasVideo
-                ? (personaRecord?.prompt ?? undefined)
-                : undefined;
-          const patchRefImageUrl =
-            payload.refImageUrl !== undefined ? payload.refImageUrl : (signedImgUrl ?? undefined);
-          const patchRefAudioUrl =
-            payload.refAudioUrl !== undefined ? payload.refAudioUrl : (signedAudUrl ?? undefined);
-          const patchVideo =
-            payload.video !== undefined
-              ? payload.video
-              : hasVideo
-                ? (personaRecord?.videoConfig ?? undefined)
-                : undefined;
-          const patchAudio =
-            payload.audio !== undefined
-              ? payload.audio
-              : hasVoice
-                ? (personaRecord?.audioConfig ?? undefined)
-                : undefined;
-
-          const videoPatch: SessionConfigPatch = {
-            ...(patchPrompt !== undefined ? { prompt: patchPrompt } : {}),
-            ...(patchRefImageUrl !== undefined ? { ref_image_url: patchRefImageUrl } : {}),
-            ...(payload.refImageBase64 !== undefined
-              ? { ref_image_base64: payload.refImageBase64 }
-              : {}),
-            ...(payload.clearRefImage !== undefined
-              ? { clear_ref_image: payload.clearRefImage }
-              : {}),
-            ...(patchVideo !== undefined ? { video: patchVideo } : {}),
-          };
-
-          const voicePatch: SessionConfigPatch = {
-            ...(patchRefAudioUrl !== undefined ? { ref_audio_url: patchRefAudioUrl } : {}),
-            ...(payload.refAudioBase64 !== undefined
-              ? { ref_audio_base64: payload.refAudioBase64 }
-              : {}),
-            ...(patchAudio !== undefined ? { audio: patchAudio } : {}),
-          };
-
-          const combinedPatch: SessionConfigPatch = {
-            ...videoPatch,
-            ...voicePatch,
-          };
+          const combinedPatch = yield* resolveConfigPatch(user.id, ready, payload);
           const { token } = yield* mintShortLivedToken(user.id, ready);
           const res = yield* engineClient
             .updateConfig(ready.httpUrl, ready.id, token, combinedPatch)

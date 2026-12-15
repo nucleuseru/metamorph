@@ -21,7 +21,6 @@ export interface EngineInstanceRecord {
   readonly gpuType: string;
   readonly image: string;
   readonly httpUrl: string | null;
-  readonly wsUrl: string | null;
   readonly tlsSupported: boolean;
   readonly webhookSecret: string;
   readonly hourlyRateUsd: number | null;
@@ -54,7 +53,6 @@ export interface CreateInstanceRecord {
   readonly gpuType: string;
   readonly image: string;
   readonly httpUrl: string | null;
-  readonly wsUrl: string | null;
   readonly tlsSupported: boolean;
   readonly webhookSecret: string;
   readonly hourlyRateUsd: number | null;
@@ -69,7 +67,6 @@ export interface CreateInstanceRecord {
 export interface UpdateInstanceRecord {
   readonly status?: OrchestratedSessionStatus | undefined;
   readonly httpUrl?: string | null | undefined;
-  readonly wsUrl?: string | null | undefined;
   readonly tlsSupported?: boolean | undefined;
   readonly failureReason?: string | null | undefined;
   readonly readyAt?: Date | null | undefined;
@@ -190,7 +187,6 @@ export class InstanceStore extends Context.Service<InstanceStore, InstanceStoreS
             ...existing,
             ...(patch.status !== undefined ? { status: patch.status } : {}),
             ...(patch.httpUrl !== undefined ? { httpUrl: patch.httpUrl } : {}),
-            ...(patch.wsUrl !== undefined ? { wsUrl: patch.wsUrl } : {}),
             ...(patch.tlsSupported !== undefined ? { tlsSupported: patch.tlsSupported } : {}),
             ...(patch.failureReason !== undefined ? { failureReason: patch.failureReason } : {}),
             ...(patch.readyAt !== undefined ? { readyAt: patch.readyAt } : {}),

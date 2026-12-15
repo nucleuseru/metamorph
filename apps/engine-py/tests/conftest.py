@@ -29,7 +29,6 @@ def build_engine_test_settings(**overrides: Any) -> EngineSettings:
         "jwt_jwks_url": "https://api.example.test/.well-known/engine-jwks.json",
         "startup_idle_timeout_s": 10.0,
         "disconnect_timeout_s": 5.0,
-        "ws_auth_timeout_s": 1.0,
         "stats_interval_s": 0.2,
     }
     defaults.update(overrides)
@@ -41,16 +40,21 @@ def create_mock_engine_app(
     **kwargs: Any,
 ) -> Any:
     """Create a FastAPI app wired to simulated CPU pipelines for tests."""
+    from _testing import FakeWebRtcHub
     from metamorph_engine.main import create_app
     from metamorph_engine.video.mock import SimulatedVideoPipeline
     from metamorph_engine.voice.mock import SimulatedVoicePipeline
 
     cfg = settings or build_engine_test_settings(enable_voice=True, enable_video=False)
-    return create_app(
+    hub = kwargs.pop("webrtc_transport_factory", None) or FakeWebRtcHub()
+    app = create_app(
         cfg,
         voice_pipeline_factory=lambda s: SimulatedVoicePipeline(s, simulate_latency=False),
         video_pipeline_factory=lambda s: SimulatedVideoPipeline(
             s, chunk_frames=2, simulate_latency=False
         ),
+        webrtc_transport_factory=hub,
         **kwargs,
     )
+    app.state.test_webrtc_hub = hub
+    return app

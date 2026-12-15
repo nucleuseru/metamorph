@@ -9,9 +9,9 @@
 FROM ghcr.io/astral-sh/uv:0.12 AS uv-bin
 
 # ==============================================================================
-# Stage 1a: Voice-only GPU builder (Python 3.12 slim + cu128 PyTorch + pruned weights)
+# Stage 1a: Voice-only GPU builder (Python 3.12 bookworm + cu128 PyTorch + PyGObject)
 # ==============================================================================
-FROM python:3.12-slim AS voice-builder
+FROM python:3.12-slim-bookworm AS voice-builder
 
 COPY --from=uv-bin /uv /uvx /usr/local/bin/
 
@@ -26,11 +26,18 @@ RUN --mount=type=cache,id=apt-debian-cache,target=/var/cache/apt,sharing=locked 
     --mount=type=cache,id=apt-debian-lists,target=/var/lib/apt/lists,sharing=locked \
     rm -f /etc/apt/apt.conf.d/docker-clean \
     && apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates
+        build-essential \
+        ca-certificates \
+        libcairo2-dev \
+        libgirepository1.0-dev \
+        libglib2.0-dev \
+        meson \
+        ninja-build \
+        pkg-config
 
 WORKDIR /app
 
-# 1) Create venv and install heavy pinned CUDA/PyTorch/voice stack BEFORE reading uv.lock
+# 1) Create venv and install heavy pinned CUDA/PyTorch/voice/PyGObject stack BEFORE reading uv.lock
 RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
     uv venv /app/.venv \
     && uv pip install --python /app/.venv/bin/python \
@@ -38,6 +45,7 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
         --index-strategy unsafe-best-match \
         torch==2.9.1+cu128 \
         torchaudio==2.9.1+cu128 \
+        PyGObject==3.50.0 \
         einops==0.8.2 \
         "huggingface-hub>=0.28.1,<1.0" \
         munch==4.0.0 \
@@ -79,9 +87,9 @@ RUN --mount=type=bind,source=pyproject.toml,target=/app/pyproject.toml \
     && python -c "import torch, torchaudio, silero_vad"
 
 # ==============================================================================
-# Stage 1b: Voice-only GPU runtime image (Seed-VC on python:3.12-slim + cu128 wheels)
+# Stage 1b: Voice-only GPU runtime image (Seed-VC + GStreamer WebRTC on bookworm)
 # ==============================================================================
-FROM python:3.12-slim AS voice
+FROM python:3.12-slim-bookworm AS voice
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PATH="/app/.venv/bin:$PATH" \
@@ -101,7 +109,16 @@ RUN --mount=type=cache,id=apt-debian-cache,target=/var/cache/apt,sharing=locked 
     rm -f /etc/apt/apt.conf.d/docker-clean \
     && apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
-        curl
+        curl \
+        gir1.2-gst-plugins-bad-1.0 \
+        gir1.2-gst-plugins-base-1.0 \
+        gir1.2-gstreamer-1.0 \
+        gstreamer1.0-nice \
+        gstreamer1.0-plugins-bad \
+        gstreamer1.0-plugins-base \
+        gstreamer1.0-plugins-good \
+        libcairo2 \
+        libgirepository-1.0-1
 
 WORKDIR /app
 
@@ -122,7 +139,7 @@ RUN --mount=from=uv-bin,source=/uv,target=/usr/local/bin/uv \
     --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
     UV_LINK_MODE=copy uv pip install --python /app/.venv/bin/python --no-deps \
         --editable ./apps/engine-py \
-    && python -c "from pathlib import Path; import torch, torchaudio, transformers, scipy, einops, munch, yaml, metamorph_engine, metamorph_engine.main; assert Path('/app/vendor/seed-vc/configs/hifigan.yml').is_file()"
+    && python -c "from pathlib import Path; import gi, torch, torchaudio, transformers, scipy, einops, munch, yaml, metamorph_engine, metamorph_engine.main; gi.require_version('Gst', '1.0'); gi.require_version('GstWebRTC', '1.0'); gi.require_version('GstSdp', '1.0'); gi.require_version('GstApp', '1.0'); from gi.repository import Gst, GstWebRTC, GstSdp, GstApp; Gst.init(None); assert all(Gst.ElementFactory.find(x) is not None for x in ('webrtcbin', 'opusenc', 'opusdec', 'rtpopuspay', 'rtpopusdepay')); assert Path('/app/vendor/seed-vc/configs/hifigan.yml').is_file()"
 
 EXPOSE 8000
 
@@ -154,12 +171,17 @@ RUN --mount=type=cache,id=apt-ubuntu22-cache,target=/var/cache/apt,sharing=locke
         cmake \
         curl \
         git \
+        libcairo2-dev \
+        libgirepository1.0-dev \
         libglib2.0-0 \
-        ninja-build
+        libglib2.0-dev \
+        meson \
+        ninja-build \
+        pkg-config
 
 WORKDIR /app
 
-# 1) Python 3.12 + heavy pinned PyTorch/CUDA/video+voice ML stack
+# 1) Python 3.12 + heavy pinned PyTorch/CUDA/video+voice/PyGObject ML stack
 RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
     uv python install 3.12 \
     && uv venv /app/.venv --python 3.12 \
@@ -169,6 +191,7 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
         torch==2.9.1+cu128 \
         torchvision==0.24.1+cu128 \
         torchaudio==2.9.1+cu128 \
+        PyGObject==3.50.0 \
         transformers==5.20.2 \
         accelerate==1.15.0 \
         diffusers==0.37.1 \
@@ -176,12 +199,10 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
         numpy==2.2.6 \
         pillow==12.2.0 \
         opencv-python-headless==4.13.0.92 \
-        av==13.1.0 \
         loguru==0.7.3 \
         huggingface-hub>=0.28.1 \
         hf-xet>=1.1.0 \
         munch==4.0.0 \
-        PyNvVideoCodec>=2.0.0 \
         pyyaml>=6.0.2 \
         scipy>=1.13.0 \
         "silero-vad>=5.1.2" \
@@ -298,6 +319,18 @@ RUN --mount=type=cache,id=apt-ubuntu22-cache,target=/var/cache/apt,sharing=locke
         curl \
         g++ \
         gcc \
+        gir1.2-gst-plugins-bad-1.0 \
+        gir1.2-gst-plugins-base-1.0 \
+        gir1.2-gstreamer-1.0 \
+        gstreamer1.0-libav \
+        gstreamer1.0-nice \
+        gstreamer1.0-plugins-bad \
+        gstreamer1.0-plugins-base \
+        gstreamer1.0-plugins-good \
+        gstreamer1.0-plugins-ugly \
+        gstreamer1.0-tools \
+        libcairo2 \
+        libgirepository-1.0-1 \
         libglib2.0-0 \
         zstd
 
@@ -326,7 +359,7 @@ RUN --mount=from=uv-bin,source=/uv,target=/usr/local/bin/uv \
     --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
     UV_LINK_MODE=copy uv pip install --python /app/.venv/bin/python --no-deps \
         --editable ./apps/engine-py \
-    && python -c "from pathlib import Path; import importlib.util, torch, torchvision, torchaudio, transformers, diffusers, av, cv2, numpy, PIL, scipy, munch, metamorph_engine, metamorph_engine.main, joyomni_ops, sageattention; assert Path('/app/vendor/seed-vc/configs/hifigan.yml').is_file(); assert numpy.__version__ == '2.2.6' and PIL.__version__ == '12.2.0'; assert importlib.util.find_spec('PyNvVideoCodec') is not None; print('full runtime ok:', torch.__version__, numpy.__version__, PIL.__version__)"
+    && python -c "from pathlib import Path; import gi, torch, torchvision, torchaudio, transformers, diffusers, cv2, numpy, PIL, scipy, munch, metamorph_engine, metamorph_engine.main, joyomni_ops, sageattention; gi.require_version('Gst', '1.0'); gi.require_version('GstWebRTC', '1.0'); gi.require_version('GstSdp', '1.0'); gi.require_version('GstApp', '1.0'); gi.require_version('GstVideo', '1.0'); from gi.repository import Gst, GstWebRTC, GstSdp, GstApp, GstVideo; Gst.init(None); assert all(Gst.ElementFactory.find(x) is not None for x in ('webrtcbin', 'x264enc', 'avdec_h264', 'rtph264pay', 'rtph264depay', 'aspectratiocrop', 'opusenc', 'opusdec', 'rtpopuspay', 'rtpopusdepay')); assert Path('/usr/lib/x86_64-linux-gnu/gstreamer-1.0/libgstnvcodec.so').is_file(); assert Path('/app/vendor/seed-vc/configs/hifigan.yml').is_file(); assert numpy.__version__ == '2.2.6' and PIL.__version__ == '12.2.0'; print('full runtime ok:', torch.__version__, Gst.version_string(), numpy.__version__, PIL.__version__)"
 
 EXPOSE 8000
 

@@ -1,4 +1,4 @@
-"""Abstract video pipeline interfaces and streaming video dataclasses."""
+"""Abstract video pipeline interfaces and raw I420 streaming video dataclasses."""
 
 from __future__ import annotations
 
@@ -7,9 +7,34 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+import numpy as np
 from PIL import Image
 
-from metamorph_engine.server.protocol import FrameFlags, VideoCodec, VideoCodecName
+from metamorph_engine.server.protocol import FrameFlags
+
+
+@dataclass(frozen=True, slots=True)
+class VideoFrameIn:
+    """Incoming raw I420 video frame decoded by GStreamer with capture timestamp."""
+
+    i420: np.ndarray  # uint8 shape (height * 3 // 2, width)
+    width: int
+    height: int
+    seq: int
+    pts_us: int
+    flags: FrameFlags = FrameFlags.NONE
+
+
+@dataclass(frozen=True, slots=True)
+class VideoFrameOut:
+    """Processed raw I420 video frame ready for GStreamer encoding with preserved timestamp."""
+
+    i420: np.ndarray  # uint8 shape (height * 3 // 2, width)
+    width: int
+    height: int
+    seq: int
+    pts_us: int
+    flags: FrameFlags = FrameFlags.NONE
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,8 +44,6 @@ class VideoSessionConfig:
     prompt: str = (
         "Keep the person and scene temporally consistent while applying the requested edit."
     )
-    input_codec: VideoCodecName = "h264"
-    output_codec: VideoCodecName = "h264"
     width: int = 840
     height: int = 480
     fps: int = 24
@@ -35,30 +58,8 @@ class VideoSessionConfig:
 
 
 @dataclass(frozen=True, slots=True)
-class VideoFrameIn:
-    """Incoming encoded video frame with capture timestamp."""
-
-    payload: bytes
-    codec: VideoCodec
-    seq: int
-    pts_us: int
-    flags: FrameFlags = FrameFlags.NONE
-
-
-@dataclass(frozen=True, slots=True)
-class VideoFrameOut:
-    """Processed encoded video frame with preserved capture timestamp."""
-
-    payload: bytes
-    codec: VideoCodec
-    seq: int
-    pts_us: int
-    flags: FrameFlags = FrameFlags.NONE
-
-
-@dataclass(frozen=True, slots=True)
 class VideoGateEvent:
-    """Non-fatal pipeline backpressure notification to emit as JSON control frame."""
+    """Non-fatal pipeline backpressure notification to emit over the control DataChannel."""
 
     event_type: Literal["dropped"]
     reason: str | None = None
@@ -72,11 +73,11 @@ class VideoSession(ABC):
 
     @abstractmethod
     def push_frame(self, frame: VideoFrameIn) -> VideoGateEvent | None:
-        """Submit an incoming encoded frame; optionally returns a gate/status event."""
+        """Submit an incoming raw I420 frame; optionally returns a gate/status event."""
 
     @abstractmethod
     def poll_outputs(self, timeout: float = 0.05) -> list[VideoFrameOut]:
-        """Wait briefly for processed video frames ready for transmission."""
+        """Wait briefly for processed raw I420 video frames ready for GStreamer encoding."""
 
     def poll_outputs_stream(
         self,

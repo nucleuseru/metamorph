@@ -82,7 +82,6 @@ test("makeLocalProvider spawns voice and video mock engines, tracks status, and 
   assert.equal(voiceInst.gpuType, "local-cpu-sim");
   assert.equal(voiceInst.hourlyRateUsd, 0);
   assert.equal(voiceInst.httpUrl, "http://127.0.0.1:18001");
-  assert.equal(voiceInst.wsUrl, "ws://127.0.0.1:18001/ws/session");
   assert.equal(voiceInst.tlsSupported, false);
 
   assert.equal(spawned.length, 1);

@@ -4,7 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import { after, describe, test } from "node:test";
 
-import { NodeCrypto, NodeWS } from "@effect/platform-node";
+import { NodeCrypto } from "@effect/platform-node";
 import { ConfigProvider, Effect, Exit, Layer, Context } from "effect";
 import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http";
 
@@ -23,6 +23,7 @@ import { AudioProcessingError, AudioProcessor } from "../src/services/audio-proc
 import { Auth, type AuthShape } from "../src/services/auth.ts";
 import { EngineTokenService } from "../src/services/engine-tokens.ts";
 import { ObjectStorage } from "../src/services/storage.ts";
+import { TurnService } from "../src/services/turn.ts";
 
 function encodePcm16Wav(
   samples: Int16Array,
@@ -285,6 +286,9 @@ describe("HTTP reference audio noise cancellation", () => {
       updateConfig: () => Effect.die("unused"),
       getStatus: () => Effect.die("unused"),
       shutdown: () => Effect.die("unused"),
+      webrtcOffer: () => Effect.die("unused"),
+      webrtcIce: () => Effect.die("unused"),
+      webrtcClose: () => Effect.die("unused"),
     }),
   );
 
@@ -294,7 +298,6 @@ describe("HTTP reference audio noise cancellation", () => {
   const infraLayer = Layer.mergeAll(
     NodeCrypto.layer,
     FetchHttpClient.layer,
-    NodeWS.layerWebSocketConstructor,
     HttpServer.layerServices,
   );
   const baseServices = Layer.mergeAll(
@@ -302,6 +305,7 @@ describe("HTTP reference audio noise cancellation", () => {
     AudioProcessor.layer,
     ObjectStorage.layerMemory({ baseUrl: "http://localhost:3001" }),
     EngineTokenService.layerEphemeral(),
+    TurnService.layerFrom({}),
     AssetRepository.layerMemory,
     PersonaRepository.layerMemory,
     InstanceStore.layerMemory,

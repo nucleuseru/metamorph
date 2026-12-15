@@ -44,7 +44,7 @@ export type StudioViewLayout = "pip" | "split";
 
 interface StudioStageProps {
   localVideoRef: RefObject<HTMLVideoElement | null>;
-  outputCanvasRef: RefObject<HTMLCanvasElement | null>;
+  remoteVideoRef: RefObject<HTMLVideoElement | null>;
   hasVideo: boolean;
   hasVoice: boolean;
   orientation: VideoOrientation;
@@ -126,7 +126,7 @@ interface StageStatusBadge {
 
 /**
  * Resolves the top-left stage status badge from the orchestrated session
- * lifecycle and client WebSocket stream phase.
+ * lifecycle and client WebRTC stream phase.
  */
 function getStageStatusBadge({
   isSessionLive,
@@ -162,7 +162,7 @@ function getStageStatusBadge({
   if (streamPhase === "starting") {
     return { label: "Starting stream...", variant: "accent", indicator: "spinner" };
   }
-  if (streamPhase === "connecting" || streamPhase === "authenticating") {
+  if (streamPhase === "connecting") {
     return { label: "Connecting...", variant: "accent", indicator: "spinner" };
   }
   if (isStarting) {
@@ -191,7 +191,7 @@ function getStageStatusBadge({
 
 export function StudioStage({
   localVideoRef,
-  outputCanvasRef,
+  remoteVideoRef,
   hasVideo,
   hasVoice,
   orientation,
@@ -285,7 +285,6 @@ export function StudioStage({
       sessionStatus === "warming" ||
       sessionStatus === "ready" ||
       streamPhase === "connecting" ||
-      streamPhase === "authenticating" ||
       streamPhase === "starting");
 
   const statusBadge = getStageStatusBadge({
@@ -409,9 +408,12 @@ export function StudioStage({
               isSplitView ? "grid grid-cols-2 gap-0.5 bg-border" : "",
             )}
           >
-            {/* Transformed Output Canvas */}
-            <canvas
-              ref={outputCanvasRef}
+            {/* Transformed Remote WebRTC Video Output */}
+            <video
+              ref={remoteVideoRef}
+              autoPlay
+              playsInline
+              muted
               className={cn("h-full w-full bg-background object-contain", !isStreaming && "hidden")}
             />
 

@@ -89,14 +89,12 @@ export interface ProvisionedInstance {
   readonly gpuType: string;
   readonly hourlyRateUsd: number | null;
   readonly httpUrl: string | null;
-  readonly wsUrl: string | null;
   readonly tlsSupported: boolean;
 }
 
 export interface ProviderInstanceStatus {
   readonly status: "provisioning" | "running" | "stopped" | "terminated" | "failed";
   readonly httpUrl: string | null;
-  readonly wsUrl: string | null;
   readonly tlsSupported: boolean;
   readonly reason?: string | undefined;
 }

@@ -26,18 +26,8 @@ _HOOK_LOCK = threading.Lock()
 
 
 @dataclass(slots=True)
-class _GpuNv12Chunk:
-    """CUDA-resident NV12 frame slice produced by GPU postprocess for zero-copy NVENC."""
-
-    tensor: Any  # torch.Tensor CUDA uint8 (H * 3 // 2, W)
-    width: int
-    height: int
-    event: Any | None = None
-
-
-@dataclass(slots=True)
 class _CpuI420Chunk:
-    """CPU I420 frame slice pre-converted on GPU (1.5 B/px) for fast libx264 encode."""
+    """CPU I420 frame slice pre-converted on GPU (1.5 B/px) for GStreamer encoding."""
 
     planes: np.ndarray  # uint8 (H * 3 // 2, W)
     width: int
@@ -51,17 +41,6 @@ class _Yuv420Frame:
     i420: np.ndarray  # uint8 (H * 3 // 2, W)
     width: int
     height: int
-
-
-def is_nvenc_available() -> bool:
-    """Return True when PyNvVideoCodec is installed and a CUDA GPU is available."""
-    if importlib.util.find_spec("PyNvVideoCodec") is None:
-        return False
-    try:
-        torch_mod = importlib.import_module("torch")
-        return bool(torch_mod.cuda.is_available())
-    except Exception:
-        return False
 
 
 def _probe_broadcast_norm_result() -> bool | None:
@@ -1009,7 +988,6 @@ def _patch_pipeline_latent_stats(torch_mod: Any) -> None:
 def _patch_streaming_session(
     torch_mod: Any,
     *,
-    use_nvenc_pack: bool,
     upscaler: Any = None,
 ) -> None:
     """Hook `JoyOmniV2VStreamingSession` for static CUDA graphs, GPU YUV, and zero-PIL ingress."""
@@ -1021,7 +999,6 @@ def _patch_streaming_session(
     sess_cls = getattr(stream_mod, "JoyOmniV2VStreamingSession", None)
     if sess_cls is None:
         return
-    sess_cls._metamorph_use_nvenc_pack = bool(use_nvenc_pack)
     sess_cls._metamorph_upscaler = upscaler
     if getattr(stream_mod, "_metamorph_patched", False):
         return
@@ -1158,22 +1135,6 @@ def _patch_streaming_session(
                     .clamp(16, 240)
                     .to(torch_mod.uint8)
                 )
-
-                if (
-                    getattr(sess_cls, "_metamorph_use_nvenc_pack", True)
-                    and dev_type == "cuda"
-                    and is_nvenc_available()
-                ):
-                    uv = torch_mod.stack([u_plane, v_plane], dim=-1).reshape(
-                        t_frames, height // 2, width
-                    )
-                    nv12 = torch_mod.cat([y_plane, uv], dim=1).contiguous()
-                    ev = torch_mod.cuda.Event()
-                    ev.record(torch_mod.cuda.current_stream(post_device))
-                    return [
-                        _GpuNv12Chunk(tensor=nv12[t], width=width, height=height, event=ev)
-                        for t in range(t_frames)
-                    ]
 
                 y_flat = y_plane.reshape(t_frames, height * width)
                 u_flat = u_plane.reshape(t_frames, (height // 2) * (width // 2))
@@ -1711,7 +1672,6 @@ def _patch_load_dit(torch_mod: Any) -> None:
 
 def install_joyai_runtime_hooks(
     *,
-    use_nvenc_pack: bool = True,
     upscaler: Any = None,
 ) -> None:
     """Install all zero-quality-loss JoyAI acceleration hooks idempotently."""
@@ -1729,6 +1689,5 @@ def install_joyai_runtime_hooks(
         _patch_load_dit(torch_mod)
         _patch_streaming_session(
             torch_mod,
-            use_nvenc_pack=use_nvenc_pack,
             upscaler=upscaler,
         )

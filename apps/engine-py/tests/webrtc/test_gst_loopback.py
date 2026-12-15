@@ -1,0 +1,258 @@
+"""Real GStreamer `webrtcbin` loopback integration test (H.264 + Opus + DataChannel)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+import time
+from typing import Any
+
+import pytest
+from metamorph_engine.config import EngineSettings
+from metamorph_engine.session import AssetLoader, EngineSessionManager
+from metamorph_engine.video.mock import SimulatedVideoPipeline
+from metamorph_engine.voice.mock import SimulatedVoicePipeline
+from metamorph_engine.webrtc.codecs import embed_ice_candidates_in_sdp
+from metamorph_engine.webrtc.gst_peer import GstWebRtcPeerTransport, PeerCallbacks
+from metamorph_engine.webrtc.runtime import GstRuntime, is_gstreamer_available
+
+pytestmark = pytest.mark.skipif(
+    not is_gstreamer_available(),
+    reason="PyGObject + GStreamer webrtcbin not installed in this Python environment",
+)
+
+
+@pytest.mark.asyncio
+async def test_gst_webrtc_end_to_end_h264_opus_datachannel_loopback() -> None:
+    """Wire a real GStreamer offerer to `GstWebRtcPeerTransport` answerer over localhost ICE."""
+    rt = GstRuntime.get()
+    gst = rt.Gst
+    gst_sdp = rt.GstSdp
+    gst_webrtc = rt.GstWebRTC
+
+    for required in (
+        "webrtcbin",
+        "videotestsrc",
+        "audiotestsrc",
+        "x264enc",
+        "avdec_h264",
+        "rtph264pay",
+        "rtph264depay",
+        "opusenc",
+        "opusdec",
+        "rtpopuspay",
+        "rtpopusdepay",
+    ):
+        if gst.ElementFactory.find(required) is None:
+            pytest.skip(f"Missing GStreamer element {required}")
+
+    settings = EngineSettings(
+        backend="mock",
+        enable_voice=True,
+        enable_video=True,
+        video_width=160,
+        video_height=120,
+        video_output_width=160,
+        video_output_height=120,
+        video_upscale=False,
+        video_fps=15,
+        video_use_nvenc=False,
+        av_sync_enabled=False,
+        webrtc_ice_gather_timeout_s=2.0,
+    )
+    asset_loader = AssetLoader(settings)
+    manager = EngineSessionManager(
+        settings,
+        asset_loader,
+        voice_pipeline_factory=lambda s: SimulatedVoicePipeline(s, simulate_latency=False),
+        video_pipeline_factory=lambda s: SimulatedVideoPipeline(
+            s, chunk_frames=1, simulate_latency=False
+        ),
+    )
+    await manager.load_and_warmup()
+
+    loop = asyncio.get_running_loop()
+    received_video_in = 0
+    received_audio_in = 0
+    control_open_ev = asyncio.Event()
+    control_msgs_from_offerer: list[dict[str, Any]] = []
+    answerer_peer_holder: list[GstWebRtcPeerTransport] = []
+
+    async def _on_video_in(frame: Any) -> None:
+        nonlocal received_video_in
+        received_video_in += 1
+        if manager.active_stream is not None:
+            await manager.active_stream.submit_video_frame(frame)
+
+    async def _on_audio_in(chunk: Any) -> None:
+        nonlocal received_audio_in
+        received_audio_in += 1
+        if manager.active_stream is not None:
+            await manager.active_stream.submit_audio_chunk(chunk)
+
+    async def _on_control_msg(msg: dict[str, Any]) -> None:
+        control_msgs_from_offerer.append(msg)
+        if msg.get("type") == "ping" and answerer_peer_holder:
+            await answerer_peer_holder[0].send_control({"type": "pong", "t": msg.get("t")})
+
+    async def _on_control_open() -> None:
+        control_open_ev.set()
+
+    async def _on_disconnected(_reason: str) -> None:
+        return None
+
+    answerer = GstWebRtcPeerTransport(
+        peer_id="loopback-answerer",
+        settings=settings,
+        callbacks=PeerCallbacks(
+            on_video_frame=_on_video_in,
+            on_audio_chunk=_on_audio_in,
+            on_control_message=_on_control_msg,
+            on_control_open=_on_control_open,
+            on_disconnected=_on_disconnected,
+        ),
+        loop=loop,
+    )
+    answerer_peer_holder.append(answerer)
+
+    from metamorph_engine.server.protocol import SessionConfigPatch
+
+    stream = await manager.start_stream(
+        patch=SessionConfigPatch(),
+        authorized_modalities=("voice", "video"),
+        on_video_out=answerer.push_video,
+        on_audio_out=answerer.push_audio,
+        send_control_cb=answerer.send_control,
+    )
+
+    # Build a synthetic GStreamer offerer (simulating the browser: H.264 + Opus + "control" DC)
+    offer_pipe = gst.parse_launch(
+        "webrtcbin name=wb bundle-policy=max-bundle "
+        "videotestsrc is-live=true pattern=ball ! "
+        "video/x-raw,format=I420,width=160,height=120,framerate=15/1 ! "
+        "x264enc tune=zerolatency speed-preset=ultrafast key-int-max=15 "
+        "bitrate=400 byte-stream=true ! "
+        "video/x-h264,profile=constrained-baseline ! h264parse config-interval=-1 ! "
+        "rtph264pay pt=102 config-interval=-1 ! "
+        "application/x-rtp,media=video,encoding-name=H264,payload=102,clock-rate=90000 ! wb. "
+        "audiotestsrc is-live=true wave=sine freq=440 ! "
+        "audio/x-raw,format=S16LE,rate=48000,channels=1 ! "
+        "opusenc bitrate=64000 frame-size=20 ! rtpopuspay pt=111 ! "
+        "application/x-rtp,media=audio,encoding-name=OPUS,payload=111,clock-rate=48000 ! wb."
+    )
+    wb = offer_pipe.get_by_name("wb")
+    offer_cands: list[tuple[int, str]] = []
+    offer_gather_done = threading.Event()
+    client_pong_ev = threading.Event()
+    client_rx_video = 0
+    client_rx_audio = 0
+
+    def _on_offer_ice(_wb: Any, mline: int, cand: str) -> None:
+        if cand:
+            offer_cands.append((int(mline), str(cand)))
+
+    def _on_offer_gather(_wb: Any, _pspec: Any) -> None:
+        if _wb.get_property("ice-gathering-state") == gst_webrtc.WebRTCICEGatheringState.COMPLETE:
+            offer_gather_done.set()
+
+    def _on_offer_pad(_wb: Any, pad: Any) -> None:
+        nonlocal client_rx_video, client_rx_audio
+        if pad.get_direction() != gst.PadDirection.SRC:
+            return
+        caps = pad.get_current_caps() or pad.query_caps(None)
+        if caps is None or caps.is_empty():
+            return
+        media = caps.get_structure(0).get_string("media")
+        sink = gst.ElementFactory.make("appsink", None)
+        sink.set_property("emit-signals", True)
+        sink.set_property("sync", False)
+        offer_pipe.add(sink)
+        sink.sync_state_with_parent()
+
+        def _on_sample(s: Any, _media: str = media) -> Any:
+            nonlocal client_rx_video, client_rx_audio
+            if s.emit("pull-sample") is not None:
+                if _media == "video":
+                    client_rx_video += 1
+                elif _media == "audio":
+                    client_rx_audio += 1
+            return gst.FlowReturn.OK
+
+        sink.connect("new-sample", _on_sample)
+        pad.link(sink.get_static_pad("sink"))
+
+    wb.connect("on-ice-candidate", _on_offer_ice)
+    wb.connect("notify::ice-gathering-state", _on_offer_gather)
+    wb.connect("pad-added", _on_offer_pad)
+
+    try:
+        offer_pipe.set_state(gst.State.PLAYING)
+        dc = wb.emit("create-data-channel", "control", None)
+
+        def _on_client_dc_open(ch: Any) -> None:
+            ch.emit("send-string", json.dumps({"type": "ping", "t": 777}))
+
+        def _on_client_dc_msg(_ch: Any, text: str) -> None:
+            msg = json.loads(text)
+            if msg.get("type") == "pong" and msg.get("t") == 777:
+                client_pong_ev.set()
+
+        dc.connect("on-open", _on_client_dc_open)
+        dc.connect("on-message-string", _on_client_dc_msg)
+
+        offer_ready = threading.Event()
+        offer_holder: list[Any] = []
+
+        def _on_offer_created(promise: Any, _u: Any) -> None:
+            offer_holder.append(promise.get_reply().get_value("offer"))
+            offer_ready.set()
+
+        wb.emit("create-offer", None, gst.Promise.new_with_change_func(_on_offer_created, None))
+        assert offer_ready.wait(timeout=5.0)
+        offer_desc = offer_holder[0]
+        wb.emit("set-local-description", offer_desc, gst.Promise.new())
+        offer_gather_done.wait(timeout=2.0)
+
+        offer_sdp = embed_ice_candidates_in_sdp(offer_desc.sdp.as_text(), offer_cands)
+
+        answer_sdp = await answerer.accept_offer(
+            offer_sdp,
+            ice_servers=[],
+            enable_video=True,
+            enable_audio=True,
+            video_in_size=(160, 120),
+            video_out_size=(160, 120),
+            video_fps=15,
+            video_bitrate=400_000,
+            audio_sample_rate=22050,
+        )
+
+        res, ans_msg = gst_sdp.SDPMessage.new_from_text(answer_sdp)
+        assert res == gst_sdp.SDPResult.OK
+        ans_desc = gst_webrtc.WebRTCSessionDescription.new(gst_webrtc.WebRTCSDPType.ANSWER, ans_msg)
+        wb.emit("set-remote-description", ans_desc, gst.Promise.new())
+
+        # Wait for bidirectional media + DataChannel ping/pong to flow
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if (
+                client_pong_ev.is_set()
+                and received_video_in >= 2
+                and received_audio_in >= 2
+                and client_rx_video >= 2
+                and client_rx_audio >= 2
+            ):
+                break
+            await asyncio.sleep(0.1)
+
+        assert client_pong_ev.is_set(), "DataChannel ping/pong did not roundtrip"
+        assert received_video_in >= 2, f"Expected >=2 video frames in, got {received_video_in}"
+        assert received_audio_in >= 2, f"Expected >=2 audio chunks in, got {received_audio_in}"
+        assert client_rx_video >= 2, f"Expected >=2 video RTP packets out, got {client_rx_video}"
+        assert client_rx_audio >= 2, f"Expected >=2 audio RTP packets out, got {client_rx_audio}"
+    finally:
+        offer_pipe.set_state(gst.State.NULL)
+        await manager.stop_stream(stream)
+        await answerer.close()
+        await manager.shutdown_pipelines()

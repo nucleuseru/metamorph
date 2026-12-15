@@ -124,7 +124,6 @@ describe("GPU providers & failover", () => {
         const status = yield* vastai.getStatus("77711");
         assert.equal(status.status, "running");
         assert.equal(status.httpUrl, "http://203.0.113.10:45123");
-        assert.equal(status.wsUrl, "ws://203.0.113.10:45123/ws/session");
         assert.equal(status.tlsSupported, false);
       }).pipe(Effect.provide(clientLayer)),
     );

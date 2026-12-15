@@ -1,15 +1,17 @@
 # Inference Engine (`apps/engine-py`)
 
-Metamorph's Python GPU inference server (`metamorph-engine`) unifies real-time voice cloning and video editing in a single FastAPI + WebSocket app (`apps/engine-py`):
+Metamorph's Python GPU inference server (`metamorph-engine`) unifies real-time voice cloning and video editing in a single FastAPI + GStreamer WebRTC app (`apps/engine-py`):
 
-- **Voice (`voice/`)**: Real-time voice cloning (`vendor/seed-vc` v1 real-time model + SOLA crossfade + Silero VAD; zero imports from `video/`)
-- **Video (`video/`)**: Full-body swap & RV2V / V2V video editing (`vendor/JoyAI-Video-Edit` streaming DiT + xVAE pipeline, codecs, compile cache; zero imports from `voice/`)
+- **Voice (`voice/`)**: Real-time voice cloning (`vendor/seed-vc` v1 real-time model + SOLA crossfade + Silero VAD; consumes/emits mono `float32` PCM arrays; zero imports from `video/`)
+- **Video (`video/`)**: Full-body swap & RV2V / V2V video editing (`vendor/JoyAI-Video-Edit` streaming DiT + xVAE pipeline, compile cache; consumes/emits raw tightly-packed I420 frames; zero imports from `voice/`)
+- **WebRTC & A/V Sync (`webrtc/`)**: Full GStreamer `webrtcbin` peer transport (`nvh264dec`/`avdec_h264`/`vp8dec` + `nvh264enc`/`x264enc` + Opus), `GstRuntime` GLib MainLoop daemon, TURN/STUN RFC 3986 URI encoding, and `EngineAVSyncAligner` cross-track latency alignment on a shared GStreamer pipeline clock
 - **Session (`session/`)**: Unified stream workers, latency telemetry, asset loading, and lazy modality pipeline management
-- **Server & Protocol (`server/`)**: Wire protocol (`!BBHIQ`), FastAPI HTTP/WS routes (`server/routes/`), EdDSA JWKS JWT auth, and lifecycle/webhooks (client A/V sync in `apps/web` handles cross-track A/V sync)
+- **Server & Protocol (`server/`)**: WebRTC signaling & control Pydantic schemas, FastAPI HTTP routes (`server/routes/`), EdDSA JWKS JWT auth, and lifecycle/webhooks
 
 ## Stack
 
-- **Framework & Server**: FastAPI + `uvicorn` (`uvloop`, `httptools`, `websockets`)
+- **Framework & Server**: FastAPI + `uvicorn` (`uvloop`, `httptools`)
+- **Media Transport**: GStreamer 1.0 (`webrtcbin`, `nvcodec` / `x264enc` / `avdec_h264`, `opusenc` / `opusdec`, `PyGObject==3.50.0`)
 - **Configuration**: `pydantic-settings` (`EngineSettings` in [`apps/engine-py/src/metamorph_engine/config.py`](../apps/engine-py/src/metamorph_engine/config.py))
 - **Authentication**: Asymmetric **EdDSA (Ed25519)** JWT verification (`JWTAuthenticator` in [`apps/engine-py/src/metamorph_engine/server/auth.py`](../apps/engine-py/src/metamorph_engine/server/auth.py))
 
@@ -22,35 +24,22 @@ Metamorph's Python GPU inference server (`metamorph-engine`) unifies real-time v
 
 ### Authenticated HTTP Control (`/session`, `Authorization: Bearer <jwt>`)
 
-- `GET /session/status` — Instance lifecycle state, remaining idle/disconnect countdowns, staged reference assets, and live A/V sync telemetry.
-- `POST /session/config` — Update prompt, `ref_image_url` / `ref_image_base64` / `clear_ref_image`, `ref_audio_url` / `ref_audio_base64`, and video/audio overrides; hot-swaps active WebSocket streams without instance reprovisioning.
+- `GET /session/status` — Instance lifecycle state, remaining idle/disconnect countdowns, staged reference assets, and live A/V sync telemetry (`video_latency_ms`, `audio_latency_ms`, `av_hold_video_ms`, `av_hold_audio_ms`).
+- `POST /session/config` — Update prompt, `ref_image_url` / `ref_image_base64` / `clear_ref_image`, `ref_audio_url` / `ref_audio_base64`, and video/audio overrides; hot-swaps active WebRTC streams without instance reprovisioning.
 - `POST /session/shutdown` — Trigger immediate graceful teardown and signed lifecycle webhook delivery.
 
-### Multiplexed Binary WebSocket (`WS /ws/session`)
+### Authenticated WebRTC Signaling (`/webrtc`, `Authorization: Bearer <jwt>`)
 
-Single multiplexed WebSocket connection carrying both JSON control messages and binary media frames.
+All media (H.264 video + Opus audio) and live JSON control/telemetry flow over a single `webrtcbin` `RTCPeerConnection` negotiated via HTTP SDP/ICE endpoints proxied by `apps/api`:
 
-#### Authentication Handshake
+- `POST /webrtc/offer` — Accepts browser SDP offer, ephemeral `ice_servers` (STUN + engine-role `coturn` TURN credentials), and optional initial `config` patch; probes NVENC/NVDEC (falling back to `x264enc`/`avdec_h264`), creates `webrtcbin` egress/ingress pipelines in offer `m=` order, gathers ICE candidates, and returns `201` with `{peer_id, sdp, type: "answer", voice_active, video_active, video_config, audio_config, assets}`.
+- `POST /webrtc/ice` — Adds a trickled remote ICE candidate (`{peer_id, candidate, sdp_mline_index, sdp_mid}`) to the active `webrtcbin` peer.
+- `DELETE /webrtc/sessions/{peer_id}` — Cleanly tears down the peer connection and transitions lifecycle into `disconnect_grace`.
 
-- **Browser / default**: Connect to `WS /ws/session` and send `{"type": "auth", "token": "<jwt>"}` as the first text frame within `ENGINE_WS_AUTH_TIMEOUT_S` (default `5s`).
-- **Header fallback**: Non-browser clients may pass `Authorization: Bearer <jwt>` on the WebSocket upgrade request.
-- **Token refresh**: Send `{"type": "auth_refresh", "token": "<new_jwt>"}` mid-session to extend `exp` without interrupting streaming.
+#### WebRTC DataChannel (`"control"`, Ordered JSON)
 
-#### 16-Byte Binary Media Frame Header (`!BBHIQ`, Big-Endian)
-
-| Offset | Size | Field         | Description                                                                                                             |
-| :----- | :--- | :------------ | :---------------------------------------------------------------------------------------------------------------------- |
-| `0`    | `1`  | `version`     | Protocol version (`1`)                                                                                                  |
-| `1`    | `1`  | `track_codec` | High nibble: Track (`1`=Video, `2`=Audio). Low nibble: Video (`1`=H.264 Annex-B) or Audio (`1`=PCM16 LE, `2`=PCM32F LE) |
-| `2`    | `2`  | `flags`       | Bitmask: `0x0001`=KEYFRAME, `0x0002`=END_OF_CHUNK, `0x0004`=SILENCE, `0x0008`=PASSTHROUGH, `0x0010`=SPEECH_ACTIVE       |
-| `4`    | `4`  | `seq`         | Monotonic frame/chunk sequence number (`uint32`)                                                                        |
-| `8`    | `8`  | `pts_us`      | Capture presentation timestamp in microseconds (`uint64`)                                                               |
-| `16`   | `N`  | `payload`     | Raw media payload (H.264 Annex-B NAL units or PCM16/PCM32F LE samples)                                                  |
-
-#### Control Messages (JSON Text Frames)
-
-- **Client -> Server**: `auth`, `auth_refresh`, `start` (optional `prompt`, `ref_image_*`, `ref_audio_*`, `video`, `audio`), `update_config`, `ping`, `stop`.
-- **Server -> Client**: `auth_ok`, `started`, `config_updated`, `pong`, `sync_stats`, `dropped`, `session_superseded`, `stopped`, `error`.
+- **Client -> Server**: `auth_refresh` (extends JWT `exp` mid-session), `update_config`, `track_state` (`video_paused`, `audio_muted` — pauses cross-track A/V hold while a track is muted/paused), `ping`, `stop`.
+- **Server -> Client**: `ready`, `auth_ok`, `config_updated`, `pong`, `sync_stats`, `speech_active`, `dropped`, `session_superseded`, `stopped`, `error`.
 
 ## JWT Claims Contract (`apps/api` -> engines)
 
@@ -63,8 +52,8 @@ Claims:
 - `sub` (`string`, required): User ID; verified against `ENGINE_USER_ID` (or bound to the first user in dev).
 - `aud` (`string`): Verified against `ENGINE_JWT_AUDIENCE` when set (set to `instanceId` by `apps/api`'s orchestrator); not checked when `ENGINE_JWT_AUDIENCE` is unset.
 - `iss` (`string`, optional): Verified when `ENGINE_JWT_ISSUER` is configured.
-- `exp` (`number`, required): Expiration timestamp (checked on HTTP, WS auth, and mid-session).
-- `modalities` (`("voice" | "video")[]`, optional): Defaults to the engine's `enabled_modalities` (`ENGINE_ENABLE_VOICE` / `ENGINE_ENABLE_VIDEO`); any requested modality not in `enabled_modalities` returns `403` / WS `4003`.
+- `exp` (`number`, required): Expiration timestamp (checked on HTTP signaling, control routes, and mid-session via DataChannel watchdog).
+- `modalities` (`("voice" | "video")[]`, optional): Defaults to the engine's `enabled_modalities` (`ENGINE_ENABLE_VOICE` / `ENGINE_ENABLE_VIDEO`); any requested modality not in `enabled_modalities` returns `403`.
 
 ## Lifecycle, Single-User Takeover & Signed Webhooks
 
@@ -72,7 +61,7 @@ Claims:
 - **Timeouts**:
   - `ENGINE_STARTUP_IDLE_TIMEOUT_S` (`120s` default): shuts down if no user connects after warmup.
   - `ENGINE_DISCONNECT_TIMEOUT_S` (`30s` default): shuts down if the user disconnects and does not reconnect before the grace window expires.
-- **Single-user takeover**: Opening a new authenticated WebSocket for the same `sub` cleanly closes the stale socket (`4009`, `session_superseded`) without triggering the disconnect countdown.
+- **Single-user takeover**: Submitting a new authenticated `POST /webrtc/offer` for the same `sub` cleanly notifies (`session_superseded` over DataChannel) and closes the stale peer without triggering the disconnect countdown.
 - **Lifecycle webhooks**: When `ENGINE_LIFECYCLE_WEBHOOK_URL` is configured, POSTs JSON events (`ready`, `connected`, `disconnected`, `shutting_down`) signed with `X-Metamorph-Signature: sha256=<hmac-sha256>` using `ENGINE_LIFECYCLE_WEBHOOK_SECRET`.
 
 ## Docker & GPU Deployment
@@ -81,10 +70,10 @@ Claims:
 
 Images are built from the **repository root** via [engine-docker.yml](../.github/workflows/engine-docker.yml):
 
-| App / Dockerfile            | Target  | Base Image         | Purpose                                                                                             |
-| :-------------------------- | :------ | :----------------- | :-------------------------------------------------------------------------------------------------- |
-| `apps/engine-py/Dockerfile` | `voice` | `python:3.12-slim` | Slim voice-only image (`Seed-VC` + cu128 PyTorch + baked `/models` pruned XLSR-L12)                 |
-| `apps/engine-py/Dockerfile` | `full`  | `ubuntu:22.04`     | Unified `sm_89+` GPU image (`JoyAI-Video-Edit` + `joyomni_ops` FP8 + SageAttention + baked Seed-VC) |
+| App / Dockerfile            | Target  | Base Image                  | Purpose                                                                                                                                                      |
+| :-------------------------- | :------ | :-------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `apps/engine-py/Dockerfile` | `voice` | `python:3.12-slim-bookworm` | Slim voice-only image (`Seed-VC` + cu128 PyTorch + GStreamer WebRTC/Opus + `PyGObject==3.50.0` + baked `/models`)                                            |
+| `apps/engine-py/Dockerfile` | `full`  | `ubuntu:22.04`              | Unified `sm_89+` GPU image (`JoyAI-Video-Edit` + `joyomni_ops` FP8 + SageAttention + GStreamer WebRTC/NVENC/x264/Opus + `PyGObject==3.50.0` + baked Seed-VC) |
 
 For local development without a GPU or ML/CUDA dependencies, set `ENGINE_BACKEND=mock` to run the lightweight mock pipelines (`SimulatedVoicePipeline`, `SimulatedVideoPipeline`), which honor engine settings, chunking, hot-swapping, and simulated latency. The same mocks power `uv run pytest -v` with `simulate_latency=False`.
 
@@ -109,14 +98,14 @@ By default, `metamorph-engine` runs JoyAI DiT + xVAE at **480p @ 24 FPS** (`840x
 
 #### Supported 24 FPS GPU Matrix
 
-| GPU                        | Arch / VRAM                                    | Optimal 24 FPS Pipeline                                                                                 | Attention & Kernel Flags (Auto unless noted)                                                    | `JOYOMNI_LOW_VRAM` | Notes                                                                                                                                                                                                  |
-| :------------------------- | :--------------------------------------------- | :------------------------------------------------------------------------------------------------------ | :---------------------------------------------------------------------------------------------- | :----------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **RTX 5090**               | Blackwell `sm_120`, 32 GB (GeForce)            | `480p24 -> 720p24` (SPAN 2x)                                                                            | `JOYOMNI_FA4_ATTN=0`, `JOYOMNI_SAGE_ATTN=1`, `JOYOMNI_FP8_FAST_ACCUM=1`                         | `1` (auto)         | Requires patched SageAttention 2.2.0 (`sageattention-cudagraph-stream.patch`) because GeForce runs FP32-accum SDPA at half rate. Has NVENC.                                                            |
-| **RTX PRO 6000 Blackwell** | Blackwell `sm_120`, 96 GB (Workstation/Server) | `480p24 -> 720p24` (SPAN 2x; native 720p caps at 16 FPS)                                                | `JOYOMNI_FA4_ATTN=0`, `JOYOMNI_SAGE_ATTN=0`, `JOYOMNI_FP8_FAST_ACCUM=0`                         | `0` (auto)         | Faster on PyTorch cuDNN SDPA than SageAttention; skip SageAttention on custom builds. Has NVENC.                                                                                                       |
-| **RTX PRO 5000 Blackwell** | Blackwell `sm_120`, 48 GB (Workstation)        | `480p24 -> 720p24` (SPAN 2x)                                                                            | `JOYOMNI_FA4_ATTN=0`, `JOYOMNI_SAGE_ATTN=0`, `JOYOMNI_FP8_FAST_ACCUM=0`                         | `1` (auto)         | Uses cuDNN SDPA and CPU-offloaded text encoder to stay within 48 GB. Has NVENC.                                                                                                                        |
-| **B200**                   | Blackwell `sm_100`, 180–192 GB (Datacenter)    | Native `720p @ 24–30 FPS` (`1248x720` / `720x1248`, `ENGINE_VIDEO_UPSCALE=false`) or `480p24 -> 720p24` | `JOYOMNI_FA4_ATTN=1` (**explicit override**), `JOYOMNI_SAGE_ATTN=0`, `JOYOMNI_FP8_FAST_ACCUM=0` | `0` (auto)         | Requires `flash-attn-4==4.0.0b13`, `nvidia-cutlass-dsl==4.5.1`, `quack-kernels==0.4.1`, `apache-tvm-ffi==0.1.12` (not baked into default `:full` image). No NVENC (auto-falls back to PyAV `libx264`). |
-| **H100 / H200**            | Hopper `sm_90a`, 80 GB / 141 GB (Datacenter)   | `480p24 -> 720p24` (SPAN 2x)                                                                            | `JOYOMNI_FA4_ATTN=0`, `JOYOMNI_SAGE_ATTN=0`, `JOYOMNI_FP8_FAST_ACCUM=0`                         | `0` (auto)         | Full VRAM layout with cuDNN SDPA. No NVENC (auto-falls back to PyAV `libx264`).                                                                                                                        |
-| **L40S / RTX 6000 Ada**    | Ada `sm_89`, 48 GB (Server/Workstation)        | `480p24 -> 720p24` (SPAN 2x)                                                                            | `JOYOMNI_FA4_ATTN=0`, `JOYOMNI_SAGE_ATTN=0`, `JOYOMNI_FP8_FAST_ACCUM=0`                         | `1` (auto)         | Entry-tier FP8 cards; rely on `JOYOMNI_CUDA_GRAPH=1` and a pre-warmed `max-autotune-no-cudagraphs` compile cache to sustain 24 FPS. Have NVENC.                                                        |
+| GPU                        | Arch / VRAM                                    | Optimal 24 FPS Pipeline                                                                                 | Attention & Kernel Flags (Auto unless noted)                                                    | `JOYOMNI_LOW_VRAM` | Notes                                                                                                                                                                                                       |
+| :------------------------- | :--------------------------------------------- | :------------------------------------------------------------------------------------------------------ | :---------------------------------------------------------------------------------------------- | :----------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **RTX 5090**               | Blackwell `sm_120`, 32 GB (GeForce)            | `480p24 -> 720p24` (SPAN 2x)                                                                            | `JOYOMNI_FA4_ATTN=0`, `JOYOMNI_SAGE_ATTN=1`, `JOYOMNI_FP8_FAST_ACCUM=1`                         | `1` (auto)         | Requires patched SageAttention 2.2.0 (`sageattention-cudagraph-stream.patch`) because GeForce runs FP32-accum SDPA at half rate. Has NVENC.                                                                 |
+| **RTX PRO 6000 Blackwell** | Blackwell `sm_120`, 96 GB (Workstation/Server) | `480p24 -> 720p24` (SPAN 2x; native 720p caps at 16 FPS)                                                | `JOYOMNI_FA4_ATTN=0`, `JOYOMNI_SAGE_ATTN=0`, `JOYOMNI_FP8_FAST_ACCUM=0`                         | `0` (auto)         | Faster on PyTorch cuDNN SDPA than SageAttention; skip SageAttention on custom builds. Has NVENC.                                                                                                            |
+| **RTX PRO 5000 Blackwell** | Blackwell `sm_120`, 48 GB (Workstation)        | `480p24 -> 720p24` (SPAN 2x)                                                                            | `JOYOMNI_FA4_ATTN=0`, `JOYOMNI_SAGE_ATTN=0`, `JOYOMNI_FP8_FAST_ACCUM=0`                         | `1` (auto)         | Uses cuDNN SDPA and CPU-offloaded text encoder to stay within 48 GB. Has NVENC.                                                                                                                             |
+| **B200**                   | Blackwell `sm_100`, 180–192 GB (Datacenter)    | Native `720p @ 24–30 FPS` (`1248x720` / `720x1248`, `ENGINE_VIDEO_UPSCALE=false`) or `480p24 -> 720p24` | `JOYOMNI_FA4_ATTN=1` (**explicit override**), `JOYOMNI_SAGE_ATTN=0`, `JOYOMNI_FP8_FAST_ACCUM=0` | `0` (auto)         | Requires `flash-attn-4==4.0.0b13`, `nvidia-cutlass-dsl==4.5.1`, `quack-kernels==0.4.1`, `apache-tvm-ffi==0.1.12` (not baked into default `:full` image). No NVENC (auto-falls back to GStreamer `x264enc`). |
+| **H100 / H200**            | Hopper `sm_90a`, 80 GB / 141 GB (Datacenter)   | `480p24 -> 720p24` (SPAN 2x)                                                                            | `JOYOMNI_FA4_ATTN=0`, `JOYOMNI_SAGE_ATTN=0`, `JOYOMNI_FP8_FAST_ACCUM=0`                         | `0` (auto)         | Full VRAM layout with cuDNN SDPA. No NVENC (auto-falls back to GStreamer `x264enc`).                                                                                                                        |
+| **L40S / RTX 6000 Ada**    | Ada `sm_89`, 48 GB (Server/Workstation)        | `480p24 -> 720p24` (SPAN 2x)                                                                            | `JOYOMNI_FA4_ATTN=0`, `JOYOMNI_SAGE_ATTN=0`, `JOYOMNI_FP8_FAST_ACCUM=0`                         | `1` (auto)         | Entry-tier FP8 cards; rely on `JOYOMNI_CUDA_GRAPH=1` and a pre-warmed `max-autotune-no-cudagraphs` compile cache to sustain 24 FPS. Have NVENC.                                                             |
 
 #### Shared Optimal Runtime Settings (`:full`)
 
@@ -130,7 +119,7 @@ By default, `metamorph-engine` runs JoyAI DiT + xVAE at **480p @ 24 FPS** (`840x
   - Portrait (`9:16`): `ENGINE_VIDEO_WIDTH=480`, `ENGINE_VIDEO_HEIGHT=840`, `ENGINE_VIDEO_OUTPUT_WIDTH=720`, `ENGINE_VIDEO_OUTPUT_HEIGHT=1280`
   - Common: `ENGINE_VIDEO_FPS=24`, `ENGINE_VIDEO_UPSCALE=true`, `ENGINE_VIDEO_OUTPUT_BITRATE=8000000`, `ENGINE_VIDEO_USE_NVENC=true`
 - **Compile cache**: Keep `ENGINE_VIDEO_COMPILE_MODE=auto` and let `apps/api` inject per-GPU S3 presigned GET/PUT URLs (`ENGINE_VIDEO_COMPILE_CACHE_URL` / `ENGINE_VIDEO_COMPILE_CACHE_UPLOAD_URL`). Never share a `torch.compile` / Triton cache across different GPU architectures or models.
-- **Hardware H.264 encoding**: `ENGINE_VIDEO_USE_NVENC=true` uses NVENC (`PyNvVideoCodec`) on GeForce/Workstation/Ada GPUs and automatically falls back to PyAV `libx264` (`zerolatency`) on datacenter GPUs without NVENC (B200, H100, H200).
+- **Hardware H.264 encode/decode**: `ENGINE_VIDEO_USE_NVENC=true` probes GStreamer `nvh264enc` / `nvh264dec` (`libgstnvcodec.so`) on GeForce/Workstation/Ada GPUs and automatically falls back to `x264enc` (`tune=zerolatency`) / `avdec_h264` on datacenter GPUs without NVENC (B200, H100, H200) or CPU hosts.
 
 #### Launch Override Examples
 
@@ -187,6 +176,9 @@ metamorph-engine
 | `ENGINE_VOICE_SAMPLE_RATE`                                      | `22050`                                        | Seed-VC sample rate                                                                                                                                       |
 | `ENGINE_VOICE_DIFFUSION_STEPS`                                  | `30`                                           | Seed-VC live Euler ODE steps                                                                                                                              |
 | `ENGINE_VOICE_CFG_RATE` / `_VAD_THRESHOLD`                      | `0.75` / `0.5`                                 | Classifier-free guidance rate and Silero VAD speech probability threshold (`0.0` disables gating)                                                         |
+| `ENGINE_WEBRTC_ICE_GATHER_TIMEOUT_S` / `_HEARTBEAT_TIMEOUT_S`   | `3.0` / `20.0`                                 | Max wait for ICE gathering before returning SDP answer, and DataChannel ping/heartbeat timeout                                                            |
+| `ENGINE_WEBRTC_ICE_TRANSPORT_POLICY`                            | `all`                                          | `webrtcbin` ICE transport policy (`all` or `relay`)                                                                                                       |
+| `ENGINE_AV_SYNC_ENABLED` / `_SAFETY_MARGIN_MS` / `_MAX_HOLD_MS` | `true` / `40.0` / `1500.0`                     | Engine-side `EngineAVSyncAligner` dual-track latency hold and pacing before GStreamer `appsrc`                                                            |
 
 ## Commands
 

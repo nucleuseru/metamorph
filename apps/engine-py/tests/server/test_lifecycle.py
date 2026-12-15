@@ -1,4 +1,4 @@
-"""Tests for dedicated instance lifecycle, timeouts, single-user takeover, and webhooks."""
+"""Tests for dedicated instance lifecycle, timeouts, WebRTC single-user takeover, and webhooks."""
 
 from __future__ import annotations
 
@@ -8,12 +8,11 @@ import time
 
 import httpx
 import pytest
-from _testing import WebhookRecorder, mint_jwt
+from _testing import SAMPLE_OFFER_SDP, WebhookRecorder, mint_jwt
 from conftest import build_engine_test_settings, create_mock_engine_app
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 from metamorph_engine.server.lifecycle import LifecycleState
-from starlette.websockets import WebSocketDisconnect
 
 
 def test_readiness_and_startup_idle_shutdown_fires_signed_webhook() -> None:
@@ -80,20 +79,24 @@ def test_disconnect_grace_timeout_and_reconnect_cancellation(
         webhook_transport=recorder,
     )
     token = mint_jwt(jwks_signer, modalities=["voice"])
+    headers = {"Authorization": f"Bearer {token}"}
 
     with TestClient(app) as client:
-        with client.websocket_connect("/ws/session") as ws1:
-            ws1.send_json({"type": "auth", "token": token})
-            assert ws1.receive_json()["type"] == "auth_ok"
+        r1 = client.post("/webrtc/offer", headers=headers, json={"sdp": SAMPLE_OFFER_SDP})
+        assert r1.status_code == 201
+        peer1_id = r1.json()["peer_id"]
 
+        assert client.delete(f"/webrtc/sessions/{peer1_id}", headers=headers).status_code == 200
         time.sleep(0.10)
         assert shutdown_called is False
 
-        with client.websocket_connect("/ws/session") as ws2:
-            ws2.send_json({"type": "auth", "token": token})
-            assert ws2.receive_json()["type"] == "auth_ok"
-            time.sleep(0.35)
-            assert shutdown_called is False
+        r2 = client.post("/webrtc/offer", headers=headers, json={"sdp": SAMPLE_OFFER_SDP})
+        assert r2.status_code == 201
+        peer2_id = r2.json()["peer_id"]
+        time.sleep(0.35)
+        assert shutdown_called is False
+
+        assert client.delete(f"/webrtc/sessions/{peer2_id}", headers=headers).status_code == 200
 
         deadline = time.monotonic() + 2.0
         while not shutdown_called and time.monotonic() < deadline:
@@ -108,7 +111,7 @@ def test_disconnect_grace_timeout_and_reconnect_cancellation(
     assert events[-1] == "shutting_down"
 
 
-def test_single_user_takeover_closes_stale_socket_without_disconnect_countdown(
+def test_single_user_takeover_closes_stale_peer_without_disconnect_countdown(
     jwks_signer: Ed25519PrivateKey,
 ) -> None:
     recorder = WebhookRecorder(secret="takeover-secret")
@@ -119,36 +122,30 @@ def test_single_user_takeover_closes_stale_socket_without_disconnect_countdown(
     )
     app = create_mock_engine_app(settings, webhook_transport=recorder)
     token = mint_jwt(jwks_signer, modalities=["voice"])
+    headers = {"Authorization": f"Bearer {token}"}
 
-    with (
-        TestClient(app) as client,
-        client.websocket_connect("/ws/session") as ws1,
-    ):
-        ws1.send_json({"type": "auth", "token": token})
-        assert ws1.receive_json()["type"] == "auth_ok"
+    with TestClient(app) as client:
+        r1 = client.post("/webrtc/offer", headers=headers, json={"sdp": SAMPLE_OFFER_SDP})
+        assert r1.status_code == 201
+        peer1 = app.state.test_webrtc_hub.latest
 
-        with client.websocket_connect("/ws/session") as ws2:
-            ws2.send_json({"type": "auth", "token": token})
-            assert ws2.receive_json()["type"] == "auth_ok"
+        r2 = client.post("/webrtc/offer", headers=headers, json={"sdp": SAMPLE_OFFER_SDP})
+        assert r2.status_code == 201
+        peer2_id = r2.json()["peer_id"]
+        peer2 = app.state.test_webrtc_hub.latest
 
-            superseded = ws1.receive_json()
-            assert superseded["type"] == "session_superseded"
-            with pytest.raises(WebSocketDisconnect) as exc_info:
-                ws1.receive_text()
-            assert exc_info.value.code == 4009
+        assert peer1.closed is True
+        assert any(m.get("type") == "session_superseded" for m in peer1.control_out)
 
-            time.sleep(0.35)
-            ws2.send_json({"type": "ping", "t": 123})
-            pong = ws2.receive_json()
-            assert pong["type"] == "pong"
-            assert pong["t"] == 123
+        time.sleep(0.35)
+        peer2.inject_control({"type": "ping", "t": 123})
+        assert any(m.get("type") == "pong" and m.get("t") == 123 for m in peer2.control_out)
 
-            status = client.get(
-                "/session/status",
-                headers={"Authorization": f"Bearer {token}"},
-            ).json()
-            assert status["connected"] is True
-            assert status["lifecycle_state"] == LifecycleState.ACTIVE
+        status = client.get("/session/status", headers=headers).json()
+        assert status["connected"] is True
+        assert status["lifecycle_state"] == LifecycleState.ACTIVE
+
+        client.delete(f"/webrtc/sessions/{peer2_id}", headers=headers)
         time.sleep(0.05)
 
     disconnected_events = [e for e in recorder.events if e.payload["event"] == "disconnected"]
@@ -209,6 +206,7 @@ def test_async_startup_serves_health_and_503_ready_while_warming(
 
     monkeypatch.setattr(app.state.session_manager, "load_and_warmup", _gated_load)
     token = mint_jwt(jwks_signer)
+    headers = {"Authorization": f"Bearer {token}"}
 
     with TestClient(app) as client:
         assert client.get("/health").status_code == 200
@@ -217,28 +215,20 @@ def test_async_startup_serves_health_and_503_ready_while_warming(
         assert r_warming.json()["status"] == "warming"
 
         assert (
+            client.post("/session/config", headers=headers, json={"prompt": "test"}).status_code
+            == 503
+        )
+        assert (
             client.post(
-                "/session/config",
-                headers={"Authorization": f"Bearer {token}"},
-                json={"prompt": "test"},
+                "/webrtc/offer", headers=headers, json={"sdp": SAMPLE_OFFER_SDP}
             ).status_code
             == 503
         )
 
-        with client.websocket_connect("/ws/session") as ws:
-            ws.send_json({"type": "auth", "token": token})
-            err = ws.receive_json()
-            assert err["type"] == "error"
-            assert err["code"] == "warming"
-            with pytest.raises(WebSocketDisconnect) as exc_info:
-                ws.receive_text()
-            assert exc_info.value.code == 1013
-
         gate.set()
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
-            r_ready = client.get("/ready")
-            if r_ready.status_code == 200:
+            if client.get("/ready").status_code == 200:
                 break
             time.sleep(0.02)
         assert client.get("/ready").status_code == 200

@@ -28,7 +28,7 @@ import {
 import {
   LiveOutputRecorder,
   MicLevelMonitor,
-  captureCanvasSnapshot,
+  captureVideoSnapshot,
   enumerateMediaDevices,
   type MediaDeviceOption,
 } from "@/lib/media/devices";
@@ -88,7 +88,7 @@ export function StudioView() {
 
   // Media devices & local preview
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
-  const outputCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const engineClientRef = useRef<RealtimeSessionClient | null>(null);
   const micMonitorRef = useRef<MicLevelMonitor | null>(null);
@@ -146,7 +146,7 @@ export function StudioView() {
       sessionStatus === "disconnect_grace");
   const { data: engineStatus } = useSessionEngineStatus(activeSessionId, isControllable);
 
-  // Keep latest values in refs so the SSE/WS lifecycle effect never tears down on toggles/keystrokes
+  // Keep latest values in refs so the SSE/WebRTC lifecycle effect never tears down on toggles/keystrokes
   const activeSessionRef = useRef<SessionDetail | null>(activeSession ?? null);
   activeSessionRef.current = activeSession ?? null;
 
@@ -157,6 +157,7 @@ export function StudioView() {
     micMuted,
     camPaused,
     monitorMuted,
+    selectedCameraId,
     selectedMicId,
     selectedSpeakerId,
   });
@@ -164,6 +165,7 @@ export function StudioView() {
     micMuted,
     camPaused,
     monitorMuted,
+    selectedCameraId,
     selectedMicId,
     selectedSpeakerId,
   };
@@ -263,6 +265,9 @@ export function StudioView() {
           localVideoRef.current.srcObject = stream;
           await localVideoRef.current.play().catch(() => {});
         }
+        if (engineClientRef.current) {
+          await engineClientRef.current.setCameraStream(stream).catch(() => {});
+        }
         const devs = await enumerateMediaDevices();
         setCameras(devs.cameras);
         setMicrophones(devs.microphones);
@@ -318,12 +323,17 @@ export function StudioView() {
     setRecordingDurationS(0);
   }, []);
 
-  // Cleanup on unmount
+  // Cleanup on unmount and browser tab close
   useEffect(() => {
+    const handlePageHide = () => {
+      engineClientRef.current?.stop({ keepalive: true });
+    };
+    window.addEventListener("pagehide", handlePageHide);
     return () => {
+      window.removeEventListener("pagehide", handlePageHide);
       stopOutputRecordingCleanup();
       micMonitorRef.current?.stop();
-      engineClientRef.current?.stop();
+      engineClientRef.current?.stop({ keepalive: true });
       if (localStreamRef.current) {
         for (const t of localStreamRef.current.getTracks()) t.stop();
       }
@@ -369,8 +379,9 @@ export function StudioView() {
         return;
       }
       await client.connect({
-        videoEl: localVideoRef.current,
-        renderCanvas: outputCanvasRef.current,
+        localVideoEl: localVideoRef.current,
+        remoteVideoEl: remoteVideoRef.current,
+        cameraDeviceId: m.selectedCameraId || undefined,
         micDeviceId: m.selectedMicId || undefined,
         speakerDeviceId: m.selectedSpeakerId || undefined,
         micMuted: m.micMuted,
@@ -691,9 +702,7 @@ export function StudioView() {
     const recorder = new LiveOutputRecorder();
     try {
       recorder.start({
-        canvas: hasVideo ? outputCanvasRef.current : null,
-        audioStream: hasVoice ? engineClientRef.current?.getOutputAudioStream() : null,
-        fps: 24,
+        stream: engineClientRef.current?.getOutputStream() ?? null,
       });
       outputRecorderRef.current = recorder;
       setIsRecordingOutput(true);
@@ -707,10 +716,10 @@ export function StudioView() {
   }
 
   async function handleCaptureOutputSnapshot() {
-    if (!outputCanvasRef.current) return;
+    if (!remoteVideoRef.current) return;
     setErrorBanner(null);
     try {
-      const file = await captureCanvasSnapshot(outputCanvasRef.current);
+      const file = await captureVideoSnapshot(remoteVideoRef.current);
       downloadBlob(file, file.name);
     } catch (err) {
       setErrorBanner(formatFriendlyError(err, "Could not save a snapshot yet. Try again."));
@@ -734,7 +743,7 @@ export function StudioView() {
       <div className="grid gap-6 lg:grid-cols-[1fr_360px]">
         <StudioStage
           localVideoRef={localVideoRef}
-          outputCanvasRef={outputCanvasRef}
+          remoteVideoRef={remoteVideoRef}
           hasVideo={hasVideo}
           hasVoice={hasVoice}
           orientation={config.orientation}

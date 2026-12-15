@@ -1,4 +1,4 @@
-"""Active multiplexed voice + video WebSocket stream workers and egress."""
+"""Active multiplexed voice + video WebRTC stream workers and engine-side A/V alignment."""
 
 from __future__ import annotations
 
@@ -16,13 +16,9 @@ from PIL import Image
 
 from metamorph_engine.config import EngineSettings
 from metamorph_engine.server.protocol import (
-    AudioCodec,
-    BootstrapStatus,
     FrameFlags,
     SyncTelemetry,
     Track,
-    VideoCodec,
-    pack_frame,
 )
 from metamorph_engine.session.telemetry import TrackLatencyTracker
 from metamorph_engine.video.base import (
@@ -40,7 +36,7 @@ from metamorph_engine.voice.base import (
     VoicePipeline,
     VoiceSession,
 )
-from metamorph_engine.voice.dsp import decode_pcm_bytes
+from metamorph_engine.webrtc.av_sync import AUDIO_PUSH_CB, VIDEO_PUSH_CB, EngineAVSyncAligner
 
 logger = logging.getLogger("metamorph_engine.session.stream")
 
@@ -55,7 +51,7 @@ DEFAULT_VIDEO_PROMPT = (
 
 
 class EngineStreamSession:
-    """Manages one active multiplexed voice + video WebSocket media session."""
+    """Manages one active multiplexed voice + video inference stream session."""
 
     def __init__(
         self,
@@ -67,8 +63,9 @@ class EngineStreamSession:
         voice_config: AudioSessionConfig | None = None,
         video_config: VideoSessionConfig | None = None,
         ref_image: Image.Image | None = None,
-        send_bytes_cb: Callable[[bytes], Awaitable[None]],
-        send_json_cb: Callable[[dict[str, Any]], Awaitable[None]],
+        on_video_out: VIDEO_PUSH_CB | None = None,
+        on_audio_out: AUDIO_PUSH_CB | None = None,
+        send_control_cb: Callable[[dict[str, Any]], Awaitable[None]],
     ) -> None:
         self.session_id = session_id
         self._settings = settings
@@ -77,8 +74,9 @@ class EngineStreamSession:
         self.voice_config = voice_config
         self.video_config = video_config
         self.ref_image = ref_image
-        self._send_bytes_cb = send_bytes_cb
-        self._send_json_cb = send_json_cb
+        self._on_video_out = on_video_out
+        self._on_audio_out = on_audio_out
+        self._send_control_cb = send_control_cb
 
         self.voice_active = voice_pipeline is not None and voice_config is not None
         self.video_active = video_pipeline is not None and video_config is not None
@@ -101,13 +99,42 @@ class EngineStreamSession:
             else None
         )
 
-        self._voice_in_q: asyncio.Queue[AudioChunkIn | None] = asyncio.Queue(maxsize=32)
+        self._voice_in_q: asyncio.Queue[AudioChunkIn | None] = asyncio.Queue(maxsize=64)
         self._video_in_q: asyncio.Queue[tuple[VideoFrameIn, float] | None] = asyncio.Queue(
             maxsize=24
         )
 
         self._voice_latency = TrackLatencyTracker(Track.AUDIO)
         self._video_latency = TrackLatencyTracker(Track.VIDEO)
+
+        async def _emit_video(frame: VideoFrameOut, pts_ns: int, duration_ns: int) -> None:
+            if self._closed or self._on_video_out is None:
+                return
+            self.frames_out_video += 1
+            await self._on_video_out(frame, pts_ns, duration_ns)
+
+        async def _emit_audio(
+            samples: np.ndarray, sample_rate: int, pts_ns: int, duration_ns: int
+        ) -> None:
+            if self._closed or self._on_audio_out is None:
+                return
+            self.frames_out_audio += 1
+            await self._on_audio_out(samples, sample_rate, pts_ns, duration_ns)
+
+        self._aligner = EngineAVSyncAligner(
+            video_tracker=self._video_latency,
+            audio_tracker=self._voice_latency,
+            on_video_ready=_emit_video if self.video_active else None,
+            on_audio_ready=_emit_audio if self.voice_active else None,
+            video_enabled=self.video_active,
+            audio_enabled=self.voice_active,
+            video_fps=video_config.fps if video_config is not None else settings.video_fps,
+            enabled=settings.av_sync_enabled,
+            safety_margin_ms=settings.av_sync_safety_margin_ms,
+            max_hold_ms=settings.av_sync_max_hold_ms,
+        )
+
+        self._last_speech_active: bool | None = None
         self._tasks: list[asyncio.Task[None]] = []
         self._egress_slots = threading.Semaphore(32)
         self._egress_poll_future: asyncio.Future[Any] | None = None
@@ -117,43 +144,19 @@ class EngineStreamSession:
         self.frames_in_video = 0
         self.frames_out_video = 0
 
-    def started_payload(self, assets: BootstrapStatus) -> dict[str, Any]:
-        """Build the JSON `started` control message for the WebSocket client."""
-        v_cfg = self.video_config
-        a_cfg = self.voice_config
-        return {
-            "type": "started",
-            "session_id": self.session_id,
-            "voice_active": self.voice_active,
-            "video_active": self.video_active,
-            "video_config": (
-                {
-                    "input_codec": v_cfg.input_codec,
-                    "output_codec": v_cfg.output_codec,
-                    "width": v_cfg.width,
-                    "height": v_cfg.height,
-                    "fps": v_cfg.fps,
-                }
-                if self.video_active and v_cfg is not None
-                else None
-            ),
-            "audio_config": (
-                {
-                    "input_codec": a_cfg.input_codec.name.lower(),
-                    "output_codec": a_cfg.output_codec.name.lower(),
-                    "input_sample_rate": a_cfg.input_sample_rate,
-                    "output_sample_rate": a_cfg.output_sample_rate,
-                    "block_time_s": a_cfg.block_time_s,
-                }
-                if self.voice_active and a_cfg is not None
-                else None
-            ),
-            "assets": assets.model_dump(),
-        }
+    def set_track_paused(
+        self,
+        *,
+        video_paused: bool | None = None,
+        audio_paused: bool | None = None,
+    ) -> None:
+        """Inform the engine-side A/V aligner when the browser pauses camera or mutes mic."""
+        self._aligner.set_track_paused(video_paused=video_paused, audio_paused=audio_paused)
 
     async def start(self) -> None:
         """Create underlying streaming session(s) and launch worker tasks."""
         loop = asyncio.get_running_loop()
+        self._aligner.start()
 
         if (
             self.video_active
@@ -169,10 +172,10 @@ class EngineStreamSession:
                 lambda: vid_pipe.create_session(v_cfg, r_img),
             )
             self._tasks.append(
-                asyncio.create_task(self._video_ingest_loop(), name="ws-video-ingest")
+                asyncio.create_task(self._video_ingest_loop(), name="rtc-video-ingest")
             )
             self._tasks.append(
-                asyncio.create_task(self._video_egress_loop(), name="ws-video-egress")
+                asyncio.create_task(self._video_egress_loop(), name="rtc-video-egress")
             )
 
         if (
@@ -187,77 +190,33 @@ class EngineStreamSession:
                 self.voice_config,
             )
             self._tasks.append(
-                asyncio.create_task(self._voice_worker_loop(), name="ws-voice-worker")
+                asyncio.create_task(self._voice_worker_loop(), name="rtc-voice-worker")
             )
 
-        self._tasks.append(asyncio.create_task(self._telemetry_loop(), name="ws-telemetry"))
+        self._tasks.append(asyncio.create_task(self._telemetry_loop(), name="rtc-telemetry"))
 
-    async def submit_binary_frame(
-        self,
-        *,
-        track: Track,
-        codec: int,
-        flags: FrameFlags,
-        seq: int,
-        pts_us: int,
-        payload: memoryview,
-    ) -> None:
-        """Route an incoming video or audio binary frame without blocking."""
-        if self._closed:
+    async def submit_video_frame(self, frame: VideoFrameIn) -> None:
+        """Route an incoming raw I420 video frame from GStreamer without blocking."""
+        if self._closed or not self.video_active or self._video_session is None:
             return
+        now_s = time.monotonic()
+        self.frames_in_video += 1
+        if self._video_in_q.full():
+            with contextlib.suppress(asyncio.QueueEmpty):
+                self._video_in_q.get_nowait()
+        await self._video_in_q.put((frame, now_s))
 
-        if track == Track.VIDEO:
-            if not self.video_active or self._video_session is None:
-                await self._send_json_cb(
-                    {"type": "error", "message": "Video modality is not active in this session."}
-                )
-                return
-            now_s = time.monotonic()
-            self.frames_in_video += 1
-            v_frame = VideoFrameIn(
-                payload=bytes(payload),
-                codec=VideoCodec(codec),
-                seq=seq,
-                pts_us=pts_us,
-                flags=flags,
-            )
-            if self._video_in_q.full():
-                if flags & FrameFlags.KEYFRAME:
-                    while True:
-                        try:
-                            self._video_in_q.get_nowait()
-                        except asyncio.QueueEmpty:
-                            break
-                else:
-                    return
-            await self._video_in_q.put((v_frame, now_s))
+    async def submit_audio_chunk(self, chunk: AudioChunkIn) -> None:
+        """Route an incoming raw float32 PCM audio chunk from GStreamer without blocking."""
+        if self._closed or not self.voice_active or self._voice_session is None:
             return
-
-        if track == Track.AUDIO:
-            if not self.voice_active or self._voice_session is None or self.voice_config is None:
-                await self._send_json_cb(
-                    {"type": "error", "message": "Voice modality is not active in this session."}
-                )
-                return
-            now_s = time.monotonic()
-            self._voice_latency.note_ingress(pts_us, now_s=now_s)
-            self.frames_in_audio += 1
-            samples = decode_pcm_bytes(payload, AudioCodec(codec))
-            a_chunk = AudioChunkIn(
-                samples=samples,
-                sample_rate=self.voice_config.input_sample_rate,
-                codec=AudioCodec(codec),
-                seq=seq,
-                pts_us=pts_us,
-                flags=flags,
-            )
-            if self._voice_in_q.full():
-                with contextlib.suppress(asyncio.QueueEmpty):
-                    self._voice_in_q.get_nowait()
-            await self._voice_in_q.put(a_chunk)
-            return
-
-        await self._send_json_cb({"type": "error", "message": f"Unsupported track: {track}"})
+        now_s = time.monotonic()
+        self._voice_latency.note_ingress(chunk.pts_us, now_s=now_s)
+        self.frames_in_audio += 1
+        if self._voice_in_q.full():
+            with contextlib.suppress(asyncio.QueueEmpty):
+                self._voice_in_q.get_nowait()
+        await self._voice_in_q.put(chunk)
 
     async def hot_swap(
         self,
@@ -268,7 +227,7 @@ class EngineStreamSession:
         ref_image: Image.Image | None = None,
         update_ref_image: bool = False,
     ) -> None:
-        """Apply live voice/video config or reference asset changes without interrupting WS."""
+        """Apply live voice/video config or reference asset changes without interrupting WebRTC."""
         loop = asyncio.get_running_loop()
 
         if ref_audio is not None and self._voice_session is not None and self._voice_executor:
@@ -297,6 +256,7 @@ class EngineStreamSession:
                 new_ref = ref_image if update_ref_image else self.ref_image
                 self.video_config = new_v_cfg
                 self.ref_image = new_ref
+                self._aligner.set_video_fps(new_v_cfg.fps)
                 vid_sess = self._video_session
                 await loop.run_in_executor(
                     self._video_executor,
@@ -304,13 +264,19 @@ class EngineStreamSession:
                 )
 
     def sync_telemetry(self) -> SyncTelemetry:
-        """Return live per-track latency telemetry (zero server hold)."""
+        """Return live per-track inference latency and engine-side A/V hold telemetry."""
         v_lat = self._video_latency.get_telemetry().video_latency_ms if self.video_active else 0.0
         a_lat = self._voice_latency.get_telemetry().audio_latency_ms if self.voice_active else 0.0
-        return SyncTelemetry(video_latency_ms=v_lat, audio_latency_ms=a_lat)
+        hold_v, hold_a = self._aligner.hold_ms()
+        return SyncTelemetry(
+            video_latency_ms=v_lat,
+            audio_latency_ms=a_lat,
+            av_hold_video_ms=hold_v,
+            av_hold_audio_ms=hold_a,
+        )
 
     async def flush_and_close(self) -> None:
-        """Stop worker loops, flush pending buffers, and release pipeline sessions."""
+        """Stop worker loops, aligner, and release pipeline sessions."""
         if self._closed:
             return
         self._closed = True
@@ -328,6 +294,8 @@ class EngineStreamSession:
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks.clear()
+
+        await self._aligner.stop()
 
         if poll_fut is not None and not poll_fut.done():
             with contextlib.suppress(TimeoutError, asyncio.CancelledError, Exception):
@@ -371,16 +339,13 @@ class EngineStreamSession:
                         if self._closed:
                             break
                         self._voice_latency.note_egress(out.pts_us, completed_at_s=done_s)
-                        wire = pack_frame(
-                            track=Track.AUDIO,
-                            codec=int(out.codec),
-                            seq=out.seq,
-                            pts_us=out.pts_us,
-                            payload=out.payload,
-                            flags=out.flags,
-                        )
-                        self.frames_out_audio += 1
-                        await self._send_bytes_cb(wire)
+                        speech_active = bool(out.flags & FrameFlags.SPEECH_ACTIVE)
+                        if speech_active != self._last_speech_active:
+                            self._last_speech_active = speech_active
+                            await self._send_control_cb(
+                                {"type": "speech_active", "active": speech_active}
+                            )
+                        self._aligner.submit_audio(out, now_s=done_s)
                     consecutive_errors = 0
                 except asyncio.CancelledError:
                     raise
@@ -390,7 +355,7 @@ class EngineStreamSession:
                         "Voice worker error (%d/5 consecutive): %s", consecutive_errors, exc
                     )
                     if not self._closed:
-                        await self._send_json_cb(
+                        await self._send_control_cb(
                             {"type": "error", "message": f"Voice error: {exc}"}
                         )
                     if consecutive_errors >= 5:
@@ -422,7 +387,7 @@ class EngineStreamSession:
                     self._video_latency.note_ingress(frame.pts_us, now_s=ingress_s)
 
                 if gate_evt is not None and gate_evt.emit and not self._closed:
-                    await self._send_json_cb(
+                    await self._send_control_cb(
                         {
                             "type": gate_evt.event_type,
                             "reason": gate_evt.reason,
@@ -434,20 +399,7 @@ class EngineStreamSession:
         except Exception as exc:
             logger.exception("Video ingest worker error: %s", exc)
             if not self._closed:
-                await self._send_json_cb({"type": "error", "message": f"Video error: {exc}"})
-
-    async def _send_video_frame_out(self, out: VideoFrameOut, done_s: float) -> None:
-        self._video_latency.note_egress(out.pts_us, completed_at_s=done_s)
-        wire = pack_frame(
-            track=Track.VIDEO,
-            codec=int(out.codec),
-            seq=out.seq,
-            pts_us=out.pts_us,
-            payload=out.payload,
-            flags=out.flags,
-        )
-        self.frames_out_video += 1
-        await self._send_bytes_cb(wire)
+                await self._send_control_cb({"type": "error", "message": f"Video error: {exc}"})
 
     async def _video_egress_loop(self) -> None:
         loop = asyncio.get_running_loop()
@@ -500,7 +452,9 @@ class EngineStreamSession:
                     try:
                         if self._closed:
                             break
-                        await self._send_video_frame_out(item, time.monotonic())
+                        done_s = time.monotonic()
+                        self._video_latency.note_egress(item.pts_us, completed_at_s=done_s)
+                        self._aligner.submit_video(item, now_s=done_s)
                     finally:
                         self._egress_slots.release()
             finally:
@@ -513,7 +467,7 @@ class EngineStreamSession:
         except Exception as exc:
             logger.exception("Video egress worker error: %s", exc)
             if not self._closed:
-                await self._send_json_cb({"type": "error", "message": f"Video error: {exc}"})
+                await self._send_control_cb({"type": "error", "message": f"Video error: {exc}"})
 
     async def _telemetry_loop(self) -> None:
         interval = self._settings.stats_interval_s
@@ -538,20 +492,22 @@ class EngineStreamSession:
                     if d_in_v or d_out_v or d_in_a or d_out_a:
                         logger.info(
                             "Stream stats (vid_in_fps=%.1f, vid_out_fps=%.1f, vid_lat_ms=%.0f, "
-                            "aud_in=%d, aud_out=%d, aud_lat_ms=%.0f)",
+                            "aud_in=%d, aud_out=%d, aud_lat_ms=%.0f, hold_v=%.0fms, hold_a=%.0fms)",
                             d_in_v / dt_s,
                             d_out_v / dt_s,
                             telemetry.video_latency_ms,
                             d_in_a,
                             d_out_a,
                             telemetry.audio_latency_ms,
+                            telemetry.av_hold_video_ms,
+                            telemetry.av_hold_audio_ms,
                         )
                     last_log_s = now_s
                     prev_in_vid = self.frames_in_video
                     prev_out_vid = self.frames_out_video
                     prev_in_aud = self.frames_in_audio
                     prev_out_aud = self.frames_out_audio
-                await self._send_json_cb(
+                await self._send_control_cb(
                     {
                         "type": "sync_stats",
                         "frames_in_video": self.frames_in_video,

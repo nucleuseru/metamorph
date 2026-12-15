@@ -18,7 +18,7 @@ from typing import Any
 import numpy as np
 
 from metamorph_engine.config import EngineSettings
-from metamorph_engine.server.protocol import AudioCodec, FrameFlags
+from metamorph_engine.server.protocol import FrameFlags
 from metamorph_engine.voice.accel import (
     CfmGraphCache,
     HiftGraphCache,
@@ -39,7 +39,6 @@ from metamorph_engine.voice.base import (
 )
 from metamorph_engine.voice.dsp import (
     SileroStreamingVad,
-    encode_pcm_bytes,
     prepare_reference_audio,
     resample_audio_hq,
     soft_limit_audio,
@@ -620,8 +619,7 @@ class SeedVCVoiceSession(VoiceSession):
 
         self._out_seq += 1
         return AudioChunkOut(
-            payload=encode_pcm_bytes(emitted_np, self._config.output_codec),
-            codec=self._config.output_codec,
+            samples=np.clip(emitted_np, -1.0, 1.0).astype(np.float32, copy=False),
             sample_rate=self._config.output_sample_rate,
             seq=self._out_seq,
             pts_us=out_pts_us,
@@ -944,7 +942,6 @@ class SeedVCVoicePipeline(VoicePipeline):
                 AudioChunkIn(
                     samples=dummy_blk,
                     sample_rate=sr,
-                    codec=AudioCodec.PCM_F32LE,
                     seq=1,
                     pts_us=0,
                 )

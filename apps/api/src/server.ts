@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
 
-import { NodeCrypto, NodeHttpServer, NodeWS } from "@effect/platform-node";
+import { NodeCrypto, NodeHttpServer } from "@effect/platform-node";
 import { Config, Effect, Layer } from "effect";
 import { FetchHttpClient, HttpRouter } from "effect/http";
 import { HttpApiBuilder, HttpApiScalar } from "effect/http-api";
@@ -20,13 +20,13 @@ import { SessionsHandlers } from "./routes/sessions/index.ts";
 import { AccountHandlers, BetterAuthRoutes, SystemHandlers } from "./routes/system.ts";
 import { UsageHandlers } from "./routes/usage.ts";
 import { EngineWebhookRoute } from "./routes/webhooks.ts";
-import { SessionWsRelayRoute } from "./routes/ws-relay.ts";
 import { AudioProcessor } from "./services/audio-processor.ts";
 import { Auth, TrustedOrigins } from "./services/auth.ts";
 import { Database } from "./services/db.ts";
 import { EngineTokenService } from "./services/engine-tokens.ts";
 import { AppOrchestratorLayer } from "./services/orchestrator.ts";
 import { ObjectStorage } from "./services/storage.ts";
+import { TurnService } from "./services/turn.ts";
 
 const ApiRoutes = HttpApiBuilder.layer(Api, {
   openapiPath: "/openapi.json",
@@ -46,7 +46,7 @@ const DocsRoute = HttpApiScalar.layer(Api, {
 
 /**
  * All application routes. Leaves service dependencies (`Auth`, `EngineTokenService`,
- * `ObjectStorage`, repositories, orchestrator, and `WebSocketConstructor`) open so
+ * `TurnService`, `ObjectStorage`, repositories, and orchestrator) open so
  * production and tests can supply their own layers.
  */
 export const AppRoutes = Layer.mergeAll(
@@ -55,7 +55,6 @@ export const AppRoutes = Layer.mergeAll(
   BetterAuthRoutes,
   AssetContentRoute,
   EngineWebhookRoute,
-  SessionWsRelayRoute,
 );
 
 const CorsLayer = Layer.unwrap(
@@ -70,18 +69,14 @@ const CorsLayer = Layer.unwrap(
   }),
 );
 
-const CoreInfraLayer = Layer.mergeAll(
-  NodeCrypto.layer,
-  FetchHttpClient.layer,
-  NodeWS.layerWebSocketConstructor,
-  Database.layer,
-);
+const CoreInfraLayer = Layer.mergeAll(NodeCrypto.layer, FetchHttpClient.layer, Database.layer);
 
 const DomainServicesLayer = Layer.mergeAll(
   Auth.layer,
   AudioProcessor.layer,
   ObjectStorage.layer,
   EngineTokenService.layer,
+  TurnService.layer,
   AssetRepository.layer,
   PersonaRepository.layer,
   UsageRepository.layer,

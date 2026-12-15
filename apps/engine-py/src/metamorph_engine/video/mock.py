@@ -11,7 +11,7 @@ from collections.abc import Callable
 from PIL import Image
 
 from metamorph_engine.config import EngineSettings
-from metamorph_engine.server.protocol import FrameFlags, VideoCodec
+from metamorph_engine.server.protocol import FrameFlags
 from metamorph_engine.video.base import (
     VideoFrameIn,
     VideoFrameOut,
@@ -25,7 +25,7 @@ logger = logging.getLogger("metamorph_engine.video.mock")
 
 
 class SimulatedVideoSession(VideoSession):
-    """Lightweight chunk-buffering H.264 mock for `JoyAIVideoSession`."""
+    """Lightweight chunk-buffering raw I420 mock for `JoyAIVideoSession`."""
 
     def __init__(
         self,
@@ -67,8 +67,9 @@ class SimulatedVideoSession(VideoSession):
                 flags |= FrameFlags.END_OF_CHUNK
             out_frames.append(
                 VideoFrameOut(
-                    payload=item.payload,
-                    codec=VideoCodec.H264_ANNEXB,
+                    i420=item.i420,
+                    width=item.width,
+                    height=item.height,
                     seq=self._out_seq,
                     pts_us=item.pts_us,
                     flags=flags,

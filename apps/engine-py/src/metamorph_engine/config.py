@@ -36,7 +36,6 @@ class EngineSettings(BaseSettings):
     access_log: bool = False
     log_level: str = "info"
     cors_origins: str = "*"
-    ws_max_size_bytes: int = Field(default=32 * 1024 * 1024, ge=65536)
 
     # Instance identity
     instance_id: str = "local-instance"
@@ -48,7 +47,6 @@ class EngineSettings(BaseSettings):
     jwt_audience: str | None = None
     jwt_issuer: str | None = None
     jwt_leeway_s: int = Field(default=10, ge=0)
-    ws_auth_timeout_s: float = Field(default=5.0, gt=0.0)
     enforce_token_expiry: bool = True
 
     # Lifecycle & shutdown
@@ -58,6 +56,18 @@ class EngineSettings(BaseSettings):
     lifecycle_webhook_url: str | None = None
     lifecycle_webhook_secret: str | None = None
     lifecycle_webhook_timeout_s: float = Field(default=5.0, gt=0.0)
+
+    # WebRTC & GStreamer transport
+    webrtc_ice_gather_timeout_s: float = Field(default=3.0, gt=0.0, le=30.0)
+    webrtc_disconnect_grace_s: float = Field(default=5.0, gt=0.0, le=60.0)
+    webrtc_heartbeat_timeout_s: float = Field(default=20.0, gt=0.0, le=120.0)
+    webrtc_ice_transport_policy: Literal["all", "relay"] = "all"
+    webrtc_audio_bitrate: int = Field(default=64_000, ge=16_000, le=256_000)
+
+    # Engine-side A/V latency alignment
+    av_sync_enabled: bool = True
+    av_sync_safety_margin_ms: float = Field(default=40.0, ge=0.0, le=500.0)
+    av_sync_max_hold_ms: float = Field(default=1_500.0, ge=0.0, le=5_000.0)
 
     # Asset download & allowlist limits
     asset_download_timeout_s: float = Field(default=15.0, gt=0.0)
@@ -145,7 +155,7 @@ class EngineSettings(BaseSettings):
 
     @property
     def use_async_startup(self) -> bool:
-        """Return True when warmup runs in the background after HTTP/WS port bind."""
+        """Return True when warmup runs in the background after HTTP port bind."""
         return self.async_startup
 
 

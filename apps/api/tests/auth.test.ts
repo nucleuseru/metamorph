@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, describe, test } from "node:test";
 
-import { NodeCrypto, NodeWS } from "@effect/platform-node";
+import { NodeCrypto } from "@effect/platform-node";
 import { memoryAdapter } from "better-auth/adapters/memory";
 import { Context, Layer } from "effect";
 import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http";
@@ -22,6 +22,7 @@ import { AudioProcessor } from "../src/services/audio-processor.ts";
 import { Auth, makeAuthShape } from "../src/services/auth.ts";
 import { EngineTokenService } from "../src/services/engine-tokens.ts";
 import { ObjectStorage } from "../src/services/storage.ts";
+import { TurnService } from "../src/services/turn.ts";
 
 describe("HTTP routes", () => {
   const instance = createAuth({
@@ -39,13 +40,13 @@ describe("HTTP routes", () => {
   const infraLayer = Layer.mergeAll(
     NodeCrypto.layer,
     FetchHttpClient.layer,
-    NodeWS.layerWebSocketConstructor,
     HttpServer.layerServices,
   );
   const repoAndStorageLayer = Layer.mergeAll(
     AudioProcessor.layerNoop,
     ObjectStorage.layerMemory(),
     EngineTokenService.layerEphemeral(),
+    TurnService.layerFrom({}),
     AssetRepository.layerMemory,
     PersonaRepository.layerMemory,
     InstanceStore.layerMemory,

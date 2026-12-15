@@ -33,18 +33,17 @@ def make_wav_bytes(
     return buf.getvalue()
 
 
-def make_pcm16_chunk(
+def make_f32_chunk(
     *,
     freq_hz: float = 440.0,
     duration_s: float = 0.25,
     sr: int = 22050,
     amplitude: float = 0.5,
-) -> bytes:
-    """Create raw PCM16 LE mono samples."""
+) -> np.ndarray:
+    """Create mono float32 PCM samples in [-1, 1]."""
     n = int(sr * duration_s)
     t = np.arange(n, dtype=np.float32) / float(sr)
-    wave_f32 = amplitude * np.sin(2.0 * np.pi * freq_hz * t)
-    return (np.clip(wave_f32, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+    return np.clip(amplitude * np.sin(2.0 * np.pi * freq_hz * t), -1.0, 1.0).astype(np.float32)
 
 
 def build_voice_test_settings(**overrides: Any) -> EngineSettings:
@@ -58,7 +57,6 @@ def build_voice_test_settings(**overrides: Any) -> EngineSettings:
         "jwt_jwks_url": "https://api.example.test/.well-known/engine-jwks.json",
         "startup_idle_timeout_s": 10.0,
         "disconnect_timeout_s": 5.0,
-        "ws_auth_timeout_s": 1.0,
         "stats_interval_s": 0.2,
     }
     defaults.update(overrides)
@@ -72,13 +70,18 @@ def create_mock_voice_app(
     **kwargs: Any,
 ) -> Any:
     """Create a FastAPI voice app wired to `SimulatedVoicePipeline` for CPU tests."""
+    from _testing import FakeWebRtcHub
     from metamorph_engine.main import create_app
     from metamorph_engine.voice.mock import SimulatedVoicePipeline
 
-    return create_app(
+    hub = kwargs.pop("webrtc_transport_factory", None) or FakeWebRtcHub()
+    app = create_app(
         settings or build_voice_test_settings(),
         voice_pipeline_factory=lambda s: SimulatedVoicePipeline(
             s, simulate_latency=simulate_latency
         ),
+        webrtc_transport_factory=hub,
         **kwargs,
     )
+    app.state.test_webrtc_hub = hub
+    return app

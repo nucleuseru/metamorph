@@ -2,6 +2,7 @@ import type {
   AssetKind,
   AudioStartConfig,
   EngineConfigUpdateResponse,
+  IceServerConfig,
   Modality,
   OrchestratedSessionStatus,
   ProviderName,
@@ -11,6 +12,9 @@ import type {
   SessionEvent,
   VideoOrientation,
   VideoStartConfig,
+  WebRtcAnswerResponse,
+  WebRtcIceCandidateRequest,
+  WebRtcOkResponse,
 } from "@metamorph/shared";
 
 export const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:3001";
@@ -85,12 +89,23 @@ export interface UpdatePersonaInput {
 
 export interface SessionConnectionInfo {
   readonly mode: SessionConnectionMode;
-  readonly wsUrl: string;
-  readonly relayWsUrl: string;
+  readonly signalingUrl: string;
   readonly httpUrl: string | null;
-  readonly tlsSupported: boolean;
+  readonly iceServers: ReadonlyArray<IceServerConfig>;
+  readonly iceServersExpiresAt: string | null;
   readonly token: string | null;
   readonly tokenExpiresAt: string | null;
+}
+
+export interface SessionIceServersResponse {
+  readonly iceServers: ReadonlyArray<IceServerConfig>;
+  readonly expiresAt: string;
+}
+
+export interface WebRtcOfferPayload {
+  readonly sdp: string;
+  readonly type?: "offer";
+  readonly config?: HotSwapConfigInput;
 }
 
 export interface SessionInitialConfig {
@@ -346,6 +361,50 @@ export async function stopSession(id: string): Promise<SessionDetail> {
   return apiFetch<SessionDetail>(`/sessions/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
+}
+
+export async function sendWebRtcOffer(
+  id: string,
+  body: WebRtcOfferPayload,
+): Promise<WebRtcAnswerResponse> {
+  return apiFetch<WebRtcAnswerResponse>(`/sessions/${encodeURIComponent(id)}/webrtc/offer`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function sendWebRtcIceCandidate(
+  id: string,
+  body: WebRtcIceCandidateRequest,
+): Promise<WebRtcOkResponse> {
+  return apiFetch<WebRtcOkResponse>(`/sessions/${encodeURIComponent(id)}/webrtc/ice`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function closeWebRtcPeer(
+  id: string,
+  peerId: string,
+  options?: { readonly keepalive?: boolean },
+): Promise<WebRtcOkResponse> {
+  return apiFetch<WebRtcOkResponse>(
+    `/sessions/${encodeURIComponent(id)}/webrtc/${encodeURIComponent(peerId)}`,
+    {
+      method: "DELETE",
+      ...(options?.keepalive ? { keepalive: true } : {}),
+    },
+  );
+}
+
+export async function refreshWebRtcIceServers(id: string): Promise<SessionIceServersResponse> {
+  return apiFetch<SessionIceServersResponse>(
+    `/sessions/${encodeURIComponent(id)}/webrtc/ice-servers`,
+    {
+      method: "POST",
+      body: JSON.stringify({}),
+    },
+  );
 }
 
 export function subscribeSessionEvents(

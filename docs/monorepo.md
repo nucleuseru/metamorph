@@ -13,7 +13,11 @@ Configured in `pnpm-workspace.yaml`:
 
 TypeScript packages extend `tsconfig.base.json` and live under `packages/` or `apps/`. Workspace packages use the `@metamorph/*` scope:
 
-- `@metamorph/shared` (`packages/shared-ts`) — Isomorphic 16-byte `!BBHIQ` binary wire protocol and shared Effect Schemas for engine/API communication
+- `@metamorph/shared` (`packages/shared-ts`) — Shared WebRTC signaling, DataChannel control, and domain Effect Schemas for API/web/engine communication
+
+### Local TURN Relay (`docker-compose.yml`)
+
+Start a local `coturn` TURN/STUN relay for end-to-end WebRTC testing with `docker compose up -d coturn` (uses `coturn/turnserver.dev.conf` with secret `metamorph-dev-turn-secret`).
 
 ### Python (`uv`)
 

@@ -1,46 +1,25 @@
-"""End-to-end WebSocket & HTTP asset tests for metamorph-engine (voice)."""
+"""End-to-end WebRTC & HTTP asset tests for metamorph-engine (voice)."""
 
 from __future__ import annotations
 
 import base64
-import json
 import time
 
+import numpy as np
 import pytest
-from _testing import StaticAssetTransport, mint_jwt
+from _testing import SAMPLE_OFFER_SDP, FakeWebRtcHub, StaticAssetTransport, mint_jwt
 from _voice_helpers import (
     build_voice_test_settings,
     create_mock_voice_app,
-    make_pcm16_chunk,
+    make_f32_chunk,
     make_wav_bytes,
 )
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 from metamorph_engine.main import create_app
-from metamorph_engine.server.protocol import (
-    AudioCodec,
-    FrameFlags,
-    Track,
-    VideoCodec,
-    pack_frame,
-    unpack_frame,
-)
 from metamorph_engine.session.assets import AssetLoader
-from metamorph_engine.voice.base import AudioSessionConfig
+from metamorph_engine.voice.base import AudioChunkIn, AudioSessionConfig
 from metamorph_engine.voice.mock import SimulatedVoicePipeline, SimulatedVoiceSession
-
-
-def _receive_binary_until(ws, *, count: int, timeout_s: float = 2.0):
-    frames = []
-    texts = []
-    deadline = time.monotonic() + timeout_s
-    while len(frames) < count and time.monotonic() < deadline:
-        msg = ws.receive()
-        if msg.get("bytes") is not None:
-            frames.append(unpack_frame(msg["bytes"]))
-        elif msg.get("text") is not None:
-            texts.append(json.loads(msg["text"]))
-    return frames, texts
 
 
 @pytest.mark.asyncio
@@ -58,18 +37,19 @@ async def test_voice_asset_loader_decodes_and_resamples() -> None:
     assert 4380 <= audio.shape[0] <= 4440
 
 
-def test_voice_pod_streams_and_hot_swaps_reference_audio(
+def test_voice_pod_streams_and_emits_speech_active_over_datachannel(
     jwks_signer: Ed25519PrivateKey,
 ) -> None:
-    settings = build_voice_test_settings()
+    settings = build_voice_test_settings(av_sync_enabled=False)
     app = create_mock_voice_app(settings)
     token = mint_jwt(jwks_signer, modalities=["voice"])
+    headers = {"Authorization": f"Bearer {token}"}
     ref_wav = make_wav_bytes(freq_hz=330.0, duration_s=0.3, sr=22050, amplitude=0.7)
 
     with TestClient(app) as client:
         upload_resp = client.post(
             "/session/config",
-            headers={"Authorization": f"Bearer {token}"},
+            headers=headers,
             json={"ref_audio_base64": base64.b64encode(ref_wav).decode("ascii")},
         )
         assert upload_resp.status_code == 200
@@ -77,121 +57,67 @@ def test_voice_pod_streams_and_hot_swaps_reference_audio(
         assert upload_resp.json()["assets"]["video_ready"] is False
 
         # Video config patch is forbidden on voice-only engine
-        bad_cfg = client.post(
-            "/session/config",
-            headers={"Authorization": f"Bearer {token}"},
-            json={"prompt": "knight"},
-        )
+        bad_cfg = client.post("/session/config", headers=headers, json={"prompt": "knight"})
         assert bad_cfg.status_code == 403
 
-        with client.websocket_connect("/ws/session") as ws:
-            ws.send_json({"type": "auth", "token": token})
-            assert ws.receive_json()["type"] == "auth_ok"
+        offer = client.post(
+            "/webrtc/offer",
+            headers=headers,
+            json={"sdp": SAMPLE_OFFER_SDP, "config": {"audio": {"enabled": True}}},
+        )
+        assert offer.status_code == 201
+        ans = offer.json()
+        assert ans["voice_active"] is True
+        assert ans["video_active"] is False
+        assert ans["audio_config"]["sample_rate"] == 48000
 
-            ws.send_json(
-                {
-                    "type": "start",
-                    "audio": {
-                        "enabled": True,
-                        "input_codec": "pcm_s16le",
-                        "output_codec": "pcm_s16le",
-                        "input_sample_rate": 22050,
-                        "output_sample_rate": 22050,
-                    },
-                }
-            )
-            started = ws.receive_json()
-            assert started["type"] == "started"
-            assert started["voice_active"] is True
-            assert started["video_active"] is False
+        peer = app.state.test_webrtc_hub.latest
 
-            # Send 320ms voiced PCM chunk
-            voiced = make_pcm16_chunk(freq_hz=440.0, duration_s=0.32, sr=22050, amplitude=0.6)
-            ws.send_bytes(
-                pack_frame(Track.AUDIO, AudioCodec.PCM_S16LE, seq=1, pts_us=200_000, payload=voiced)
-            )
-            frames, _ = _receive_binary_until(ws, count=1)
-            assert len(frames) == 1
-            hdr, payload = frames[0]
-            assert hdr.track == Track.AUDIO
-            assert hdr.flags & FrameFlags.SPEECH_ACTIVE
-            assert len(payload) == len(voiced)
+        # Inject voiced PCM chunk -> speech_active=True emitted on DataChannel + audio pushed
+        voiced = make_f32_chunk(freq_hz=440.0, duration_s=0.06, sr=22050, amplitude=0.6)
+        peer.inject_audio(AudioChunkIn(samples=voiced, sample_rate=22050, seq=1, pts_us=200_000))
 
-            # Send silent chunks past 0.5s hangover -> VAD marks SILENCE
-            silent = b"\x00\x00" * 7056
-            ws.send_bytes(
-                pack_frame(Track.AUDIO, AudioCodec.PCM_S16LE, seq=2, pts_us=900_000, payload=silent)
-            )
-            ws.send_bytes(
-                pack_frame(
-                    Track.AUDIO, AudioCodec.PCM_S16LE, seq=3, pts_us=1_220_000, payload=silent
-                )
-            )
-            ws.send_bytes(
-                pack_frame(
-                    Track.AUDIO, AudioCodec.PCM_S16LE, seq=4, pts_us=1_540_000, payload=silent
-                )
-            )
-            frames2, _ = _receive_binary_until(ws, count=3)
-            assert frames2[-1][0].flags & FrameFlags.SILENCE
+        deadline = time.monotonic() + 2.0
+        while (
+            not any(m == {"type": "speech_active", "active": True} for m in peer.control_out)
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.02)
+        assert any(m == {"type": "speech_active", "active": True} for m in peer.control_out)
+        assert len(peer.audio_out) >= 1
 
-            # Reject video frame on voice engine
-            ws.send_bytes(
-                pack_frame(
-                    Track.VIDEO,
-                    VideoCodec.H264_ANNEXB,
-                    seq=1,
-                    pts_us=10_000,
-                    payload=b"\x00\x00\x00\x01\x65",
-                )
-            )
-            vid_err = ws.receive_json()
-            assert vid_err["type"] == "error"
+        # Inject silent PCM chunk -> speech_active=False transition
+        silent = np.zeros(int(22050 * 0.06), dtype=np.float32)
+        peer.inject_audio(AudioChunkIn(samples=silent, sample_rate=22050, seq=2, pts_us=300_000))
+        deadline = time.monotonic() + 2.0
+        while (
+            not any(m == {"type": "speech_active", "active": False} for m in peer.control_out)
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.02)
+        assert any(m == {"type": "speech_active", "active": False} for m in peer.control_out)
 
-            # Odd-byte PCM payload emits protocol_error JSON without dropping WS session
-            ws.send_bytes(
-                pack_frame(
-                    Track.AUDIO,
-                    AudioCodec.PCM_S16LE,
-                    seq=5,
-                    pts_us=1_860_000,
-                    payload=b"\x01\x02\x03",
-                )
-            )
-            err = ws.receive_json()
-            assert err["type"] == "error"
-            assert err["code"] == "protocol_error"
+        # Hot-swap reference audio via HTTP while WebRTC stream is active
+        new_wav = make_wav_bytes(freq_hz=220.0, duration_s=0.3, sr=22050, amplitude=0.2)
+        swap_resp = client.post(
+            "/session/config",
+            headers=headers,
+            json={
+                "ref_audio_base64": base64.b64encode(new_wav).decode("ascii"),
+                "audio": {"passthrough": False},
+            },
+        )
+        assert swap_resp.status_code == 200
+        assert swap_resp.json()["hot_swapped"] is True
 
-            # Hot-swap reference audio via HTTP while WS stream is active
-            new_wav = make_wav_bytes(freq_hz=220.0, duration_s=0.3, sr=22050, amplitude=0.2)
-            b64_wav = base64.b64encode(new_wav).decode("ascii")
-            swap_resp = client.post(
-                "/session/config",
-                headers={"Authorization": f"Bearer {token}"},
-                json={"ref_audio_base64": b64_wav, "audio": {"passthrough": False}},
-            )
-            assert swap_resp.status_code == 200
-            assert swap_resp.json()["hot_swapped"] is True
+        status_resp = client.get("/session/status", headers=headers)
+        assert status_resp.status_code == 200
+        sync_data = status_resp.json()["sync"]
+        assert sync_data["video_latency_ms"] == 0.0
+        assert sync_data["audio_latency_ms"] >= 0.0
 
-            # Verify latency telemetry
-            status_resp = client.get(
-                "/session/status",
-                headers={"Authorization": f"Bearer {token}"},
-            )
-            assert status_resp.status_code == 200
-            sync_data = status_resp.json()["sync"]
-            assert set(sync_data.keys()) == {"video_latency_ms", "audio_latency_ms"}
-            assert sync_data["video_latency_ms"] == 0.0
-            assert sync_data["audio_latency_ms"] >= 0.0
-
-            ws.send_json({"type": "stop"})
-            stop_msg = None
-            for _ in range(10):
-                msg = ws.receive_json()
-                if msg["type"] == "stopped":
-                    stop_msg = msg
-                    break
-            assert stop_msg is not None
+        peer.inject_control({"type": "stop"})
+        assert any(m.get("type") == "stopped" for m in peer.control_out)
 
 
 def test_partial_voice_config_patches_preserve_earlier_overrides(
@@ -205,17 +131,20 @@ def test_partial_voice_config_patches_preserve_earlier_overrides(
             return super().create_session(config)
 
     settings = build_voice_test_settings()
+    hub = FakeWebRtcHub()
     app = create_app(
         settings,
         voice_pipeline_factory=lambda s: _CapturingVoicePipeline(s, simulate_latency=False),
+        webrtc_transport_factory=hub,
     )
     token = mint_jwt(jwks_signer, modalities=["voice"])
+    headers = {"Authorization": f"Bearer {token}"}
 
     with TestClient(app) as client:
         assert (
             client.post(
                 "/session/config",
-                headers={"Authorization": f"Bearer {token}"},
+                headers=headers,
                 json={"audio": {"diffusion_steps": 16, "vad_threshold": 0.6}},
             ).status_code
             == 200
@@ -223,28 +152,19 @@ def test_partial_voice_config_patches_preserve_earlier_overrides(
         assert (
             client.post(
                 "/session/config",
-                headers={"Authorization": f"Bearer {token}"},
+                headers=headers,
                 json={"audio": {"passthrough": True}},
             ).status_code
             == 200
         )
 
-        with client.websocket_connect("/ws/session") as ws:
-            ws.send_json({"type": "auth", "token": token})
-            assert ws.receive_json()["type"] == "auth_ok"
-            ws.send_json({"type": "start", "audio": {"enabled": True}})
-            started = ws.receive_json()
-            assert started["type"] == "started"
-            assert started["voice_active"] is True
-
-            # Verify passthrough=True from the 2nd patch takes effect cleanly on audio output
-            voiced = make_pcm16_chunk(freq_hz=440.0, duration_s=0.32, sr=22050, amplitude=0.6)
-            ws.send_bytes(
-                pack_frame(Track.AUDIO, AudioCodec.PCM_S16LE, seq=1, pts_us=100_000, payload=voiced)
-            )
-            frames, _ = _receive_binary_until(ws, count=1)
-            assert len(frames) == 1
-            assert frames[0][0].flags & FrameFlags.PASSTHROUGH
+        ans = client.post(
+            "/webrtc/offer",
+            headers=headers,
+            json={"sdp": SAMPLE_OFFER_SDP, "config": {"audio": {"enabled": True}}},
+        )
+        assert ans.status_code == 201
+        assert ans.json()["voice_active"] is True
 
     assert len(observed_configs) == 1
     assert observed_configs[0].diffusion_steps == 16
@@ -287,55 +207,43 @@ def test_voice_worker_survives_transient_error_and_degrades_after_repeated_failu
         def create_session(self, config):
             return _FlakyVoiceSession(self, config)
 
-    settings = build_voice_test_settings()
+    settings = build_voice_test_settings(av_sync_enabled=False)
+    hub = FakeWebRtcHub()
     app = create_app(
         settings,
         voice_pipeline_factory=lambda s: _FlakyVoicePipeline(s, simulate_latency=False),
+        webrtc_transport_factory=hub,
     )
     token = mint_jwt(jwks_signer, modalities=["voice"])
+    headers = {"Authorization": f"Bearer {token}"}
 
-    with TestClient(app) as client, client.websocket_connect("/ws/session") as ws:
-        ws.send_json({"type": "auth", "token": token})
-        assert ws.receive_json()["type"] == "auth_ok"
-        ws.send_json({"type": "start", "audio": {"enabled": True}})
-        assert ws.receive_json()["type"] == "started"
-
-        voiced = make_pcm16_chunk(freq_hz=440.0, duration_s=0.32, sr=22050, amplitude=0.6)
-
-        # Chunk 1 fails transiently -> error JSON emitted, session stays alive
-        ws.send_bytes(
-            pack_frame(Track.AUDIO, AudioCodec.PCM_S16LE, seq=1, pts_us=10_000, payload=voiced)
+    with TestClient(app) as client:
+        assert (
+            client.post(
+                "/webrtc/offer",
+                headers=headers,
+                json={"sdp": SAMPLE_OFFER_SDP, "config": {"audio": {"enabled": True}}},
+            ).status_code
+            == 201
         )
-        err = ws.receive_json()
-        assert err["type"] == "error"
-        assert "glitch-1" in err["message"]
+        peer = hub.latest
+        voiced = make_f32_chunk(freq_hz=440.0, duration_s=0.04, sr=22050, amplitude=0.6)
 
-        # Chunk 2 succeeds -> resets consecutive failure counter and emits audio frame
-        ws.send_bytes(
-            pack_frame(Track.AUDIO, AudioCodec.PCM_S16LE, seq=2, pts_us=330_000, payload=voiced)
-        )
-        frames, _ = _receive_binary_until(ws, count=1)
-        assert len(frames) == 1
-        assert frames[0][0].track == Track.AUDIO
-
-        # Chunks 3..7 (5 consecutive failures) trigger voice circuit-breaker degradation
-        for seq in range(3, 8):
-            ws.send_bytes(
-                pack_frame(
-                    Track.AUDIO,
-                    AudioCodec.PCM_S16LE,
-                    seq=seq,
-                    pts_us=seq * 320_000,
-                    payload=voiced,
-                )
+        for seq in range(1, 8):
+            peer.inject_audio(
+                AudioChunkIn(samples=voiced, sample_rate=22050, seq=seq, pts_us=seq * 40_000)
             )
-            e = ws.receive_json()
-            assert e["type"] == "error"
 
-        # Subsequent audio frame is rejected because voice modality has been disabled
-        ws.send_bytes(
-            pack_frame(Track.AUDIO, AudioCodec.PCM_S16LE, seq=8, pts_us=8 * 320_000, payload=voiced)
-        )
-        disabled_err = ws.receive_json()
-        assert disabled_err["type"] == "error"
-        assert "not active" in disabled_err["message"]
+        deadline = time.monotonic() + 2.0
+        while (
+            sum(1 for m in peer.control_out if m.get("type") == "error") < 6
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.02)
+
+        errors = [m for m in peer.control_out if m.get("type") == "error"]
+        assert len(errors) >= 6
+        assert any("glitch-1" in m["message"] for m in errors)
+        # Chunk 2 succeeded before circuit-breaker tripped
+        assert len(peer.audio_out) >= 1
+        assert app.state.session_manager.active_stream.voice_active is False

@@ -3,7 +3,11 @@ import {
   EngineReadyResponse,
   EngineSessionStatusResponse,
   EngineShutdownResponse,
+  WebRtcAnswerResponse,
+  WebRtcOkResponse,
   type SessionConfigPatch,
+  type WebRtcIceCandidateRequest,
+  type WebRtcOfferRequest,
 } from "@metamorph/shared";
 import { Context, type Duration, Effect, Layer, Option, Schema } from "effect";
 import { HttpClient, HttpClientRequest } from "effect/http";
@@ -34,12 +38,32 @@ export interface EngineClientShape {
     instanceId: string,
     token: string,
   ) => Effect.Effect<EngineShutdownResponse, EngineClientError>;
+  readonly webrtcOffer: (
+    baseUrl: string,
+    instanceId: string,
+    token: string,
+    body: WebRtcOfferRequest,
+  ) => Effect.Effect<WebRtcAnswerResponse, EngineClientError>;
+  readonly webrtcIce: (
+    baseUrl: string,
+    instanceId: string,
+    token: string,
+    body: WebRtcIceCandidateRequest,
+  ) => Effect.Effect<WebRtcOkResponse, EngineClientError>;
+  readonly webrtcClose: (
+    baseUrl: string,
+    instanceId: string,
+    token: string,
+    peerId: string,
+  ) => Effect.Effect<WebRtcOkResponse, EngineClientError>;
 }
 
 const decodeReady = Schema.decodeUnknownEffect(EngineReadyResponse);
 const decodeStatus = Schema.decodeUnknownEffect(EngineSessionStatusResponse);
 const decodeConfigUpdate = Schema.decodeUnknownEffect(EngineConfigUpdateResponse);
 const decodeShutdown = Schema.decodeUnknownEffect(EngineShutdownResponse);
+const decodeWebRtcAnswer = Schema.decodeUnknownEffect(WebRtcAnswerResponse);
+const decodeWebRtcOk = Schema.decodeUnknownEffect(WebRtcOkResponse);
 
 const formatSchemaError = (cause: Schema.SchemaError): string => cause.issue.toString();
 
@@ -206,11 +230,58 @@ export class EngineClient extends Context.Service<EngineClient, EngineClientShap
         return yield* decodeJsonResponse(instanceId, "/session/shutdown", decodeShutdown)(resp);
       });
 
+      const webrtcOffer: EngineClientShape["webrtcOffer"] = Effect.fn("EngineClient.webrtcOffer")(
+        function* (baseUrl: string, instanceId: string, token: string, body: WebRtcOfferRequest) {
+          const clean = baseUrl.replace(/\/+$/, "");
+          const req = HttpClientRequest.post(`${clean}/webrtc/offer`).pipe(
+            HttpClientRequest.bearerToken(token),
+            HttpClientRequest.acceptJson,
+            HttpClientRequest.bodyJsonUnsafe(body),
+          );
+          const resp = yield* execute(instanceId, "/webrtc/offer", req, "30 seconds");
+          return yield* decodeJsonResponse(instanceId, "/webrtc/offer", decodeWebRtcAnswer)(resp);
+        },
+      );
+
+      const webrtcIce: EngineClientShape["webrtcIce"] = Effect.fn("EngineClient.webrtcIce")(
+        function* (
+          baseUrl: string,
+          instanceId: string,
+          token: string,
+          body: WebRtcIceCandidateRequest,
+        ) {
+          const clean = baseUrl.replace(/\/+$/, "");
+          const req = HttpClientRequest.post(`${clean}/webrtc/ice`).pipe(
+            HttpClientRequest.bearerToken(token),
+            HttpClientRequest.acceptJson,
+            HttpClientRequest.bodyJsonUnsafe(body),
+          );
+          const resp = yield* execute(instanceId, "/webrtc/ice", req, "10 seconds");
+          return yield* decodeJsonResponse(instanceId, "/webrtc/ice", decodeWebRtcOk)(resp);
+        },
+      );
+
+      const webrtcClose: EngineClientShape["webrtcClose"] = Effect.fn("EngineClient.webrtcClose")(
+        function* (baseUrl: string, instanceId: string, token: string, peerId: string) {
+          const clean = baseUrl.replace(/\/+$/, "");
+          const path = `/webrtc/sessions/${encodeURIComponent(peerId)}`;
+          const req = HttpClientRequest.delete(`${clean}${path}`).pipe(
+            HttpClientRequest.bearerToken(token),
+            HttpClientRequest.acceptJson,
+          );
+          const resp = yield* execute(instanceId, path, req, "10 seconds");
+          return yield* decodeJsonResponse(instanceId, path, decodeWebRtcOk)(resp);
+        },
+      );
+
       return EngineClient.of({
         ready,
         getStatus,
         updateConfig,
         shutdown,
+        webrtcOffer,
+        webrtcIce,
+        webrtcClose,
       });
     }),
   );

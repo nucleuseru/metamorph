@@ -17,7 +17,6 @@ from metamorph_engine.voice.base import (
     VoiceSession,
 )
 from metamorph_engine.voice.dsp import (
-    encode_pcm_bytes,
     resample_audio_hq,
     soft_limit_audio,
 )
@@ -64,8 +63,7 @@ class SimulatedVoiceSession(VoiceSession):
         self._out_seq += 1
         return [
             AudioChunkOut(
-                payload=encode_pcm_bytes(out_samples, self._config.output_codec),
-                codec=self._config.output_codec,
+                samples=np.clip(out_samples, -1.0, 1.0).astype(np.float32, copy=False),
                 sample_rate=self._config.output_sample_rate,
                 seq=self._out_seq,
                 pts_us=chunk.pts_us,

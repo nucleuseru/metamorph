@@ -114,6 +114,14 @@ describe("Metamorph Infra", () => {
         }),
       }),
     });
+    computeTemplate.hasResourceProperties("AWS::EC2::SecurityGroup", {
+      SecurityGroupIngress: Match.arrayWith([
+        Match.objectLike({ IpProtocol: "udp", FromPort: 3478, ToPort: 3478 }),
+        Match.objectLike({ IpProtocol: "tcp", FromPort: 3478, ToPort: 3478 }),
+        Match.objectLike({ IpProtocol: "udp", FromPort: 49152, ToPort: 50152 }),
+      ]),
+    });
+    computeTemplate.hasOutput("CoturnUrl", {});
   });
 
   test("Production stage enables RDS deletion protection and alarms", () => {

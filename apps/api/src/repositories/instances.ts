@@ -35,7 +35,6 @@ export const toEngineInstanceRecord = (
   gpuType: row.gpuType,
   image: row.image,
   httpUrl: row.httpUrl,
-  wsUrl: row.wsUrl,
   tlsSupported: row.tlsSupported,
   webhookSecret: row.webhookSecret,
   hourlyRateUsd: row.hourlyRateUsd,
@@ -103,7 +102,6 @@ export const DrizzleInstanceStoreLayer = Layer.effect(
             gpuType: input.gpuType,
             image: input.image,
             httpUrl: input.httpUrl,
-            wsUrl: input.wsUrl,
             tlsSupported: input.tlsSupported,
             webhookSecret: input.webhookSecret,
             hourlyRateUsd: input.hourlyRateUsd,
@@ -167,7 +165,6 @@ export const DrizzleInstanceStoreLayer = Layer.effect(
           .set({
             ...(patch.status !== undefined ? { status: patch.status } : {}),
             ...(patch.httpUrl !== undefined ? { httpUrl: patch.httpUrl } : {}),
-            ...(patch.wsUrl !== undefined ? { wsUrl: patch.wsUrl } : {}),
             ...(patch.tlsSupported !== undefined ? { tlsSupported: patch.tlsSupported } : {}),
             ...(patch.failureReason !== undefined ? { failureReason: patch.failureReason } : {}),
             ...(patch.readyAt !== undefined ? { readyAt: patch.readyAt } : {}),

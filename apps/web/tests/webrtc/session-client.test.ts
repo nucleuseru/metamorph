@@ -1,0 +1,526 @@
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+
+import type { WebRtcAnswerResponse, WebRtcIceCandidateRequest } from "@metamorph/shared";
+
+import type { SessionDetail } from "../../src/lib/api-client.ts";
+import {
+  RealtimeSessionClient,
+  type EngineStreamPhase,
+} from "../../src/lib/media/session-engine-client.ts";
+
+class FakeTrack {
+  readonly kind: "video" | "audio";
+  readonly id: string;
+  enabled = true;
+  readyState: "live" | "ended" = "live";
+  stopped = false;
+
+  constructor(kind: "video" | "audio", id: string) {
+    this.kind = kind;
+    this.id = id;
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.readyState = "ended";
+  }
+}
+
+class FakeMediaStream {
+  private tracks: FakeTrack[];
+
+  constructor(tracks: FakeTrack[] = []) {
+    this.tracks = [...tracks];
+  }
+
+  getTracks(): FakeTrack[] {
+    return [...this.tracks];
+  }
+
+  getVideoTracks(): FakeTrack[] {
+    return this.tracks.filter((t) => t.kind === "video");
+  }
+
+  getAudioTracks(): FakeTrack[] {
+    return this.tracks.filter((t) => t.kind === "audio");
+  }
+
+  addTrack(track: FakeTrack): void {
+    this.tracks.push(track);
+  }
+
+  removeTrack(track: FakeTrack): void {
+    this.tracks = this.tracks.filter((t) => t !== track);
+  }
+}
+
+class FakeDataChannel {
+  readonly label: string;
+  readyState: RTCDataChannelState = "connecting";
+  private readonly openListeners: Array<() => void> = [];
+  private readonly messageListeners: Array<(ev: { data: unknown }) => void> = [];
+  readonly sent: Array<Record<string, unknown>> = [];
+  closed = false;
+
+  constructor(label: string) {
+    this.label = label;
+  }
+
+  addEventListener(type: string, listener: (...args: never[]) => void): void {
+    if (type === "open") {
+      this.openListeners.push(listener as () => void);
+    } else if (type === "message") {
+      this.messageListeners.push(listener as (ev: { data: unknown }) => void);
+    }
+  }
+
+  send(data: string): void {
+    this.sent.push(JSON.parse(data) as Record<string, unknown>);
+  }
+
+  close(): void {
+    this.closed = true;
+    this.readyState = "closed";
+  }
+
+  simulateOpen(): void {
+    this.readyState = "open";
+    for (const fn of this.openListeners) fn();
+  }
+
+  simulateMessage(payload: Record<string, unknown>): void {
+    const ev = { data: JSON.stringify(payload) };
+    for (const fn of this.messageListeners) fn(ev);
+  }
+}
+
+class FakeSender {
+  track: FakeTrack | null;
+  readonly replacedTracks: Array<FakeTrack | null> = [];
+  params: RTCRtpSendParameters = {
+    transactionId: "tx-1",
+    codecs: [],
+    headerExtensions: [],
+    rtcp: {},
+    encodings: [{}],
+  };
+
+  constructor(track: FakeTrack) {
+    this.track = track;
+  }
+
+  getParameters(): RTCRtpSendParameters {
+    return this.params;
+  }
+
+  async setParameters(next: RTCRtpSendParameters): Promise<void> {
+    this.params = next;
+  }
+
+  async replaceTrack(next: FakeTrack | null): Promise<void> {
+    this.track = next;
+    this.replacedTracks.push(next);
+  }
+}
+
+class FakePeerConnection {
+  readonly config: RTCConfiguration;
+  readonly senders: FakeSender[] = [];
+  readonly dataChannels: FakeDataChannel[] = [];
+  localDescription: RTCSessionDescriptionInit | null = null;
+  remoteDescription: RTCSessionDescriptionInit | null = null;
+  connectionState: RTCPeerConnectionState = "new";
+  iceConnectionState: RTCIceConnectionState = "new";
+  closed = false;
+
+  ontrack: ((ev: { track: FakeTrack }) => void) | null = null;
+  onicecandidate: ((ev: { candidate: RTCIceCandidateInit | null }) => void) | null = null;
+  onconnectionstatechange: (() => void) | null = null;
+  oniceconnectionstatechange: (() => void) | null = null;
+
+  constructor(config: RTCConfiguration) {
+    this.config = config;
+  }
+
+  addTransceiver(track: FakeTrack): { sender: FakeSender; setCodecPreferences: () => void } {
+    const sender = new FakeSender(track);
+    this.senders.push(sender);
+    return {
+      sender,
+      setCodecPreferences: () => {},
+    };
+  }
+
+  createDataChannel(label: string): FakeDataChannel {
+    const dc = new FakeDataChannel(label);
+    this.dataChannels.push(dc);
+    return dc;
+  }
+
+  async createOffer(): Promise<RTCSessionDescriptionInit> {
+    return {
+      type: "offer",
+      sdp: "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\n",
+    };
+  }
+
+  async setLocalDescription(desc: RTCSessionDescriptionInit): Promise<void> {
+    this.localDescription = desc;
+  }
+
+  async setRemoteDescription(desc: RTCSessionDescriptionInit): Promise<void> {
+    this.remoteDescription = desc;
+  }
+
+  close(): void {
+    this.closed = true;
+    this.connectionState = "closed";
+  }
+
+  emitIceCandidate(candidate: string, sdpMLineIndex = 0, sdpMid = "0"): void {
+    this.onicecandidate?.({
+      candidate: { candidate, sdpMLineIndex, sdpMid },
+    });
+  }
+
+  emitConnectionState(state: RTCPeerConnectionState): void {
+    this.connectionState = state;
+    this.onconnectionstatechange?.();
+  }
+
+  emitRemoteTrack(kind: "video" | "audio", id: string): FakeTrack {
+    const track = new FakeTrack(kind, id);
+    this.ontrack?.({ track });
+    return track;
+  }
+}
+
+function makeSession(modalities: Array<"voice" | "video"> = ["voice", "video"]): SessionDetail {
+  const future = new Date(Date.now() + 3600_000).toISOString();
+  return {
+    id: "sess-webrtc-1",
+    userId: "user-1",
+    personaId: null,
+    status: "ready",
+    modalities,
+    quality: "standard",
+    provider: "local",
+    gpuType: "local-cpu-sim",
+    image: "metamorph-engine:full",
+    hourlyRateUsd: 0,
+    idleTimeoutS: 120,
+    disconnectTimeoutS: 30,
+    maxDurationS: 7200,
+    failureReason: null,
+    activeSeconds: 0,
+    estimatedCostUsd: 0,
+    readyAt: new Date().toISOString(),
+    connectedAt: null,
+    disconnectedAt: null,
+    endedAt: null,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    connection: {
+      mode: "webrtc",
+      signalingUrl: "http://localhost:3001/sessions/sess-webrtc-1/webrtc",
+      httpUrl: "http://127.0.0.1:8000",
+      iceServers: [
+        { urls: ["stun:203.0.113.10:3478"] },
+        {
+          urls: ["turn:203.0.113.10:3478?transport=udp"],
+          username: "9999999999:sess-webrtc-1:client",
+          credential: "cred-1",
+        },
+      ],
+      iceServersExpiresAt: future,
+      token: "jwt-1",
+      tokenExpiresAt: future,
+    },
+    initialConfig: {
+      prompt: "cyberpunk jacket",
+      refImageUrl: "https://cdn.example.com/ref.jpg",
+      refAudioUrl: "https://cdn.example.com/ref.wav",
+      video: { fps: 24 },
+      audio: { diffusion_steps: 10 },
+    },
+  };
+}
+
+describe("RealtimeSessionClient (native WebRTC + DataChannel)", () => {
+  test("buffers early ICE candidates, negotiates SDP, attaches remote tracks, and supports replaceTrack", async () => {
+    const peers: FakePeerConnection[] = [];
+    const sentIce: WebRtcIceCandidateRequest[] = [];
+    const closedPeers: Array<{ peerId: string; keepalive?: boolean }> = [];
+    const phases: EngineStreamPhase[] = [];
+    const speechEvents: boolean[] = [];
+    let droppedCount = 0;
+
+    let offerResolve!: (val: WebRtcAnswerResponse) => void;
+    const offerPromise = new Promise<WebRtcAnswerResponse>((r) => {
+      offerResolve = r;
+    });
+
+    const remoteVideoEl = {
+      muted: false,
+      srcObject: null as unknown,
+      play: async () => {},
+    } as unknown as HTMLVideoElement;
+
+    const fakeAudioEl = {
+      autoplay: false,
+      muted: false,
+      srcObject: null as unknown,
+      sinkId: "",
+      play: async () => {},
+      setSinkId: async (id: string) => {
+        fakeAudioEl.sinkId = id;
+      },
+    };
+
+    const previewTrack = new FakeTrack("video", "preview-cam-1");
+    const localVideoEl = {
+      srcObject: new FakeMediaStream([previewTrack]),
+    } as unknown as HTMLVideoElement;
+
+    let camCounter = 1;
+    let micCounter = 0;
+
+    const client = new RealtimeSessionClient(
+      makeSession(["voice", "video"]),
+      {
+        onPhaseChange: (p) => phases.push(p),
+        onSpeechActive: (a) => speechEvents.push(a),
+        onDroppedFrame: () => {
+          droppedCount += 1;
+        },
+      },
+      {
+        createPeerConnection: (cfg) => {
+          const pc = new FakePeerConnection(cfg);
+          peers.push(pc);
+          return pc as unknown as RTCPeerConnection;
+        },
+        createMediaStream: (tracks) =>
+          new FakeMediaStream((tracks as unknown as FakeTrack[]) ?? []) as unknown as MediaStream,
+        getUserMedia: async (constraints) => {
+          if (constraints.video) {
+            camCounter += 1;
+            return new FakeMediaStream([
+              new FakeTrack("video", `cam-${camCounter}`),
+            ]) as unknown as MediaStream;
+          }
+          micCounter += 1;
+          return new FakeMediaStream([
+            new FakeTrack("audio", `mic-${micCounter}`),
+          ]) as unknown as MediaStream;
+        },
+        createAudioElement: () => fakeAudioEl as unknown as HTMLAudioElement,
+        createAudioContext: () => null,
+        sendOffer: async () => offerPromise,
+        sendIce: async (_id, body) => {
+          sentIce.push(body);
+          return { ok: true };
+        },
+        closePeer: async (_id, peerId, opts) => {
+          closedPeers.push({ peerId, keepalive: opts?.keepalive });
+          return { ok: true };
+        },
+      },
+    );
+
+    const connectTask = client.connect({
+      localVideoEl,
+      remoteVideoEl,
+      monitorMuted: true,
+      speakerDeviceId: "spk-1",
+    });
+
+    // Wait a tick for offer creation & early ICE before /webrtc/offer resolves
+    await new Promise((r) => setTimeout(r, 10));
+    const pc = peers[0]!;
+    assert.ok(pc);
+    assert.equal(pc.config.iceServers?.length, 2);
+    assert.equal(pc.dataChannels[0]?.label, "control");
+
+    // Trickle an early ICE candidate BEFORE peer_id exists -> buffered!
+    pc.emitIceCandidate("candidate:1 1 UDP 2122252543 127.0.0.1 5555 typ host", 0, "0");
+    assert.equal(sentIce.length, 0);
+
+    // Resolve server SDP answer -> flushes buffered ICE
+    offerResolve({
+      peer_id: "peer-100",
+      sdp: "v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n",
+      type: "answer",
+      voice_active: true,
+      video_active: true,
+      video_config: null,
+      audio_config: null,
+      assets: {
+        has_prompt: true,
+        has_ref_image: true,
+        has_ref_audio: true,
+        voice_ready: true,
+        video_ready: true,
+      },
+    });
+    await connectTask;
+
+    assert.equal(sentIce.length, 1);
+    assert.equal(sentIce[0]?.peer_id, "peer-100");
+    assert.equal(pc.remoteDescription?.type, "answer");
+
+    // Simulate DataChannel open + server messages
+    const dc = pc.dataChannels[0]!;
+    dc.simulateOpen();
+    dc.simulateMessage({
+      type: "ready",
+      peer_id: "peer-100",
+      user_id: "user-1",
+      instance_id: "sess-webrtc-1",
+      authorized_modalities: ["voice", "video"],
+      enabled_modalities: ["voice", "video"],
+      assets: {
+        has_prompt: true,
+        has_ref_image: true,
+        has_ref_audio: true,
+        voice_ready: true,
+        video_ready: true,
+      },
+    });
+    assert.equal(phases.at(-1), "streaming");
+
+    dc.simulateMessage({ type: "speech_active", active: true });
+    dc.simulateMessage({ type: "dropped", track: 1, seq: 9, reason: "overloaded" });
+    assert.deepEqual(speechEvents, [true]);
+    assert.equal(droppedCount, 1);
+
+    // Toggle mic mute & cam pause -> disables track and emits track_state over DataChannel
+    client.setMicMuted(true);
+    client.setCamPaused(true);
+    const trackStateMsgs = dc.sent.filter((m) => m.type === "track_state");
+    assert.equal(trackStateMsgs.length, 2);
+    assert.equal(trackStateMsgs[0]?.audio_muted, true);
+    assert.equal(trackStateMsgs[1]?.video_paused, true);
+
+    // Remote tracks attach to <video>, managed <audio> (Chromium fix), and getOutputStream()
+    pc.emitRemoteTrack("video", "rem-v1");
+    pc.emitRemoteTrack("audio", "rem-a1");
+    assert.ok(remoteVideoEl.srcObject);
+    assert.equal(remoteVideoEl.muted, true);
+    assert.equal(fakeAudioEl.muted, true);
+    assert.equal(fakeAudioEl.sinkId, "spk-1");
+    assert.equal(client.getOutputStream()?.getTracks().length, 2);
+
+    client.setMonitorMuted(false);
+    assert.equal(fakeAudioEl.muted, false);
+    await client.setSpeakerDevice("spk-2");
+    assert.equal(fakeAudioEl.sinkId, "spk-2");
+
+    // Live camera and microphone switching via replaceTrack (zero renegotiation)
+    const videoSender = pc.senders.find((s) => s.track?.kind === "video")!;
+    const audioSender = pc.senders.find((s) => s.track?.kind === "audio")!;
+    await client.setCameraDevice("cam-dev-2");
+    await client.setMicDevice("mic-dev-2");
+    assert.equal(videoSender.replacedTracks.length, 1);
+    assert.equal(videoSender.track?.id, "cam-2");
+    assert.equal(audioSender.replacedTracks.length, 1);
+    assert.equal(audioSender.track?.id, "mic-2");
+
+    // Stop tears down peer cleanly and keeps preview track alive (not owned)
+    client.stop({ keepalive: true });
+    assert.equal(pc.closed, true);
+    assert.equal(previewTrack.stopped, false);
+    assert.deepEqual(closedPeers.at(-1), { peerId: "peer-100", keepalive: true });
+    assert.equal(
+      dc.sent.some((m) => m.type === "stop"),
+      true,
+    );
+  });
+
+  test("reconnects with refreshed ICE servers when ICE fails after initial connect", async () => {
+    const peers: FakePeerConnection[] = [];
+    let refreshCount = 0;
+    const phases: EngineStreamPhase[] = [];
+    const scheduledCallbacks: Array<() => void> = [];
+
+    const client = new RealtimeSessionClient(
+      makeSession(["voice"]),
+      {
+        onPhaseChange: (p) => phases.push(p),
+      },
+      {
+        createPeerConnection: (cfg) => {
+          const pc = new FakePeerConnection(cfg);
+          peers.push(pc);
+          return pc as unknown as RTCPeerConnection;
+        },
+        createMediaStream: (tracks) =>
+          new FakeMediaStream((tracks as unknown as FakeTrack[]) ?? []) as unknown as MediaStream,
+        getUserMedia: async () =>
+          new FakeMediaStream([new FakeTrack("audio", "mic-1")]) as unknown as MediaStream,
+        createAudioElement: () => null,
+        createAudioContext: () => null,
+        refreshIceServers: async () => {
+          refreshCount += 1;
+          return {
+            iceServers: [
+              {
+                urls: ["turn:203.0.113.10:3478?transport=udp"],
+                username: `fresh-${refreshCount}:sess-webrtc-1:client`,
+                credential: "fresh-cred",
+              },
+            ],
+            expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+          };
+        },
+        sendOffer: async () => ({
+          peer_id: `peer-${peers.length}`,
+          sdp: "v=0\r\n",
+          type: "answer",
+          voice_active: true,
+          video_active: false,
+          video_config: null,
+          audio_config: null,
+          assets: {
+            has_prompt: false,
+            has_ref_image: false,
+            has_ref_audio: true,
+            voice_ready: true,
+            video_ready: false,
+          },
+        }),
+        sendIce: async () => ({ ok: true }),
+        closePeer: async () => ({ ok: true }),
+        setTimeoutFn: (fn, ms) => {
+          if (ms === 1_000) {
+            scheduledCallbacks.push(fn);
+          }
+          return 1 as unknown as ReturnType<typeof setTimeout>;
+        },
+        clearTimeoutFn: () => {},
+        setIntervalFn: () => 1 as unknown as ReturnType<typeof setTimeout>,
+        clearIntervalFn: () => {},
+      },
+    );
+
+    await client.connect({});
+    const firstPc = peers[0]!;
+    firstPc.emitConnectionState("connected");
+    assert.equal(phases.at(-1), "streaming");
+
+    // Simulate ICE failure -> triggers reconnecting backoff & fresh ICE servers
+    firstPc.emitConnectionState("failed");
+    assert.equal(phases.at(-1), "reconnecting");
+    assert.equal(scheduledCallbacks.length, 1);
+
+    scheduledCallbacks[0]!();
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(refreshCount, 1);
+    assert.equal(peers.length, 2);
+    assert.equal(peers[1]?.config.iceServers?.[0]?.username, "fresh-1:sess-webrtc-1:client");
+
+    client.stop();
+  });
+});

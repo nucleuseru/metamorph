@@ -1,6 +1,7 @@
 import {
   AudioStartConfig,
   EngineConfigUpdateResponse,
+  IceServerConfig,
   Modality,
   OrchestratedSessionStatus,
   ProviderName,
@@ -10,6 +11,9 @@ import {
   SessionEvent,
   VideoOrientation,
   VideoStartConfig,
+  WebRtcAnswerResponse,
+  WebRtcIceCandidateRequest,
+  WebRtcOkResponse,
 } from "@metamorph/shared";
 import { Schema } from "effect";
 import { HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api";
@@ -43,10 +47,10 @@ const CreateSessionRequest = Schema.Struct({
 
 const SessionConnectionInfo = Schema.Struct({
   mode: SessionConnectionMode,
-  wsUrl: Schema.String,
-  relayWsUrl: Schema.String,
+  signalingUrl: Schema.String,
   httpUrl: Schema.NullOr(Schema.String),
-  tlsSupported: Schema.Boolean,
+  iceServers: Schema.Array(IceServerConfig),
+  iceServersExpiresAt: Schema.NullOr(Schema.String),
   token: Schema.NullOr(Schema.String),
   tokenExpiresAt: Schema.NullOr(Schema.String),
 });
@@ -103,7 +107,7 @@ const SessionTokenResponse = Schema.Struct({
   modalities: Schema.Array(Modality),
 });
 
-const HotSwapConfigRequest = Schema.Struct({
+export const HotSwapConfigRequest = Schema.Struct({
   personaId: Schema.optionalKey(Schema.String),
   prompt: Schema.optionalKey(Schema.NullOr(Schema.String)),
   refImageAssetId: Schema.optionalKey(Schema.String),
@@ -115,6 +119,18 @@ const HotSwapConfigRequest = Schema.Struct({
   refAudioBase64: Schema.optionalKey(Schema.NullOr(Schema.String)),
   video: Schema.optionalKey(Schema.NullOr(VideoStartConfig)),
   audio: Schema.optionalKey(Schema.NullOr(AudioStartConfig)),
+});
+export type HotSwapConfigRequest = typeof HotSwapConfigRequest.Type;
+
+const SessionWebRtcOfferRequest = Schema.Struct({
+  sdp: Schema.String,
+  type: Schema.optionalKey(Schema.Literal("offer")),
+  config: Schema.optionalKey(HotSwapConfigRequest),
+});
+
+const SessionIceServersResponse = Schema.Struct({
+  iceServers: Schema.Array(IceServerConfig),
+  expiresAt: Schema.String,
 });
 
 export class SessionsGroup extends HttpApiGroup.make("sessions")
@@ -184,6 +200,36 @@ export class SessionsGroup extends HttpApiGroup.make("sessions")
         keepAlive: "15 seconds",
       }),
       error: NotFound,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("webrtcOffer", "/:id/webrtc/offer", {
+      params: { id: Schema.String },
+      payload: SessionWebRtcOfferRequest,
+      success: WebRtcAnswerResponse.pipe(HttpApiSchema.status(201)),
+      error: [BadRequest, Forbidden, NotFound, Conflict, UnprocessableEntity, BadGateway],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("webrtcIce", "/:id/webrtc/ice", {
+      params: { id: Schema.String },
+      payload: WebRtcIceCandidateRequest,
+      success: WebRtcOkResponse,
+      error: [BadRequest, Forbidden, NotFound, Conflict, UnprocessableEntity, BadGateway],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.delete("webrtcClose", "/:id/webrtc/:peerId", {
+      params: { id: Schema.String, peerId: Schema.String },
+      success: WebRtcOkResponse,
+      error: [Forbidden, NotFound, Conflict, UnprocessableEntity, BadGateway],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("webrtcIceServers", "/:id/webrtc/ice-servers", {
+      params: { id: Schema.String },
+      success: SessionIceServersResponse,
+      error: [NotFound, Conflict],
     }),
   )
   .prefix("/sessions")

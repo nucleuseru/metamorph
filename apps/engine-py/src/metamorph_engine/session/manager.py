@@ -22,7 +22,6 @@ from metamorph_engine.server.protocol import (
     SessionConfigPatch,
     SyncTelemetry,
     VideoStartConfig,
-    audio_codec_from_name,
 )
 from metamorph_engine.session.assets import AssetError, AssetLoader
 from metamorph_engine.session.stream import (
@@ -33,6 +32,7 @@ from metamorph_engine.session.stream import (
 from metamorph_engine.session.telemetry import zero_sync_telemetry
 from metamorph_engine.video.base import VideoPipeline, VideoSessionConfig
 from metamorph_engine.voice.base import AudioSessionConfig, VoicePipeline
+from metamorph_engine.webrtc.av_sync import AUDIO_PUSH_CB, VIDEO_PUSH_CB
 
 logger = logging.getLogger("metamorph_engine.session.manager")
 
@@ -254,10 +254,6 @@ class EngineSessionManager:
         if override is not None:
             merged.update(self._extract_patch_updates(override))
         if merged:
-            if "input_codec" in merged:
-                merged["input_codec"] = audio_codec_from_name(merged["input_codec"])
-            if "output_codec" in merged:
-                merged["output_codec"] = audio_codec_from_name(merged["output_codec"])
             base = replace(base, **merged)
         return base
 
@@ -415,8 +411,9 @@ class EngineSessionManager:
         *,
         patch: SessionConfigPatch,
         authorized_modalities: tuple[Modality, ...],
-        send_bytes_cb: Callable[[bytes], Awaitable[None]],
-        send_json_cb: Callable[[dict[str, Any]], Awaitable[None]],
+        on_video_out: VIDEO_PUSH_CB | None = None,
+        on_audio_out: AUDIO_PUSH_CB | None = None,
+        send_control_cb: Callable[[dict[str, Any]], Awaitable[None]],
         session_id: str | None = None,
     ) -> EngineStreamSession:
         """Start or restart the single active multiplexed voice/video stream session."""
@@ -453,8 +450,9 @@ class EngineSessionManager:
                 voice_config=self._build_audio_config(patch.audio) if want_voice else None,
                 video_config=self._build_video_config(patch.video) if want_video else None,
                 ref_image=self._staged_ref_image if want_video else None,
-                send_bytes_cb=send_bytes_cb,
-                send_json_cb=send_json_cb,
+                on_video_out=on_video_out,
+                on_audio_out=on_audio_out,
+                send_control_cb=send_control_cb,
             )
             await stream.start()
             self._active_stream = stream

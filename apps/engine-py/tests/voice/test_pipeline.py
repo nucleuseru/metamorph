@@ -7,35 +7,11 @@ import sys
 
 import numpy as np
 import pytest
-from metamorph_engine.server.protocol import AudioCodec, ProtocolError
 from metamorph_engine.voice.dsp import (
-    decode_pcm_bytes,
-    encode_pcm_bytes,
     prepare_reference_audio,
     soft_limit_audio,
 )
 from metamorph_engine.voice.seedvc import _ensure_dac_importable, _ensure_librosa_importable
-
-
-def test_decode_and_encode_pcm_roundtrip_and_sanitization() -> None:
-    raw = np.array([-2.0, -0.5, 0.0, 0.5, 2.0], dtype=np.float32)
-
-    s16_bytes = encode_pcm_bytes(raw, AudioCodec.PCM_S16LE)
-    decoded_s16 = decode_pcm_bytes(s16_bytes, AudioCodec.PCM_S16LE)
-    np.testing.assert_allclose(decoded_s16, np.array([-1.0, -0.5, 0.0, 0.5, 1.0]), atol=1e-4)
-
-    f32_bytes = encode_pcm_bytes(raw, AudioCodec.PCM_F32LE)
-    decoded_f32 = decode_pcm_bytes(f32_bytes, AudioCodec.PCM_F32LE)
-    np.testing.assert_allclose(decoded_f32, np.array([-1.0, -0.5, 0.0, 0.5, 1.0]), atol=1e-6)
-
-    dirty_f32 = np.array([np.nan, np.inf, -np.inf, 0.25], dtype="<f4").tobytes()
-    sanitized = decode_pcm_bytes(dirty_f32, AudioCodec.PCM_F32LE)
-    np.testing.assert_allclose(sanitized, np.array([0.0, 1.0, -1.0, 0.25], dtype=np.float32))
-
-    with pytest.raises(ProtocolError, match="PCM_F32LE"):
-        decode_pcm_bytes(b"\x00\x01\x02", AudioCodec.PCM_F32LE)
-    with pytest.raises(ProtocolError, match="PCM_S16LE"):
-        decode_pcm_bytes(b"\x00", AudioCodec.PCM_S16LE)
 
 
 def test_soft_limit_audio_transparent_below_threshold_and_bounds_peaks() -> None:
@@ -94,7 +70,6 @@ def test_seedvc_librosa_mel_shim_produces_slaney_filterbank(
     assert mel_8k.dtype == np.float32
     assert np.all(mel_8k >= 0.0)
     assert np.all(mel_8k.sum(axis=1) > 0.0)
-    # Bins strictly above fmax=8000 Hz (bin index > 8000 / (22050 / 1024) ~= 371.5) must be zero
     assert np.all(mel_8k[:, 380:] == 0.0)
 
     mel_nyq = librosa_filters.mel(sr=22050, n_fft=1024, n_mels=80, fmin=0, fmax=None)

@@ -30,14 +30,12 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
           gpuType: "RTX 5090",
           hourlyRateUsd: 1.5,
           httpUrl: "http://engine.local:8000",
-          wsUrl: "ws://engine.local:8000/ws/session",
           tlsSupported: true,
         }),
       getStatus: () =>
         Effect.succeed({
           status: "running",
           httpUrl: "http://engine.local:8000",
-          wsUrl: "ws://engine.local:8000/ws/session",
           tlsSupported: true,
         }),
       terminate: (id) =>
@@ -215,14 +213,12 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
           gpuType: "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
           hourlyRateUsd: 2.79,
           httpUrl: "https://inst-8000.proxy.example.com",
-          wsUrl: "wss://inst-8000.proxy.example.com/ws/session",
           tlsSupported: true,
         }),
       getStatus: () =>
         Effect.succeed({
           status: "running",
           httpUrl: "https://inst-8000.proxy.example.com",
-          wsUrl: "wss://inst-8000.proxy.example.com/ws/session",
           tlsSupported: true,
         }),
       terminate: (id) =>
@@ -310,8 +306,7 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
     const provider: GpuProvider = {
       name: "vastai",
       provision: () => Effect.die("unused"),
-      getStatus: () =>
-        Effect.succeed({ status: "running", httpUrl: null, wsUrl: null, tlsSupported: true }),
+      getStatus: () => Effect.succeed({ status: "running", httpUrl: null, tlsSupported: true }),
       terminate: (id) =>
         Effect.sync(() => {
           terminated.push(id);
@@ -364,14 +359,12 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
           gpuType: "NVIDIA L4",
           hourlyRateUsd: 0.44,
           httpUrl: "https://inst-fast-8000.proxy.example.com",
-          wsUrl: "wss://inst-fast-8000.proxy.example.com/ws/session",
           tlsSupported: true,
         }),
       getStatus: () =>
         Effect.succeed({
           status: "running",
           httpUrl: "https://inst-fast-8000.proxy.example.com",
-          wsUrl: "wss://inst-fast-8000.proxy.example.com/ws/session",
           tlsSupported: true,
         }),
       terminate: () => Effect.void,
@@ -485,14 +478,12 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
           gpuType: "RTX 5090",
           hourlyRateUsd: 1.0,
           httpUrl: "https://engine.local",
-          wsUrl: "wss://engine.local/ws/session",
           tlsSupported: true,
         }),
       getStatus: () =>
         Effect.succeed({
           status: "running",
           httpUrl: "https://engine.local",
-          wsUrl: "wss://engine.local/ws/session",
           tlsSupported: true,
         }),
       terminate: (id) =>
@@ -556,7 +547,6 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
           image: "metamorph-engine:voice",
           hourlyRateUsd: 1.0,
           httpUrl: "https://engine.local",
-          wsUrl: "wss://engine.local/ws/session",
           tlsSupported: true,
           webhookSecret: "sec-exp",
           idleTimeoutS: 3600,
@@ -593,11 +583,9 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
           gpuType: "RTX 5090",
           hourlyRateUsd: 1.0,
           httpUrl: "http://engine.local:8000",
-          wsUrl: "ws://engine.local:8000/ws/session",
           tlsSupported: false,
         }),
-      getStatus: () =>
-        Effect.succeed({ status: "running", httpUrl: null, wsUrl: null, tlsSupported: false }),
+      getStatus: () => Effect.succeed({ status: "running", httpUrl: null, tlsSupported: false }),
       terminate: (id) =>
         Effect.sync(() => {
           terminated.push(id);
@@ -662,8 +650,7 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
     const provider: GpuProvider = {
       name: "local",
       provision: () => Effect.die("unused"),
-      getStatus: () =>
-        Effect.succeed({ status: "running", httpUrl: null, wsUrl: null, tlsSupported: false }),
+      getStatus: () => Effect.succeed({ status: "running", httpUrl: null, tlsSupported: false }),
       terminate: () => Effect.void,
       listManaged: Effect.succeed([]),
     };
@@ -706,7 +693,6 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
           image: "metamorph-engine:full",
           hourlyRateUsd: 1.0,
           httpUrl: "http://engine.local:8000",
-          wsUrl: "ws://engine.local:8000/ws/session",
           tlsSupported: false,
           webhookSecret: "logs-secret-123",
           idleTimeoutS: 3600,

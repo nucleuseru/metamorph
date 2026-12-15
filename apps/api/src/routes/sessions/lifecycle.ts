@@ -214,13 +214,12 @@ export const makeSessionLifecycleHandlers = (
                     estimatedCostUsd: record.estimatedCostUsd,
                     timestamp: (record.endedAt ?? record.updatedAt).toISOString(),
                   }
-                : record.status === "ready" && record.httpUrl && record.wsUrl
+                : record.status === "ready" && record.httpUrl
                   ? {
                       type: "session_ready",
                       sessionId: record.id,
                       status: record.status,
                       httpUrl: record.httpUrl,
-                      wsUrl: record.wsUrl,
                       tlsSupported: record.tlsSupported,
                       timestamp: (record.readyAt ?? record.updatedAt).toISOString(),
                     }

@@ -1,7 +1,7 @@
 [project]
 name = "metamorph-engine"
 version = "0.0.0"
-description = "Unified real-time voice cloning (Seed-VC) and full-body swap / RV2V video editing (JoyAI-Video-Edit) GPU inference server."
+description = "Unified real-time voice cloning (Seed-VC) and full-body swap / RV2V video editing (JoyAI-Video-Edit) GPU inference server over WebRTC + GStreamer."
 requires-python = ">=3.12"
 dependencies = [
   "cryptography>=44.0.0",
@@ -14,12 +14,13 @@ dependencies = [
   "pyjwt>=2.10.0",
   "uvicorn>=0.34.0",
   "uvloop>=0.21.0",
-  "websockets>=14.0",
 ]
 
 [project.optional-dependencies]
+# Note: GStreamer Python bindings (`PyGObject==3.50.0`) require system GI/GStreamer headers
+# (`libgirepository1.0-dev`, `libcairo2-dev`, `gstreamer1.0-plugins-*`) and are installed in
+# `apps/engine-py/Dockerfile` (or locally via `uv pip install "PyGObject==3.50.0"`).
 gpu = [
-  "av>=13.1.0",
   "diffusers>=0.37.0",
   "einops>=0.8.0",
   "huggingface-hub>=0.28.1",

@@ -37,6 +37,7 @@ interface ComputeStackProps extends cdk.StackProps {
 export class ComputeStack extends cdk.Stack {
   public readonly serverPublicIpOutput: cdk.CfnOutput;
   public readonly apiPublicUrlOutput: cdk.CfnOutput;
+  public readonly coturnUrlOutput: cdk.CfnOutput;
 
   constructor(scope: Construct, id: string, props: ComputeStackProps) {
     super(scope, id, props);
@@ -77,6 +78,8 @@ export class ComputeStack extends cdk.Stack {
         "apps/infra",
         "apps/web",
         "apps/engine-py",
+        "coturn",
+        "docker-compose.yml",
         "vendor",
         "docs",
         "pyproject.toml",
@@ -96,7 +99,7 @@ export class ComputeStack extends cdk.Stack {
       removalPolicy: isProd ? cdk.RemovalPolicy.RETAIN : cdk.RemovalPolicy.DESTROY,
     });
 
-    // t4g.small (2 vCPU ARM64 Graviton, 2 GiB RAM) for Effect API, WS relay, and migrations.
+    // t4g.small (2 vCPU ARM64 Graviton, 2 GiB RAM) for Effect API, coturn TURN relay, and migrations.
     // Prefer the second AZ (eu-north-1b) where t4g.small capacity is available.
     const targetAz = props.vpc.availabilityZones[1];
     const serverInstance = new ec2.Instance(this, "ServerInstance", {
@@ -138,6 +141,21 @@ export class ComputeStack extends cdk.Stack {
       ec2.Peer.anyIpv4(),
       ec2.Port.tcp(80),
       "Allow HTTP traffic from CloudFront to Nginx",
+    );
+    serverInstance.connections.allowFrom(
+      ec2.Peer.anyIpv4(),
+      ec2.Port.udp(3478),
+      "Allow STUN/TURN UDP traffic to coturn",
+    );
+    serverInstance.connections.allowFrom(
+      ec2.Peer.anyIpv4(),
+      ec2.Port.tcp(3478),
+      "Allow STUN/TURN TCP traffic to coturn",
+    );
+    serverInstance.connections.allowFrom(
+      ec2.Peer.anyIpv4(),
+      ec2.Port.udpRange(49152, 50152),
+      "Allow WebRTC TURN media relay UDP ports to coturn",
     );
 
     const serverSgId = serverInstance.connections.securityGroups[0].securityGroupId;
@@ -186,6 +204,9 @@ export class ComputeStack extends cdk.Stack {
     this.apiPublicUrlOutput = new cdk.CfnOutput(this, "ApiPublicUrl", {
       value: apiPublicUrl,
     });
+    this.coturnUrlOutput = new cdk.CfnOutput(this, "CoturnUrl", {
+      value: `turn:${eip.ref}:3478`,
+    });
 
     addBaseBootstrapCommands(serverInstance.userData, {
       swapSizeMb: 2048,
@@ -217,6 +238,10 @@ export class ComputeStack extends cdk.Stack {
             `DB_SECRET_ARN=${dbSecretArn}`,
             `APP_SECRET_ID=${props.appSecretName}`,
             `LOG_GROUP_NAME=${logGroup.logGroupName}`,
+            `COTURN_EXTERNAL_IP=${eip.ref}`,
+            "COTURN_PORT=3478",
+            "COTURN_MIN_PORT=49152",
+            "COTURN_MAX_PORT=50152",
           ],
           deployScriptBucket: deployScript.s3BucketName,
           deployScriptKey: deployScript.s3ObjectKey,

@@ -18,7 +18,7 @@ export {
 } from "./errors.ts";
 export type { MediaAssetResponse } from "./assets.ts";
 export type { PersonaResponse } from "./personas.ts";
-export type { SessionDetailResponse } from "./sessions.ts";
+export type { HotSwapConfigRequest, SessionDetailResponse } from "./sessions.ts";
 
 export class Api extends HttpApi.make("metamorph-api")
   .add(SystemGroup)

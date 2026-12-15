@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import time
 
+from _testing import make_i420_frame
 from _video_helpers import build_video_test_settings
 from fastapi.testclient import TestClient
 from metamorph_engine.config import EngineSettings
 from metamorph_engine.main import create_app
-from metamorph_engine.server.protocol import FrameFlags, VideoCodec
+from metamorph_engine.server.protocol import FrameFlags
 from metamorph_engine.video.base import VideoFrameIn, VideoFrameOut, VideoSessionConfig
 from metamorph_engine.video.mock import SimulatedVideoPipeline, SimulatedVideoSession
 from PIL import Image
@@ -37,12 +38,12 @@ def test_simulated_video_backend_auto_wires_and_reports_mock_health() -> None:
         assert body["enabled_modalities"] == ["video"]
 
 
-def test_simulated_video_chunk_buffering_and_h264_flags() -> None:
+def test_simulated_video_chunk_buffering_and_i420_flags() -> None:
     settings = EngineSettings(backend="mock", warmup_on_startup=False)
     pipe = SimulatedVideoPipeline(settings, chunk_frames=3, simulate_latency=False)
     pipe.warmup()
 
-    cfg = VideoSessionConfig(prompt="cyberpunk neon", width=840, height=480, output_quality=70)
+    cfg = VideoSessionConfig(prompt="cyberpunk neon", width=64, height=48, output_quality=70)
     ref_img = Image.new("RGB", (64, 64), color=(220, 80, 40))
     sess = pipe.create_session(cfg, ref_img)
     assert isinstance(sess, SimulatedVideoSession)
@@ -52,8 +53,9 @@ def test_simulated_video_chunk_buffering_and_h264_flags() -> None:
         assert (
             sess.push_frame(
                 VideoFrameIn(
-                    payload=b"\x00\x00\x00\x01\x65idr",
-                    codec=VideoCodec.H264_ANNEXB,
+                    i420=make_i420_frame(64, 48, fill=100 + i),
+                    width=64,
+                    height=48,
                     seq=i + 1,
                     pts_us=(i + 1) * 41_667,
                 )
@@ -66,8 +68,9 @@ def test_simulated_video_chunk_buffering_and_h264_flags() -> None:
     assert (
         sess.push_frame(
             VideoFrameIn(
-                payload=b"\x00\x00\x00\x01\x41p",
-                codec=VideoCodec.H264_ANNEXB,
+                i420=make_i420_frame(64, 48, fill=102),
+                width=64,
+                height=48,
                 seq=3,
                 pts_us=3 * 41_667,
             )
@@ -76,12 +79,12 @@ def test_simulated_video_chunk_buffering_and_h264_flags() -> None:
     )
     out = _collect_frames(sess, 3)
     assert len(out) == 3
-    assert all(f.codec == VideoCodec.H264_ANNEXB for f in out)
+    assert all(f.width == 64 and f.height == 48 and f.i420.shape == (72, 64) for f in out)
     assert out[0].flags & FrameFlags.KEYFRAME
     assert not (out[1].flags & FrameFlags.END_OF_CHUNK)
     assert out[2].flags & FrameFlags.END_OF_CHUNK
     assert [f.pts_us for f in out] == [41_667, 83_334, 125_001]
 
-    sess.update_config(VideoSessionConfig(prompt="watercolor", width=640, height=360), None)
+    sess.update_config(VideoSessionConfig(prompt="watercolor", width=64, height=48), None)
     sess.close()
     pipe.close()

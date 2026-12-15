@@ -1,6 +1,7 @@
 import {
   TERMINAL_SESSION_STATUSES,
   type AudioStartConfig,
+  type SessionConfigPatch,
   type VideoStartConfig,
 } from "@metamorph/shared";
 import { Config, Effect } from "effect";
@@ -11,6 +12,7 @@ import {
   Forbidden,
   NotFound,
   UnprocessableEntity,
+  type HotSwapConfigRequest,
   type SessionDetailResponse,
 } from "../../api/index.ts";
 import {
@@ -25,10 +27,8 @@ import {
 } from "../../repositories/index.ts";
 import { EngineTokenService } from "../../services/engine-tokens.ts";
 import { ObjectStorage } from "../../services/storage.ts";
+import { TurnService } from "../../services/turn.ts";
 import { assertOwnedAsset } from "../helpers.ts";
-
-const toWsBaseUrl = (httpBase: string): string =>
-  httpBase.replace(/\/+$/, "").replace(/^http(s?):\/\//i, "ws$1://");
 
 const mapOrchestratorAccessError = (err: {
   readonly _tag: string;
@@ -54,15 +54,15 @@ export const mapEngineClientError = (err: {
 export const makeSessionHelpers = Effect.gen(function* () {
   const orchestrator = yield* EngineOrchestrator;
   const tokenService = yield* EngineTokenService;
+  const turnService = yield* TurnService;
   const assets = yield* AssetRepository;
   const personas = yield* PersonaRepository;
   const storage = yield* ObjectStorage;
 
-  const apiPublicBase = yield* Config.String("API_PUBLIC_URL").pipe(
+  const apiPublicBase = (yield* Config.String("API_PUBLIC_URL").pipe(
     Config.orElse(() => Config.String("BETTER_AUTH_URL")),
     Config.withDefault("http://localhost:3001"),
-  );
-  const wsRelayBase = toWsBaseUrl(apiPublicBase);
+  )).replace(/\/+$/, "");
 
   const resolveSignedAssetUrl = Effect.fnUntraced(function* (
     userId: string,
@@ -148,26 +148,32 @@ export const makeSessionHelpers = Effect.gen(function* () {
       resolveOptionalSignedUrl(record.refAudioAssetId, record.userId, options?.explicitRefAudioUrl),
     ]);
 
-    const shouldMintToken =
+    const shouldMintCredentials =
       options?.includeToken !== false && !TERMINAL_SESSION_STATUSES.has(record.status);
-    const relayWsUrl = `${wsRelayBase}/sessions/${encodeURIComponent(record.id)}/ws`;
+    const signalingUrl = `${apiPublicBase}/sessions/${encodeURIComponent(record.id)}/webrtc`;
 
-    const minted = shouldMintToken
-      ? yield* tokenService
-          .mintSessionToken({
-            userId: record.userId,
-            instanceId: record.id,
-            modalities: record.modalities,
-          })
-          .pipe(Effect.orElseSucceed(() => null))
-      : null;
+    const [minted, ice] = shouldMintCredentials
+      ? yield* Effect.all([
+          tokenService
+            .mintSessionToken({
+              userId: record.userId,
+              instanceId: record.id,
+              modalities: record.modalities,
+            })
+            .pipe(Effect.orElseSucceed(() => null)),
+          turnService.mintIceServers({
+            sessionId: record.id,
+            role: "client",
+          }),
+        ])
+      : [null, null];
 
     const primaryConnection = {
-      mode: "relay" as const,
-      wsUrl: relayWsUrl,
-      relayWsUrl,
+      mode: "webrtc" as const,
+      signalingUrl,
       httpUrl: record.httpUrl,
-      tlsSupported: record.tlsSupported,
+      iceServers: ice ? [...ice.iceServers] : [],
+      iceServersExpiresAt: ice?.expiresAt ?? null,
       token: minted?.token ?? null,
       tokenExpiresAt: minted?.expiresAt ?? null,
     };
@@ -206,6 +212,80 @@ export const makeSessionHelpers = Effect.gen(function* () {
     };
   });
 
+  const resolveConfigPatch = Effect.fnUntraced(function* (
+    userId: string,
+    record: Pick<EngineInstanceRecord, "modalities">,
+    payload: HotSwapConfigRequest,
+  ) {
+    const personaRecord = payload.personaId
+      ? yield* personas.getByIdForUser(payload.personaId, userId).pipe(Effect.orDie)
+      : null;
+    if (payload.personaId && !personaRecord) {
+      return yield* new NotFound({
+        message: `Persona '${payload.personaId}' not found.`,
+      });
+    }
+
+    const hasVideo = record.modalities.includes("video");
+    const hasVoice = record.modalities.includes("voice");
+
+    const effectiveRefImageAssetId =
+      payload.refImageAssetId !== undefined
+        ? payload.refImageAssetId
+        : hasVideo &&
+            !payload.clearRefImage &&
+            payload.refImageUrl === undefined &&
+            payload.refImageBase64 === undefined
+          ? personaRecord?.refImageAssetId
+          : null;
+    const effectiveRefAudioAssetId =
+      payload.refAudioAssetId !== undefined
+        ? payload.refAudioAssetId
+        : hasVoice && payload.refAudioUrl === undefined && payload.refAudioBase64 === undefined
+          ? personaRecord?.refAudioAssetId
+          : null;
+
+    const [signedImgUrl, signedAudUrl] = yield* Effect.all([
+      resolveSignedAssetUrl(userId, effectiveRefImageAssetId, "ref_image"),
+      resolveSignedAssetUrl(userId, effectiveRefAudioAssetId, "ref_audio"),
+    ]);
+
+    const patchPrompt =
+      payload.prompt !== undefined
+        ? payload.prompt
+        : hasVideo
+          ? (personaRecord?.prompt ?? undefined)
+          : undefined;
+    const patchRefImageUrl =
+      payload.refImageUrl !== undefined ? payload.refImageUrl : (signedImgUrl ?? undefined);
+    const patchRefAudioUrl =
+      payload.refAudioUrl !== undefined ? payload.refAudioUrl : (signedAudUrl ?? undefined);
+    const patchVideo =
+      payload.video !== undefined
+        ? payload.video
+        : hasVideo
+          ? (personaRecord?.videoConfig ?? undefined)
+          : undefined;
+    const patchAudio =
+      payload.audio !== undefined
+        ? payload.audio
+        : hasVoice
+          ? (personaRecord?.audioConfig ?? undefined)
+          : undefined;
+
+    const patch: SessionConfigPatch = {
+      ...(patchPrompt !== undefined ? { prompt: patchPrompt } : {}),
+      ...(patchRefImageUrl !== undefined ? { ref_image_url: patchRefImageUrl } : {}),
+      ...(payload.refImageBase64 !== undefined ? { ref_image_base64: payload.refImageBase64 } : {}),
+      ...(payload.clearRefImage !== undefined ? { clear_ref_image: payload.clearRefImage } : {}),
+      ...(patchVideo !== undefined ? { video: patchVideo } : {}),
+      ...(patchRefAudioUrl !== undefined ? { ref_audio_url: patchRefAudioUrl } : {}),
+      ...(payload.refAudioBase64 !== undefined ? { ref_audio_base64: payload.refAudioBase64 } : {}),
+      ...(patchAudio !== undefined ? { audio: patchAudio } : {}),
+    };
+    return patch;
+  });
+
   const mintShortLivedToken = (
     userId: string,
     record: Pick<EngineInstanceRecord, "id" | "modalities">,
@@ -221,6 +301,7 @@ export const makeSessionHelpers = Effect.gen(function* () {
 
   return {
     resolveSignedAssetUrl,
+    resolveConfigPatch,
     getOwnedSession,
     getControllableSession,
     formatSession,

@@ -79,7 +79,7 @@ class InstanceLifecycleManager:
 
     @property
     def connected(self) -> bool:
-        """Return True while a client WebSocket holds the active lease."""
+        """Return True while a client session holds the active lease."""
         return self._active_lease_id is not None and self._state == LifecycleState.ACTIVE
 
     @property
@@ -156,10 +156,10 @@ class InstanceLifecycleManager:
             try:
                 await prev_supersede("superseded by new connection")
             except Exception:
-                logger.exception("Error while closing superseded WebSocket connection.")
+                logger.exception("Error while closing superseded client connection.")
 
         if emit_connected:
-            logger.info("WebSocket client connected (user=%s, lease=%s)", user_id, lease_id[:8])
+            logger.info("Client connected (user=%s, lease=%s)", user_id, lease_id[:8])
             await self._emit_webhook("connected", {"user_id": user_id})
 
         return lease_id
@@ -182,7 +182,7 @@ class InstanceLifecycleManager:
 
         if emit_disconnected:
             logger.info(
-                "WebSocket client disconnected (user=%s, reason=%s, disconnect_timeout=%.0fs)",
+                "Client disconnected (user=%s, reason=%s, disconnect_timeout=%.0fs)",
                 self._active_user_id,
                 reason,
                 self._settings.disconnect_timeout_s,
@@ -272,7 +272,7 @@ class InstanceLifecycleManager:
             try:
                 await self._supersede_cb(f"instance shutting down: {reason}")
             except Exception:
-                logger.exception("Failed closing active socket during shutdown.")
+                logger.exception("Failed closing active session during shutdown.")
 
         if self._on_teardown is not None:
             try:

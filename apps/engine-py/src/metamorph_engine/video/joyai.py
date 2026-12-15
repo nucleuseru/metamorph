@@ -10,19 +10,20 @@ import os
 import sys
 import threading
 import time
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from PIL import Image
 
 from metamorph_engine.config import EngineSettings
-from metamorph_engine.server.protocol import FrameFlags, VideoCodec
+from metamorph_engine.server.protocol import FrameFlags
 from metamorph_engine.video import cache as video_cache
-from metamorph_engine.video import codecs as video_codecs
 from metamorph_engine.video.accel import (
-    _GpuNv12Chunk,
+    _CpuI420Chunk,
+    _Yuv420Frame,
     install_joyai_runtime_hooks,
 )
 from metamorph_engine.video.base import (
@@ -320,8 +321,14 @@ def _patch_joyai_compile_and_warmup(
                 restore()
 
 
+def _as_rgb_pil(img: Image.Image | None) -> Image.Image | None:
+    if img is None:
+        return None
+    return img if img.mode == "RGB" else img.convert("RGB")
+
+
 class JoyAIVideoSession(VideoSession):
-    """Wraps `JoyOmniV2VStreamingSession` with H.264 Annex-B codecs & PTS propagation."""
+    """Wraps `JoyOmniV2VStreamingSession` with raw I420 ingress/egress & PTS propagation."""
 
     def __init__(
         self,
@@ -332,15 +339,8 @@ class JoyAIVideoSession(VideoSession):
         self._pipeline = pipeline
         self._config = config
         self._raw_ref_image: Image.Image | None = ref_image
-        self._ref_image = video_codecs._as_rgb_pil(ref_image)
+        self._ref_image = _as_rgb_pil(ref_image)
         self._lock = threading.Lock()
-        self._decode_lock = threading.Lock()
-        self._encode_lock = threading.Lock()
-        self._h264_decoder: video_codecs._H264Decoder | None = None
-        self._h264_encoder: Any | None = None
-        self._nvenc_encoder: video_codecs._NvencH264Encoder | None = None
-        self._nvenc_failed = False
-        self._output_codec = VideoCodec.H264_ANNEXB
         self._out_seq = 0
         self._session: Any | None = None
         self._create_streaming_session(config, self._ref_image)
@@ -359,8 +359,6 @@ class JoyAIVideoSession(VideoSession):
         snap = serving_mod._snap_to_align
         height = snap(config.height, align)
         width = snap(config.width, align)
-
-        self._output_codec = VideoCodec.H264_ANNEXB
 
         runtime.output_quality = config.output_quality
         runtime.lossless_output = False
@@ -382,28 +380,28 @@ class JoyAIVideoSession(VideoSession):
             ref_image=ref_image,
         )
 
-    def _decode_frame(self, frame: VideoFrameIn) -> Any | None:
-        if frame.codec != VideoCodec.H264_ANNEXB:
-            raise ValueError(f"Unsupported video codec {frame.codec}; expected H264_ANNEXB.")
-        with self._decode_lock:
-            if self._h264_decoder is None:
-                self._h264_decoder = video_codecs._H264Decoder()
-            return self._h264_decoder.decode_one(frame.payload)
-
     def push_frame(self, frame: VideoFrameIn) -> VideoGateEvent | None:
         with self._lock:
             session = self._session
             if session is None:
                 return None
 
-        try:
-            image = self._decode_frame(frame)
-        except (OSError, ValueError):
-            logger.warning("Dropping corrupt/undecodable video frame seq=%s", frame.seq)
+        expected_rows = frame.height * 3 // 2
+        if frame.i420.ndim != 2 or frame.i420.shape != (expected_rows, frame.width):
+            logger.warning(
+                "Dropping malformed I420 video frame seq=%s shape=%s expected=(%d, %d)",
+                frame.seq,
+                frame.i420.shape,
+                expected_rows,
+                frame.width,
+            )
             return VideoGateEvent(event_type="dropped", reason="invalid_frame")
-        if image is None:
-            return None
 
+        image = _Yuv420Frame(
+            i420=np.ascontiguousarray(frame.i420, dtype=np.uint8),
+            width=frame.width,
+            height=frame.height,
+        )
         meta = {
             "seq": frame.seq,
             "pts_us": frame.pts_us,
@@ -418,83 +416,28 @@ class JoyAIVideoSession(VideoSession):
                 session.push_frame(image, frame_meta=meta, drain_results=False)
         return None
 
-    def _emit_h264_packet(
-        self,
-        *,
-        nal_bytes: bytes,
-        is_key: bool,
-        meta: dict[str, Any],
-        is_last: bool,
-        on_frame: Callable[[VideoFrameOut], None],
-    ) -> None:
-        pts_us = int(meta.get("pts_us", round(float(meta.get("t_capture_ms", 0.0)) * 1000.0)))
-        self._out_seq += 1
-        flags = FrameFlags.KEYFRAME if is_key else FrameFlags.NONE
-        if is_last:
-            flags |= FrameFlags.END_OF_CHUNK
-        on_frame(
-            VideoFrameOut(
-                payload=nal_bytes,
-                codec=VideoCodec.H264_ANNEXB,
-                seq=self._out_seq,
-                pts_us=pts_us,
-                flags=flags,
+    def _to_i420_chunk(self, item: Any) -> _CpuI420Chunk | None:
+        if isinstance(item, _CpuI420Chunk):
+            return item
+        if isinstance(item, np.ndarray) and item.ndim == 3 and item.shape[2] == 3:
+            cv2_mod: Any = importlib.import_module("cv2")
+            h, w = int(item.shape[0]), int(item.shape[1])
+            planes = cv2_mod.cvtColor(item, cv2_mod.COLOR_RGB2YUV_I420)
+            return _CpuI420Chunk(planes=planes, width=w, height=h)
+        if isinstance(item, np.ndarray) and item.ndim == 2:
+            w = int(item.shape[1])
+            h = int(item.shape[0]) * 2 // 3
+            return _CpuI420Chunk(
+                planes=np.ascontiguousarray(item, dtype=np.uint8), width=w, height=h
             )
-        )
-
-    def _emit_h264_with_encoder(
-        self,
-        encoder: Any,
-        items: Sequence[Any],
-        metas: Sequence[dict[str, Any]],
-        on_frame: Callable[[VideoFrameOut], None],
-        *,
-        progress_out: list[int] | None = None,
-    ) -> int:
-        emitted = 0
-        total_items = len(items)
-        encode_one_fn = getattr(encoder, "encode_one", None)
-        if callable(encode_one_fn):
-            for idx, item in enumerate(items):
-                pkts = encode_one_fn(item)
-                meta = metas[min(idx, len(metas) - 1)]
-                for pkt_i, (nal_bytes, is_key) in enumerate(pkts):
-                    self._emit_h264_packet(
-                        nal_bytes=nal_bytes,
-                        is_key=is_key,
-                        meta=meta,
-                        is_last=(idx == total_items - 1 and pkt_i == len(pkts) - 1),
-                        on_frame=on_frame,
-                    )
-                    emitted += 1
-                if progress_out is not None:
-                    progress_out[0] = idx + 1
-                    progress_out[1] = emitted
-            return emitted
-
-        packets = encoder.encode(items)
-        total_pkts = len(packets)
-        for idx, (nal_bytes, is_key) in enumerate(packets):
-            meta = metas[min(idx, len(metas) - 1)]
-            self._emit_h264_packet(
-                nal_bytes=nal_bytes,
-                is_key=is_key,
-                meta=meta,
-                is_last=(idx == total_pkts - 1),
-                on_frame=on_frame,
-            )
-            emitted += 1
-        if progress_out is not None:
-            progress_out[0] = total_items
-            progress_out[1] = emitted
-        return emitted
+        return None
 
     def poll_outputs_stream(
         self,
         on_frame: Callable[[VideoFrameOut], None],
         timeout: float = 0.05,
     ) -> int:
-        """Wait for one decoded chunk and invoke `on_frame` immediately per encoded packet."""
+        """Wait for one decoded chunk and emit raw I420 frames immediately for GStreamer."""
         with self._lock:
             session = self._session
         if session is None:
@@ -521,73 +464,28 @@ class JoyAIVideoSession(VideoSession):
         if not items:
             return 0
 
-        if not isinstance(items[0], (bytes, bytearray, memoryview)):
-            with self._encode_lock:
-                want_nvenc = (
-                    isinstance(items[0], _GpuNv12Chunk)
-                    and self._pipeline.settings.video_use_nvenc
-                    and not self._nvenc_failed
-                    and video_codecs.is_nvenc_available()
+        emitted = 0
+        total_items = len(items)
+        for idx, item in enumerate(items):
+            chunk = self._to_i420_chunk(item)
+            if chunk is None:
+                continue
+            meta = metas[min(idx, len(metas) - 1)]
+            pts_us = int(meta.get("pts_us", round(float(meta.get("t_capture_ms", 0.0)) * 1000.0)))
+            self._out_seq += 1
+            flags = FrameFlags.END_OF_CHUNK if idx == total_items - 1 else FrameFlags.NONE
+            on_frame(
+                VideoFrameOut(
+                    i420=chunk.planes,
+                    width=chunk.width,
+                    height=chunk.height,
+                    seq=self._out_seq,
+                    pts_us=pts_us,
+                    flags=flags,
                 )
-                if want_nvenc:
-                    progress = [0, 0]
-                    try:
-                        if self._nvenc_encoder is None:
-                            self._nvenc_encoder = video_codecs._NvencH264Encoder(
-                                self._config.output_quality,
-                                bitrate=self._config.output_bitrate,
-                                fps=self._config.fps,
-                            )
-                        else:
-                            self._nvenc_encoder.set_quality(self._config.output_quality)
-                        return self._emit_h264_with_encoder(
-                            self._nvenc_encoder,
-                            items,
-                            metas,
-                            on_frame,
-                            progress_out=progress,
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            "NVENC H.264 encode failed (%s); falling back to libx264.", exc
-                        )
-                        self._nvenc_failed = True
-                        with contextlib.suppress(Exception):
-                            streaming_mod = self._pipeline.require_modules().streaming
-                            streaming_mod.JoyOmniV2VStreamingSession._metamorph_use_nvenc_pack = (
-                                False
-                            )
-                        if self._nvenc_encoder is not None:
-                            self._nvenc_encoder.close()
-                            self._nvenc_encoder = None
-                        done_idx, done_pkts = progress
-                        rem_items = items[done_idx:]
-                        rem_metas = metas[done_idx:] if done_idx < len(metas) else metas[-1:]
-                        if not rem_items:
-                            return done_pkts
-                        if self._h264_encoder is None:
-                            self._h264_encoder = video_codecs._H264Encoder(
-                                self._config.output_quality,
-                                bitrate=self._config.output_bitrate,
-                                fps=self._config.fps,
-                            )
-                        else:
-                            self._h264_encoder.set_quality(self._config.output_quality)
-                        return done_pkts + self._emit_h264_with_encoder(
-                            self._h264_encoder, rem_items, rem_metas, on_frame
-                        )
-
-                if self._h264_encoder is None:
-                    self._h264_encoder = video_codecs._H264Encoder(
-                        self._config.output_quality,
-                        bitrate=self._config.output_bitrate,
-                        fps=self._config.fps,
-                    )
-                else:
-                    self._h264_encoder.set_quality(self._config.output_quality)
-                return self._emit_h264_with_encoder(self._h264_encoder, items, metas, on_frame)
-
-        return 0
+            )
+            emitted += 1
+        return emitted
 
     def poll_outputs(self, timeout: float = 0.05) -> list[VideoFrameOut]:
         out_frames: list[VideoFrameOut] = []
@@ -597,7 +495,7 @@ class JoyAIVideoSession(VideoSession):
     def update_config(self, config: VideoSessionConfig, ref_image: Image.Image | None) -> None:
         with self._lock:
             same_ref = (ref_image is self._raw_ref_image) or (ref_image is self._ref_image)
-            norm_ref = self._ref_image if same_ref else video_codecs._as_rgb_pil(ref_image)
+            norm_ref = self._ref_image if same_ref else _as_rgb_pil(ref_image)
             structural_unchanged = (
                 self._session is not None
                 and config.prompt == self._config.prompt
@@ -607,8 +505,6 @@ class JoyAIVideoSession(VideoSession):
                 and config.num_inference_steps == self._config.num_inference_steps
                 and config.seed == self._config.seed
                 and config.max_temporal_ids == self._config.max_temporal_ids
-                and config.input_codec == self._config.input_codec
-                and config.output_codec == self._config.output_codec
                 and norm_ref is self._ref_image
             )
             if structural_unchanged and self._session is not None:
@@ -628,11 +524,6 @@ class JoyAIVideoSession(VideoSession):
                             sess_settings.freeze_kv_on_static = config.freeze_kv_on_static
                             sess_settings.static_diff_thresh = config.static_diff_thresh
                             sess_settings.profile_timings = config.profile_timings
-                with self._encode_lock:
-                    if self._nvenc_encoder is not None:
-                        self._nvenc_encoder.set_quality(config.output_quality)
-                    if self._h264_encoder is not None:
-                        self._h264_encoder.set_quality(config.output_quality)
                 self._config = config
                 return
 
@@ -641,11 +532,6 @@ class JoyAIVideoSession(VideoSession):
             if old is not None:
                 old.request_stop()
                 old.close(timeout=VIDEO_SESSION_CLOSE_TIMEOUT_S)
-            with self._encode_lock:
-                if self._nvenc_encoder is not None:
-                    self._nvenc_encoder.reset()
-                if self._h264_encoder is not None:
-                    self._h264_encoder.reset()
             self._config = config
             self._raw_ref_image = ref_image
             self._ref_image = norm_ref
@@ -658,11 +544,6 @@ class JoyAIVideoSession(VideoSession):
         if session is not None:
             session.request_stop()
             session.close(timeout=VIDEO_SESSION_CLOSE_TIMEOUT_S)
-        with self._encode_lock:
-            if self._nvenc_encoder is not None:
-                self._nvenc_encoder.close()
-                self._nvenc_encoder = None
-            self._h264_encoder = None
 
 
 class _JoyAIModules:
@@ -824,7 +705,6 @@ class JoyAIVideoPipeline(VideoPipeline):
             self._upscaler = None
 
         install_joyai_runtime_hooks(
-            use_nvenc_pack=self.settings.video_use_nvenc,
             upscaler=self._upscaler,
         )
 

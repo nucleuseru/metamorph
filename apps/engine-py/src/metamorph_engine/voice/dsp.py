@@ -1,4 +1,4 @@
-"""Streaming audio DSP helpers: PCM coding, resampling, peak limiting, and Silero VAD."""
+"""Streaming audio DSP helpers: resampling, peak limiting, reference prep, and Silero VAD."""
 
 from __future__ import annotations
 
@@ -8,28 +8,6 @@ from collections import deque
 from collections.abc import Callable
 
 import numpy as np
-
-from metamorph_engine.server.protocol import AudioCodec, ProtocolError
-
-
-def decode_pcm_bytes(payload: bytes | memoryview, codec: AudioCodec) -> np.ndarray:
-    """Convert raw PCM bytes (F32LE or S16LE) into mono float32 samples in [-1, 1]."""
-    nbytes = memoryview(payload).nbytes
-    if codec == AudioCodec.PCM_F32LE:
-        if nbytes % 4 != 0:
-            raise ProtocolError(
-                f"Invalid PCM_F32LE payload length ({nbytes} bytes); expected multiple of 4."
-            )
-        arr = np.frombuffer(payload, dtype="<f4").astype(np.float32, copy=False)
-        return np.clip(np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0), -1.0, 1.0)
-    if codec == AudioCodec.PCM_S16LE:
-        if nbytes % 2 != 0:
-            raise ProtocolError(
-                f"Invalid PCM_S16LE payload length ({nbytes} bytes); expected even byte count."
-            )
-        arr = np.frombuffer(payload, dtype="<i2").astype(np.float32) / 32768.0
-        return np.clip(arr, -1.0, 1.0)
-    raise ValueError(f"Unsupported audio codec: {codec}")
 
 
 def soft_limit_audio(
@@ -52,16 +30,6 @@ def soft_limit_audio(
         mag,
     )
     return (np.sign(arr) * limited_mag).astype(np.float32, copy=False)
-
-
-def encode_pcm_bytes(samples: np.ndarray, codec: AudioCodec) -> bytes:
-    """Serialize mono float32 samples into PCM wire bytes (F32LE or S16LE)."""
-    clipped = np.clip(samples, -1.0, 1.0)
-    if codec == AudioCodec.PCM_F32LE:
-        return clipped.astype("<f4", copy=False).tobytes()
-    if codec == AudioCodec.PCM_S16LE:
-        return (clipped * 32767.0).astype("<i2").tobytes()
-    raise ValueError(f"Unsupported audio codec: {codec}")
 
 
 def resample_audio_linear(samples: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:

@@ -119,7 +119,6 @@ export function toStatusEvent(
     sessionId: record.id,
     status: record.status,
     httpUrl: record.httpUrl,
-    wsUrl: record.wsUrl,
     tlsSupported: record.tlsSupported,
     timestamp: new Date().toISOString(),
     reason,
@@ -196,13 +195,12 @@ export class EngineOrchestrator extends Context.Service<
       });
 
       const publishUpdatedState = (updated: EngineInstanceRecord, nowMs: number) =>
-        updated.status === "ready" && updated.httpUrl && updated.wsUrl
+        updated.status === "ready" && updated.httpUrl
           ? eventBus.publish({
               type: "session_ready",
               sessionId: updated.id,
               status: updated.status,
               httpUrl: updated.httpUrl,
-              wsUrl: updated.wsUrl,
               tlsSupported: updated.tlsSupported,
               timestamp: (updated.readyAt ?? new Date(nowMs)).toISOString(),
             })
@@ -220,7 +218,6 @@ export class EngineOrchestrator extends Context.Service<
         ) {
           let nextStatus: OrchestratedSessionStatus = record.status;
           let nextHttpUrl = record.httpUrl;
-          let nextWsUrl = record.wsUrl;
           let nextTls = record.tlsSupported;
           let readyAt = record.readyAt;
           let changed = false;
@@ -250,12 +247,10 @@ export class EngineOrchestrator extends Context.Service<
               }
               if (
                 (ps.httpUrl !== null && ps.httpUrl !== record.httpUrl) ||
-                (ps.wsUrl !== null && ps.wsUrl !== record.wsUrl) ||
                 (ps.status === "running" && record.status === "provisioning")
               ) {
                 nextStatus = ps.status === "running" ? "warming" : record.status;
                 nextHttpUrl = ps.httpUrl ?? record.httpUrl;
-                nextWsUrl = ps.wsUrl ?? record.wsUrl;
                 nextTls = ps.tlsSupported;
                 changed = true;
               }
@@ -265,7 +260,7 @@ export class EngineOrchestrator extends Context.Service<
           if (nextHttpUrl && (nextStatus === "provisioning" || nextStatus === "warming")) {
             const readyRes = yield* engineClient.ready(nextHttpUrl, record.id).pipe(Effect.result);
             if (readyRes._tag === "Success") {
-              if (readyRes.success.ready && nextWsUrl) {
+              if (readyRes.success.ready) {
                 nextStatus = "ready";
                 readyAt = record.readyAt ?? new Date(nowMs);
                 changed = true;
@@ -303,7 +298,6 @@ export class EngineOrchestrator extends Context.Service<
             .update(fresh.id, {
               status: nextStatus,
               httpUrl: nextHttpUrl,
-              wsUrl: nextWsUrl,
               tlsSupported: nextTls,
               readyAt,
             })
@@ -317,7 +311,7 @@ export class EngineOrchestrator extends Context.Service<
           return {
             record: updated,
             aborted: false,
-            promotedReady: updated.status === "ready" && Boolean(updated.httpUrl && updated.wsUrl),
+            promotedReady: updated.status === "ready" && Boolean(updated.httpUrl),
           } as const;
         },
       );
@@ -461,7 +455,6 @@ export class EngineOrchestrator extends Context.Service<
             gpuType: provisioned.gpuType,
             image: hardware.image,
             httpUrl: provisioned.httpUrl,
-            wsUrl: provisioned.wsUrl,
             tlsSupported: provisioned.tlsSupported,
             webhookSecret,
             hourlyRateUsd: provisioned.hourlyRateUsd,
@@ -767,9 +760,8 @@ export class EngineOrchestrator extends Context.Service<
   );
 }
 
-export type ControllableSessionRecord = Omit<EngineInstanceRecord, "httpUrl" | "wsUrl"> & {
+export type ControllableSessionRecord = Omit<EngineInstanceRecord, "httpUrl"> & {
   readonly httpUrl: string;
-  readonly wsUrl: string;
 };
 
 /** Ensures a session and its backing engine instance are reachable over HTTP. */
@@ -778,7 +770,6 @@ export function assertSessionControllable(
 ): Effect.Effect<ControllableSessionRecord, InstanceStateError> {
   if (
     !record.httpUrl ||
-    !record.wsUrl ||
     (record.status !== "ready" &&
       record.status !== "active" &&
       record.status !== "disconnect_grace")
@@ -794,7 +785,6 @@ export function assertSessionControllable(
   return Effect.succeed({
     ...record,
     httpUrl: record.httpUrl,
-    wsUrl: record.wsUrl,
   });
 }
 

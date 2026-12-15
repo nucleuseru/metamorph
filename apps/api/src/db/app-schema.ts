@@ -101,7 +101,6 @@ export const engineSession = pgTable(
     gpuType: text("gpu_type").notNull(),
     image: text("image").notNull(),
     httpUrl: text("http_url"),
-    wsUrl: text("ws_url"),
     tlsSupported: boolean("tls_supported").default(true).notNull(),
     webhookSecret: text("webhook_secret").notNull(),
     hourlyRateUsd: doublePrecision("hourly_rate_usd"),

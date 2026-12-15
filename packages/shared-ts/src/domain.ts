@@ -26,7 +26,7 @@ export type OrchestratedSessionStatus = typeof OrchestratedSessionStatus.Type;
 export const AssetKind = Schema.Literals(["ref_image", "ref_audio"]);
 export type AssetKind = typeof AssetKind.Type;
 
-export const SessionConnectionMode = Schema.Literals(["relay"]);
+export const SessionConnectionMode = Schema.Literals(["webrtc"]);
 export type SessionConnectionMode = typeof SessionConnectionMode.Type;
 
 export const SessionStatusEvent = Schema.Struct({
@@ -34,7 +34,6 @@ export const SessionStatusEvent = Schema.Struct({
   sessionId: Schema.String,
   status: OrchestratedSessionStatus,
   httpUrl: Schema.NullOr(Schema.String),
-  wsUrl: Schema.NullOr(Schema.String),
   tlsSupported: Schema.Boolean,
   timestamp: Schema.String,
   reason: Schema.optionalKey(Schema.NullOr(Schema.String)),
@@ -45,7 +44,6 @@ export const SessionReadyEvent = Schema.Struct({
   sessionId: Schema.String,
   status: OrchestratedSessionStatus,
   httpUrl: Schema.String,
-  wsUrl: Schema.String,
   tlsSupported: Schema.Boolean,
   timestamp: Schema.String,
 });

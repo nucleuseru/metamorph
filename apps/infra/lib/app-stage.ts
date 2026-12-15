@@ -14,6 +14,7 @@ export interface AppStageProps extends cdk.StageProps {
 export class AppStage extends cdk.Stage {
   public readonly serverPublicIpOutput: cdk.CfnOutput;
   public readonly apiPublicUrlOutput: cdk.CfnOutput;
+  public readonly coturnUrlOutput: cdk.CfnOutput;
 
   constructor(scope: Construct, id: string, props: AppStageProps) {
     super(scope, id, props);
@@ -50,5 +51,6 @@ export class AppStage extends cdk.Stage {
 
     this.serverPublicIpOutput = computeStack.serverPublicIpOutput;
     this.apiPublicUrlOutput = computeStack.apiPublicUrlOutput;
+    this.coturnUrlOutput = computeStack.coturnUrlOutput;
   }
 }

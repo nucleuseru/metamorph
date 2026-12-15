@@ -7,9 +7,8 @@ from _voice_helpers import build_voice_test_settings
 from fastapi.testclient import TestClient
 from metamorph_engine.config import EngineSettings
 from metamorph_engine.main import create_app
-from metamorph_engine.server.protocol import AudioCodec, FrameFlags
+from metamorph_engine.server.protocol import FrameFlags
 from metamorph_engine.voice.base import AudioChunkIn, AudioSessionConfig
-from metamorph_engine.voice.dsp import decode_pcm_bytes
 from metamorph_engine.voice.mock import SimulatedVoicePipeline
 
 
@@ -56,7 +55,6 @@ def test_simulated_voice_converts_speech_and_passthrough() -> None:
         AudioChunkIn(
             samples=speech,
             sample_rate=22050,
-            codec=AudioCodec.PCM_F32LE,
             seq=1,
             pts_us=1_000_000,
         )
@@ -65,10 +63,9 @@ def test_simulated_voice_converts_speech_and_passthrough() -> None:
     out = outs[0]
     assert out.flags & FrameFlags.SPEECH_ACTIVE
     assert out.pts_us == 1_000_000
-    assert out.codec == AudioCodec.PCM_F32LE
-    decoded = decode_pcm_bytes(out.payload, AudioCodec.PCM_F32LE)
-    assert decoded.size == speech.size
-    assert float(np.max(np.abs(decoded))) > 0.05
+    assert out.samples.dtype == np.float32
+    assert out.samples.size == speech.size
+    assert float(np.max(np.abs(out.samples))) > 0.05
 
     sess.update_config(
         AudioSessionConfig(
@@ -81,7 +78,6 @@ def test_simulated_voice_converts_speech_and_passthrough() -> None:
         AudioChunkIn(
             samples=_sine(180.0, 0.20, sr=22050, amp=0.4),
             sample_rate=22050,
-            codec=AudioCodec.PCM_F32LE,
             seq=2,
             pts_us=2_000_000,
         )
@@ -111,7 +107,6 @@ def test_simulated_voice_vad_silence_and_resampling() -> None:
         AudioChunkIn(
             samples=silence,
             sample_rate=16000,
-            codec=AudioCodec.PCM_F32LE,
             seq=1,
             pts_us=500_000,
         )

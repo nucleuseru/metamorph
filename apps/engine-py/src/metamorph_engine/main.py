@@ -1,4 +1,4 @@
-"""FastAPI + uvloop entrypoint for metamorph-engine."""
+"""FastAPI + uvloop + GStreamer WebRTC entrypoint for metamorph-engine."""
 
 from __future__ import annotations
 
@@ -19,10 +19,12 @@ from metamorph_engine.config import EngineSettings, get_settings
 from metamorph_engine.server.auth import JWTAuthenticator
 from metamorph_engine.server.lifecycle import InstanceLifecycleManager
 from metamorph_engine.server.log_forwarder import EngineLogForwarder
-from metamorph_engine.server.routes import session_router, system_router, ws_router
+from metamorph_engine.server.routes import session_router, system_router, webrtc_router
 from metamorph_engine.session import AssetLoader, EngineSessionManager
 from metamorph_engine.video.base import VideoPipeline
 from metamorph_engine.voice.base import VoicePipeline
+from metamorph_engine.webrtc.manager import TransportFactory, WebRtcSessionController
+from metamorph_engine.webrtc.runtime import GstRuntime
 
 logger = logging.getLogger("metamorph_engine.main")
 
@@ -48,6 +50,7 @@ def create_app(
     asset_transport: httpx.AsyncBaseTransport | None = None,
     voice_pipeline_factory: Callable[[EngineSettings], VoicePipeline] | None = None,
     video_pipeline_factory: Callable[[EngineSettings], VideoPipeline] | None = None,
+    webrtc_transport_factory: TransportFactory | None = None,
 ) -> FastAPI:
     """Create and wire a configured FastAPI unified inference application."""
     cfg = settings or get_settings()
@@ -59,12 +62,28 @@ def create_app(
         voice_pipeline_factory=voice_pipeline_factory,
         video_pipeline_factory=video_pipeline_factory,
     )
+
+    webrtc_holder: list[WebRtcSessionController] = []
+
+    async def _teardown_all() -> None:
+        if webrtc_holder:
+            await webrtc_holder[0].shutdown()
+        await session_manager.shutdown_pipelines()
+
     lifecycle = InstanceLifecycleManager(
         cfg,
         shutdown_callback=shutdown_callback,
         webhook_transport=webhook_transport,
-        on_teardown=session_manager.shutdown_pipelines,
+        on_teardown=_teardown_all,
     )
+    webrtc_controller = WebRtcSessionController(
+        settings=cfg,
+        authenticator=authenticator,
+        lifecycle=lifecycle,
+        session_manager=session_manager,
+        transport_factory=webrtc_transport_factory,
+    )
+    webrtc_holder.append(webrtc_controller)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
@@ -109,7 +128,9 @@ def create_app(
                 with contextlib.suppress(asyncio.CancelledError):
                     await startup_task
             await lifecycle.cancel_timers()
+            await webrtc_controller.shutdown()
             await session_manager.shutdown_pipelines()
+            GstRuntime.stop_if_running()
 
     application = FastAPI(
         title="metamorph-engine",
@@ -122,6 +143,7 @@ def create_app(
     application.state.asset_loader = asset_loader
     application.state.session_manager = session_manager
     application.state.lifecycle = lifecycle
+    application.state.webrtc = webrtc_controller
 
     application.add_middleware(
         CORSMiddleware,
@@ -133,7 +155,7 @@ def create_app(
 
     application.include_router(system_router)
     application.include_router(session_router)
-    application.include_router(ws_router)
+    application.include_router(webrtc_router)
     return application
 
 
@@ -170,9 +192,6 @@ def run() -> None:
         workers=1,
         loop="uvloop",
         http="httptools",
-        ws="websockets-sansio",
-        ws_max_size=cfg.ws_max_size_bytes,
-        ws_per_message_deflate=False,
         access_log=cfg.access_log,
         log_level=cfg.log_level,
     )
