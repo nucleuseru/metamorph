@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 from _testing import SAMPLE_OFFER_SDP, mint_jwt
 from conftest import build_engine_test_settings, create_mock_engine_app
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -16,7 +17,11 @@ from metamorph_engine.webrtc.codecs import (
     format_turn_uri,
     parse_offer_sdp_codecs,
 )
-from metamorph_engine.webrtc.runtime import _load_gst_modules
+from metamorph_engine.webrtc.runtime import (
+    _load_gst_modules,
+    assert_gstreamer_available,
+    is_gstreamer_available,
+)
 
 
 def test_turn_and_stun_uri_percent_encoding() -> None:
@@ -218,3 +223,31 @@ def test_parse_offer_sdp_codecs_handles_bundle_only_port_zero() -> None:
     assert rejected.has_video is True
     assert rejected.has_audio is False
     assert rejected.media_order == ("video",)
+
+
+def test_assert_gstreamer_available_reports_missing_elements_and_version() -> None:
+    """assert_gstreamer_available surfaces missing elements instead of failing silently."""
+    available = {"webrtcbin", "opusenc"}
+    fake_gst = SimpleNamespace(
+        is_initialized=lambda: True,
+        init=lambda _arg: None,
+        version_string=lambda: "GStreamer 1.24.2",
+        ElementFactory=SimpleNamespace(find=lambda name: object() if name in available else None),
+    )
+    fake_mods = (None, None, fake_gst, None, None, None, None)
+
+    with patch("metamorph_engine.webrtc.runtime._load_gst_modules", return_value=fake_mods):
+        assert assert_gstreamer_available(("webrtcbin", "opusenc")) == "GStreamer 1.24.2"
+        assert is_gstreamer_available() is True
+        with pytest.raises(RuntimeError, match="x264enc"):
+            assert_gstreamer_available(("webrtcbin", "x264enc"))
+
+    with (
+        patch(
+            "metamorph_engine.webrtc.runtime._load_gst_modules",
+            side_effect=ImportError("Namespace GLib not available"),
+        ),
+    ):
+        assert is_gstreamer_available() is False
+        with pytest.raises(ImportError, match="Namespace GLib not available"):
+            assert_gstreamer_available()

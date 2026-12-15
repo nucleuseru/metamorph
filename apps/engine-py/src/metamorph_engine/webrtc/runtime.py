@@ -36,14 +36,28 @@ def _load_gst_modules() -> tuple[Any, Any, Any, Any, Any, Any, Any]:
     )
 
 
+def assert_gstreamer_available(
+    required_elements: tuple[str, ...] = ("webrtcbin",),
+) -> str:
+    """Load PyGObject/GStreamer and raise with full diagnostics if anything is missing."""
+    _, _, gst, _, _, _, _ = _load_gst_modules()
+    if not gst.is_initialized():
+        gst.init(None)
+    missing = [name for name in required_elements if gst.ElementFactory.find(name) is None]
+    if missing:
+        raise RuntimeError(
+            f"Missing required GStreamer element(s) ({gst.version_string()}): {', '.join(missing)}"
+        )
+    return str(gst.version_string())
+
+
 def is_gstreamer_available() -> bool:
     """Return True when PyGObject and GStreamer `webrtcbin` are installed and loadable."""
     try:
-        _, _, gst, _, _, _, _ = _load_gst_modules()
-        if not gst.is_initialized():
-            gst.init(None)
-        return gst.ElementFactory.find("webrtcbin") is not None
-    except Exception:
+        assert_gstreamer_available(("webrtcbin",))
+        return True
+    except Exception as exc:
+        logger.debug("GStreamer WebRTC runtime unavailable: %s", exc, exc_info=True)
         return False
 
 

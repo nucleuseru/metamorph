@@ -51,7 +51,9 @@ concurrency:
 jobs:
   test:
     name: Test & Lint Python Engines
-    runs-on: ubuntu-latest
+    # Pin Ubuntu 24.04 LTS: ships Python 3.12 matching .python-version so prebuilt python3-gi
+    # works out of the box without compiling PyGObject, and pairs with GStreamer 1.24 / GLib 2.80.
+    runs-on: ubuntu-24.04
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
@@ -124,22 +126,22 @@ jobs:
 
       - name: Install GStreamer & PyGObject for WebRTC loopback tests
         env:
-          DEBIAN_FRONTEND: noninteractive
           CACHE_HIT: ${{ steps.gst-cache.outputs.cache-hit }}
           GST_PKGS_STR: ${{ steps.gst-env.outputs.pkgs }}
         run: |
           set -euo pipefail
           DEB_DIR="$HOME/.cache/gst-debs"
           read -ra GST_PKGS <<< "$GST_PKGS_STR"
+          APT_ENV=(sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l)
 
           if [ "$CACHE_HIT" = "true" ] && compgen -G "$DEB_DIR/*.deb" >/dev/null; then
-            sudo -E dpkg --force-unsafe-io -i "$DEB_DIR"/*.deb || {
-              sudo apt-get update -qq
-              sudo -E apt-get -f install -y -qq --no-install-recommends \
+            "${APT_ENV[@]}" dpkg --force-unsafe-io -i "$DEB_DIR"/*.deb || {
+              "${APT_ENV[@]}" apt-get update -qq
+              "${APT_ENV[@]}" apt-get -f install -y -qq --no-install-recommends \
                 -o APT::Sandbox::User=root \
                 -o Dpkg::Options::="--force-unsafe-io" \
                 -o Dir::Cache::archives="$DEB_DIR"
-              sudo -E apt-get install -y -qq --no-install-recommends \
+              "${APT_ENV[@]}" apt-get install -y -qq --no-install-recommends \
                 -o APT::Sandbox::User=root \
                 -o Dpkg::Options::="--force-unsafe-io" \
                 -o Dir::Cache::archives="$DEB_DIR" \
@@ -147,8 +149,8 @@ jobs:
             }
           else
             mkdir -p "$DEB_DIR/partial"
-            sudo apt-get update -qq
-            sudo -E apt-get install -y -qq --no-install-recommends \
+            "${APT_ENV[@]}" apt-get update -qq
+            "${APT_ENV[@]}" apt-get install -y -qq --no-install-recommends \
               -o APT::Sandbox::User=root \
               -o Dpkg::Options::="--force-unsafe-io" \
               -o APT::Keep-Downloaded-Packages=true \
@@ -163,14 +165,19 @@ jobs:
           if [ -n "$SOABI" ] && [ -f "/usr/lib/python3/dist-packages/gi/_gi.${SOABI}.so" ]; then
             echo "/usr/lib/python3/dist-packages" > "$SITE_DIR/system_gi.pth"
           else
-            sudo apt-get update -qq
-            sudo -E apt-get install -y -qq --no-install-recommends \
+            "${APT_ENV[@]}" apt-get update -qq
+            "${APT_ENV[@]}" apt-get install -y -qq --no-install-recommends \
               -o Dpkg::Options::="--force-unsafe-io" \
               pkg-config gcc meson ninja-build libgirepository1.0-dev libcairo2-dev
-            uv pip install "PyGObject==3.50.0"
+            uv pip install "PyGObject>=3.50.2,<3.51"
           fi
 
-          uv run --no-sync python -c "from metamorph_engine.webrtc.runtime import is_gstreamer_available; assert is_gstreamer_available()"
+          uv run --no-sync python -c '
+          import sys, gi
+          from metamorph_engine.webrtc.runtime import assert_gstreamer_available
+          ver = assert_gstreamer_available(("webrtcbin", "x264enc", "avdec_h264", "opusenc", "opusdec"))
+          print(f"GStreamer ready: {ver} (python={sys.executable}, gi={gi.__file__})")
+          '
 
       - name: Run pytest (including GStreamer WebRTC loopback)
         run: uv run --no-sync pytest -v
