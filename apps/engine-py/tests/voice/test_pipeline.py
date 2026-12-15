@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import sys
 
 import numpy as np
@@ -13,7 +14,7 @@ from metamorph_engine.voice.dsp import (
     prepare_reference_audio,
     soft_limit_audio,
 )
-from metamorph_engine.voice.seedvc import _ensure_librosa_importable
+from metamorph_engine.voice.seedvc import _ensure_dac_importable, _ensure_librosa_importable
 
 
 def test_decode_and_encode_pcm_roundtrip_and_sanitization() -> None:
@@ -115,6 +116,25 @@ def test_seedvc_librosa_mel_shim_overrides_installed_librosa(
     mel = librosa_filters.mel(sr=22050, n_fft=1024, n_mels=80, fmin=0, fmax=8000)
     assert mel.shape == (80, 513)
     assert mel.dtype == np.float32
+
+
+def test_seedvc_shims_set_valid_module_specs_for_find_spec(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify shimmed librosa/dac modules have valid __spec__ so diffusers find_spec works."""
+    for name in ("librosa", "librosa.filters", "dac", "dac.nn", "dac.nn.quantize"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+
+    _ensure_librosa_importable()
+    assert importlib.util.find_spec("librosa") is not None
+    assert importlib.util.find_spec("librosa.filters") is not None
+    assert importlib.util.find_spec("librosa.nonexistent") is None
+
+    _ensure_dac_importable()
+    assert importlib.util.find_spec("dac") is not None
+    assert importlib.util.find_spec("dac.nn") is not None
+    assert importlib.util.find_spec("dac.nn.quantize") is not None
+    assert importlib.util.find_spec("dac.nonexistent") is None
 
 
 def test_voice_cuda_graph_caches_fallback_to_eager_on_cpu() -> None:

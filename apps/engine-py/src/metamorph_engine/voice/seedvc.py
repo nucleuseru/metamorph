@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import importlib.machinery
 import importlib.util
 import logging
 import sys
@@ -133,6 +134,15 @@ def _load_xlsr_model(
     return feat_ext, w2v
 
 
+def _make_shim_module(name: str, *, is_package: bool = False) -> Any:
+    """Create a synthetic module with a valid `__spec__` so `importlib.util.find_spec` succeeds."""
+    mod: Any = types.ModuleType(name)
+    mod.__spec__ = importlib.machinery.ModuleSpec(name, loader=None, is_package=is_package)
+    if is_package:
+        mod.__path__ = []
+    return mod
+
+
 def _ensure_dac_importable() -> None:
     """Provide a stub `dac.nn.quantize.VectorQuantize` when descript-audio-codec is absent.
 
@@ -143,9 +153,9 @@ def _ensure_dac_importable() -> None:
     if "dac.nn.quantize" in sys.modules or importlib.util.find_spec("dac") is not None:
         return
 
-    dac_mod: Any = types.ModuleType("dac")
-    dac_nn_mod: Any = types.ModuleType("dac.nn")
-    dac_quantize_mod: Any = types.ModuleType("dac.nn.quantize")
+    dac_mod = _make_shim_module("dac", is_package=True)
+    dac_nn_mod = _make_shim_module("dac.nn", is_package=True)
+    dac_quantize_mod = _make_shim_module("dac.nn.quantize")
 
     class _UnavailableVectorQuantize:
         def __init__(self, *args: object, **kwargs: object) -> None:
@@ -223,8 +233,8 @@ def _ensure_librosa_importable() -> None:
     if "librosa.filters" in sys.modules:
         return
 
-    librosa_mod: Any = types.ModuleType("librosa")
-    librosa_filters_mod: Any = types.ModuleType("librosa.filters")
+    librosa_mod = _make_shim_module("librosa", is_package=True)
+    librosa_filters_mod = _make_shim_module("librosa.filters")
     librosa_filters_mod.mel = _slaney_mel_filterbank
     librosa_mod.filters = librosa_filters_mod
     sys.modules["librosa"] = librosa_mod
