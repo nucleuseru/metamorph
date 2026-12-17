@@ -143,9 +143,29 @@ RUN --mount=type=bind,source=pyproject.toml,target=/app/pyproject.toml \
         /opt/uv-python/*/lib/python3.12/tkinter \
         /opt/uv-python/*/lib/python3.12/ensurepip \
     && find /app/.venv/lib/python3.12/site-packages /opt/uv-python -type f -name '*.a' -delete \
+    && find /app/.venv/lib/python3.12/site-packages -type d -name 'tests' -prune -exec rm -rf {} + \
     && find /app/.venv/lib/python3.12/site-packages /opt/uv-python -type d -name '__pycache__' -prune -exec rm -rf {} + \
     && find /app/.venv/lib/python3.12/site-packages /opt/uv-python -type f -name '*.pyc' -delete \
-    && python -c "import torch, torchvision, torchaudio, joyomni_ops, silero_vad"
+    && python -B -c "import torch, torchvision, torchaudio, joyomni_ops, silero_vad" \
+    && mkdir -p /stage/venv-nvidia/lib/python3.12/site-packages \
+                /stage/venv-torch/lib/python3.12/site-packages \
+    && mv /app/.venv/lib/python3.12/site-packages/nvidia \
+          /stage/venv-nvidia/lib/python3.12/site-packages/ \
+    && for pkg in torch torchvision torchaudio triton; do \
+        if [ -e "/app/.venv/lib/python3.12/site-packages/${pkg}" ]; then \
+            mv "/app/.venv/lib/python3.12/site-packages/${pkg}" \
+               /stage/venv-torch/lib/python3.12/site-packages/; \
+        fi; \
+    done
+
+# 6) Assemble pre-cleaned vendor tree so runtime copies it in a single whiteout-free layer
+COPY vendor/seed-vc/modules /stage/vendor/seed-vc/modules
+COPY vendor/seed-vc/campplus_cn_common.bin /stage/vendor/seed-vc/campplus_cn_common.bin
+COPY vendor/seed-vc/configs/hifigan.yml /stage/vendor/seed-vc/configs/hifigan.yml
+COPY vendor/seed-vc/configs/presets/config_dit_mel_seed_uvit_xlsr_tiny.yml /stage/vendor/seed-vc/configs/presets/config_dit_mel_seed_uvit_xlsr_tiny.yml
+COPY vendor/JoyAI-Video-Edit/deploy /stage/vendor/JoyAI-Video-Edit/deploy
+
+RUN rm -rf /stage/vendor/JoyAI-Video-Edit/deploy/joyomni_ops /stage/vendor/JoyAI-Video-Edit/deploy/*.patch
 
 # ==============================================================================
 # Stage 2: Final unified GPU runtime image (JoyAI-Video-Edit + Seed-VC on ubuntu:22.04)
@@ -201,22 +221,19 @@ RUN --mount=type=cache,id=apt-ubuntu22-cache,target=/var/cache/apt,sharing=locke
         libcairo2 \
         libgirepository-1.0-1 \
         libglib2.0-0 \
-        zstd
+        zstd \
+    && rm -rf /usr/share/doc/* /usr/share/man/* /usr/share/info/* /usr/share/locale/* /var/log/* \
+    && mkdir -p /models/checkpoints /tmp/metamorph-cache
 
 WORKDIR /app
 
-# Coldest / largest layers first
-COPY --from=builder /models /models
+# Coldest / balanced layers first for 3x parallel Docker pulls & download/extract pipelining
 COPY --from=builder /opt/uv-python /opt/uv-python
+COPY --from=builder /models /models
+COPY --from=builder /stage/venv-nvidia /app/.venv
+COPY --from=builder /stage/venv-torch /app/.venv
 COPY --from=builder /app/.venv /app/.venv
-COPY vendor/seed-vc/modules ./vendor/seed-vc/modules
-COPY vendor/seed-vc/campplus_cn_common.bin ./vendor/seed-vc/campplus_cn_common.bin
-COPY vendor/seed-vc/configs/hifigan.yml ./vendor/seed-vc/configs/hifigan.yml
-COPY vendor/seed-vc/configs/presets/config_dit_mel_seed_uvit_xlsr_tiny.yml ./vendor/seed-vc/configs/presets/config_dit_mel_seed_uvit_xlsr_tiny.yml
-COPY vendor/JoyAI-Video-Edit/deploy ./vendor/JoyAI-Video-Edit/deploy
-
-RUN rm -rf /app/vendor/JoyAI-Video-Edit/deploy/joyomni_ops /app/vendor/JoyAI-Video-Edit/deploy/*.patch \
-    && mkdir -p /models/checkpoints /tmp/metamorph-cache
+COPY --from=builder /stage/vendor /app/vendor
 
 # Hottest source layers last (editable install only adds ~20 KB metadata on top of cached .venv)
 COPY apps/engine-py/pyproject.toml ./apps/engine-py/pyproject.toml
@@ -227,7 +244,7 @@ RUN --mount=from=uv-bin,source=/uv,target=/usr/local/bin/uv \
     --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
     UV_LINK_MODE=copy uv pip install --python /app/.venv/bin/python --no-deps \
         --editable ./apps/engine-py \
-    && python -c "from pathlib import Path; import gc, torch, torchvision, torchaudio, transformers, diffusers, cv2, numpy, PIL, scipy, munch, metamorph_engine, metamorph_engine.main, joyomni_ops, sageattention; from metamorph_engine.webrtc.codecs import extract_i420_from_sample, make_i420_gst_buffer; from metamorph_engine.webrtc.runtime import GstRuntime, is_gstreamer_available; assert is_gstreamer_available(); rt = GstRuntime.get(); assert all(rt.Gst.ElementFactory.find(x) is not None for x in ('webrtcbin', 'dtlssrtpenc', 'dtlssrtpdec', 'sctpenc', 'sctpdec', 'nicesrc', 'nicesink', 'x264enc', 'avdec_h264', 'rtph264pay', 'rtph264depay', 'aspectratiocrop', 'opusenc', 'opusdec', 'rtpopuspay', 'rtpopusdepay')); crop = rt.Gst.ElementFactory.make('aspectratiocrop', None); rt.Gst.util_set_object_arg(crop, 'aspect-ratio', '16/9'); frame = numpy.zeros((180, 160), dtype=numpy.uint8); buf = make_i420_gst_buffer(rt.Gst, rt.GstVideo, frame, 160, 120, 0, 66000000); caps = rt.Gst.Caps.from_string('video/x-raw,format=I420,width=160,height=120,framerate=15/1'); out = extract_i420_from_sample(rt.Gst.Sample.new(buf, caps, None, None), rt.Gst, rt.GstVideo); assert out is not None and out[1:] == (160, 120); del out, buf, crop; gc.collect(); version = rt.Gst.version_string(); GstRuntime.stop_if_running(); assert Path('/usr/lib/x86_64-linux-gnu/gstreamer-1.0/libgstnvcodec.so').is_file(); assert Path('/app/vendor/seed-vc/configs/hifigan.yml').is_file(); assert Path('/models/DiT_uvit_tat_xlsr_ema.pth').is_file(); assert Path('/models/hift.pt').is_file(); assert Path('/models/span_x2.safetensors').is_file(); assert numpy.__version__ == '2.2.6' and PIL.__version__ == '12.2.0'; print('engine runtime ok:', torch.__version__, version, numpy.__version__, PIL.__version__)"
+    && python -B -c "from pathlib import Path; import gc, torch, torchvision, torchaudio, transformers, diffusers, cv2, numpy, PIL, scipy, munch, metamorph_engine, metamorph_engine.main, joyomni_ops, sageattention; from metamorph_engine.webrtc.codecs import extract_i420_from_sample, make_i420_gst_buffer; from metamorph_engine.webrtc.runtime import GstRuntime, is_gstreamer_available; assert is_gstreamer_available(); rt = GstRuntime.get(); assert all(rt.Gst.ElementFactory.find(x) is not None for x in ('webrtcbin', 'dtlssrtpenc', 'dtlssrtpdec', 'sctpenc', 'sctpdec', 'nicesrc', 'nicesink', 'x264enc', 'avdec_h264', 'rtph264pay', 'rtph264depay', 'aspectratiocrop', 'opusenc', 'opusdec', 'rtpopuspay', 'rtpopusdepay')); crop = rt.Gst.ElementFactory.make('aspectratiocrop', None); rt.Gst.util_set_object_arg(crop, 'aspect-ratio', '16/9'); frame = numpy.zeros((180, 160), dtype=numpy.uint8); buf = make_i420_gst_buffer(rt.Gst, rt.GstVideo, frame, 160, 120, 0, 66000000); caps = rt.Gst.Caps.from_string('video/x-raw,format=I420,width=160,height=120,framerate=15/1'); out = extract_i420_from_sample(rt.Gst.Sample.new(buf, caps, None, None), rt.Gst, rt.GstVideo); assert out is not None and out[1:] == (160, 120); del out, buf, crop; gc.collect(); version = rt.Gst.version_string(); GstRuntime.stop_if_running(); assert Path('/usr/lib/x86_64-linux-gnu/gstreamer-1.0/libgstnvcodec.so').is_file(); assert Path('/app/vendor/seed-vc/configs/hifigan.yml').is_file(); assert Path('/models/DiT_uvit_tat_xlsr_ema.pth').is_file(); assert Path('/models/hift.pt').is_file(); assert Path('/models/span_x2.safetensors').is_file(); assert numpy.__version__ == '2.2.6' and PIL.__version__ == '12.2.0'; print('engine runtime ok:', torch.__version__, version, numpy.__version__, PIL.__version__)"
 
 EXPOSE 8000
 
