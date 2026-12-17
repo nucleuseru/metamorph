@@ -110,6 +110,11 @@ export interface ManagedProviderInstance {
   readonly createdAtMs: number | null;
 }
 
+export interface StartInstanceResult {
+  readonly started: boolean;
+  readonly reason?: string | undefined;
+}
+
 export interface GpuProvider {
   readonly name: ProviderName;
   readonly provision: (
@@ -118,6 +123,13 @@ export interface GpuProvider {
   readonly getStatus: (
     providerInstanceId: string,
   ) => Effect.Effect<ProviderInstanceStatus, ProviderUnavailableError>;
+  /** Stops compute billing while keeping container disk intact for warm-pool reuse. */
+  readonly stop?: (providerInstanceId: string) => Effect.Effect<void, ProviderUnavailableError>;
+  /** Resumes a previously stopped warm-pool instance, returning `{ started: false }` if unavailable. */
+  readonly start?: (
+    providerInstanceId: string,
+    options?: { readonly sessionId?: string | undefined },
+  ) => Effect.Effect<StartInstanceResult, ProviderUnavailableError>;
   readonly terminate: (providerInstanceId: string) => Effect.Effect<void, ProviderUnavailableError>;
   readonly listManaged: Effect.Effect<
     ReadonlyArray<ManagedProviderInstance>,

@@ -158,7 +158,7 @@ export const makeSessionHelpers = Effect.gen(function* () {
           tokenService
             .mintSessionToken({
               userId: record.userId,
-              instanceId: record.id,
+              instanceId: record.authAudience ?? record.id,
               modalities: record.modalities,
             })
             .pipe(Effect.orElseSucceed(() => null)),
@@ -289,22 +289,25 @@ export const makeSessionHelpers = Effect.gen(function* () {
 
   const mintShortLivedToken = (
     userId: string,
-    record: Pick<EngineInstanceRecord, "id" | "modalities">,
+    record: Pick<EngineInstanceRecord, "id" | "authAudience" | "modalities">,
   ) =>
     tokenService
       .mintSessionToken({
         userId,
-        instanceId: record.id,
+        instanceId: record.authAudience ?? record.id,
         modalities: record.modalities,
         ttlSeconds: 120,
       })
       .pipe(Effect.orDie);
 
-  const mintPeerToken = (userId: string, record: Pick<EngineInstanceRecord, "id" | "modalities">) =>
+  const mintPeerToken = (
+    userId: string,
+    record: Pick<EngineInstanceRecord, "id" | "authAudience" | "modalities">,
+  ) =>
     tokenService
       .mintSessionToken({
         userId,
-        instanceId: record.id,
+        instanceId: record.authAudience ?? record.id,
         modalities: record.modalities,
       })
       .pipe(Effect.orDie);

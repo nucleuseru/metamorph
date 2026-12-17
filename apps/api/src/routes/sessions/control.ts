@@ -56,7 +56,7 @@ export const makeSessionControlHandlers = <R>(
           return yield* tokenService
             .mintSessionToken({
               userId: user.id,
-              instanceId: found.id,
+              instanceId: found.authAudience ?? found.id,
               modalities: [...requestedModalities],
               ttlSeconds: payload?.ttlSeconds,
             })

@@ -27,6 +27,7 @@ import { ProviderRegistry } from "./provider.ts";
 import { buildEngineEnv, resolveHardwareProfile } from "./sizing.ts";
 import { InstanceStore, type EngineInstanceRecord } from "./store.ts";
 import { MachineTelemetryStore, noopMachineTelemetryStore } from "./telemetry.ts";
+import { WarmPoolStore, computeWarmPoolProfileKey, type WarmPoolRecord } from "./warm-pool.ts";
 import { parseEngineLogBatch, parseWebhookEvent, verifyWebhookSignature } from "./webhooks.ts";
 
 export interface ProvisionSessionInput {
@@ -142,6 +143,15 @@ export class EngineOrchestrator extends Context.Service<
       const serviceScope = yield* Effect.scope;
       const telemetryOpt = yield* Effect.serviceOption(MachineTelemetryStore);
       const telemetry = Option.getOrElse(telemetryOpt, () => noopMachineTelemetryStore);
+      const warmPoolOpt = yield* Effect.serviceOption(WarmPoolStore);
+      const warmPool = Option.getOrUndefined(warmPoolOpt);
+
+      const resolveSessionForEngineRoute = (routeId: string) =>
+        Effect.gen(function* () {
+          const activeMatch = yield* store.findActiveByAuthAudience(routeId);
+          if (activeMatch !== null) return activeMatch;
+          return yield* store.getById(routeId);
+        });
 
       const recordPullTelemetry = (record: EngineInstanceRecord, runningAtMs: number) => {
         if (!record.providerMachineId) return Effect.void;
@@ -235,14 +245,80 @@ export class EngineOrchestrator extends Context.Service<
             );
         });
 
+      const tryParkInWarmPool = Effect.fn("EngineOrchestrator.tryParkInWarmPool")(function* (
+        record: EngineInstanceRecord,
+        endedAt: Date,
+      ): Effect.fn.Return<boolean> {
+        if (
+          !warmPool ||
+          config.warmPoolMaxStopped <= 0 ||
+          config.warmPoolTtlS <= 0 ||
+          record.readyAt === null ||
+          record.authAudience === null ||
+          record.profileKey === null
+        ) {
+          return false;
+        }
+        const provider = registry.get(record.provider);
+        if (!provider?.stop || !provider.start) return false;
+
+        const currentStandby = yield* warmPool.countStandby.pipe(
+          Effect.orElseSucceed(() => config.warmPoolMaxStopped),
+        );
+        if (currentStandby >= config.warmPoolMaxStopped) {
+          return false;
+        }
+
+        const stopRes = yield* provider.stop(record.providerInstanceId).pipe(Effect.result);
+        if (stopRes._tag === "Failure") {
+          yield* Effect.logWarning(
+            `Failed to stop ${record.provider} instance '${record.providerInstanceId}' for warm pool; terminating instead: ${stopRes.failure.message}`,
+          );
+          return false;
+        }
+
+        const expiresAt = new Date(endedAt.getTime() + config.warmPoolTtlS * 1000);
+        const addRes = yield* warmPool
+          .add({
+            id: record.authAudience,
+            provider: record.provider,
+            providerInstanceId: record.providerInstanceId,
+            providerMachineId: record.providerMachineId,
+            providerHostId: record.providerHostId,
+            gpuType: record.gpuType,
+            image: record.image,
+            profileKey: record.profileKey,
+            webhookSecret: record.webhookSecret,
+            hourlyRateUsd: record.hourlyRateUsd,
+            stoppedAt: endedAt,
+            expiresAt,
+          })
+          .pipe(Effect.result);
+
+        if (addRes._tag === "Failure") {
+          yield* Effect.logWarning(
+            `Failed to persist warm pool slot '${record.authAudience}'; terminating instance '${record.providerInstanceId}': ${addRes.failure.message}`,
+          );
+          return false;
+        }
+
+        yield* Effect.logInfo(
+          `Parked ${record.provider} instance '${record.providerInstanceId}' in warm pool (slot=${record.authAudience}, ttl=${config.warmPoolTtlS}s)`,
+        );
+        return true;
+      });
+
       const finalizeSession = Effect.fn("EngineOrchestrator.finalizeSession")(function* (
         record: EngineInstanceRecord,
         status: "failed" | "stopped",
         reason: string,
       ) {
-        yield* terminateProviderSafely(record.provider, record.providerInstanceId);
         const nowMillis = yield* Clock.currentTimeMillis;
         const endedAt = new Date(nowMillis);
+        const parked = status === "stopped" ? yield* tryParkInWarmPool(record, endedAt) : false;
+        if (!parked) {
+          yield* terminateProviderSafely(record.provider, record.providerInstanceId);
+        }
         if (status === "failed" && record.readyAt === null) {
           yield* recordFailureTelemetry(record, reason, nowMillis);
         }
@@ -498,40 +574,143 @@ export class EngineOrchestrator extends Context.Service<
           imageOverride: config.allowOverrides ? input.imageOverride : undefined,
         });
 
-        const webhookSecret = Hex.encode(SecureRandom.randomBytesUnsafe(32));
-        const webhookUrl = config.webhookBaseUrl
-          ? `${config.webhookBaseUrl}/internal/webhooks/engine/${sessionId}`
-          : undefined;
+        const canUseWarmPool =
+          warmPool !== undefined &&
+          config.warmPoolMaxStopped > 0 &&
+          config.warmPoolTtlS > 0 &&
+          hardware.enableVideo &&
+          !input.imageOverride;
+        const profileKey = canUseWarmPool ? computeWarmPoolProfileKey(hardware) : null;
 
-        const env = buildEngineEnv({
-          instanceId: sessionId,
-          userId: input.userId,
-          hardware,
-          webhookUrl,
-          webhookSecret,
-          config,
-          idleTimeoutS: config.idleTimeoutS,
-          disconnectTimeoutS: config.disconnectTimeoutS,
-          initialPrompt: hardware.enableVideo ? (input.initialPrompt ?? undefined) : undefined,
-          initialRefImageUrl: hardware.enableVideo
-            ? (input.initialRefImageUrl ?? undefined)
-            : undefined,
-          initialRefAudioUrl: hardware.enableVoice
-            ? (input.initialRefAudioUrl ?? undefined)
-            : undefined,
-        });
+        let claimedWarmSlot: WarmPoolRecord | null = null;
+        if (canUseWarmPool && warmPool && profileKey) {
+          const candidateProviders =
+            preferredProvider !== undefined
+              ? [registry.get(preferredProvider)].filter((p): p is NonNullable<typeof p> =>
+                  Boolean(p?.stop && p.start),
+                )
+              : registry.list().filter((p) => Boolean(p.stop && p.start));
 
-        const provisioned = yield* registry.provisionWithFailover(
-          {
+          const claimNowMs = yield* Clock.currentTimeMillis;
+          for (const provider of candidateProviders) {
+            if (!provider.start) continue;
+            for (let attempt = 0; attempt < 3; attempt++) {
+              const slot = yield* warmPool
+                .claim({ provider: provider.name, profileKey, nowMs: claimNowMs })
+                .pipe(Effect.orElseSucceed(() => null));
+              if (!slot) break;
+
+              const startRes = yield* provider
+                .start(slot.providerInstanceId, { sessionId })
+                .pipe(Effect.result);
+
+              if (startRes._tag === "Success" && startRes.success.started) {
+                yield* warmPool.remove(slot.id).pipe(Effect.ignore);
+                claimedWarmSlot = slot;
+                yield* Effect.logInfo(
+                  `Reclaimed warm ${slot.provider} instance '${slot.providerInstanceId}' for session '${sessionId}' (slot=${slot.id})`,
+                );
+                break;
+              }
+
+              const reason =
+                startRes._tag === "Failure"
+                  ? startRes.failure.message
+                  : (startRes.success.reason ?? "unavailable");
+              yield* Effect.logWarning(
+                `Warm pool instance '${slot.providerInstanceId}' could not restart (${reason}); evicting and terminating`,
+              );
+              yield* warmPool.remove(slot.id).pipe(Effect.ignore);
+              yield* terminateProviderSafely(slot.provider, slot.providerInstanceId);
+            }
+            if (claimedWarmSlot) break;
+          }
+        }
+
+        let provisionedProvider: ProviderName;
+        let provisionedInstanceId: string;
+        let provisionedMachineId: string | null;
+        let provisionedHostId: string | null;
+        let provisionedGpuType: string;
+        let provisionedHourlyRateUsd: number | null;
+        let provisionedHttpUrl: string | null;
+        let provisionedTlsSupported: boolean;
+        let webhookSecret: string;
+        let authAudience: string | null;
+        let sessionProfileKey: string | null;
+
+        if (claimedWarmSlot) {
+          provisionedProvider = claimedWarmSlot.provider;
+          provisionedInstanceId = claimedWarmSlot.providerInstanceId;
+          provisionedMachineId = claimedWarmSlot.providerMachineId;
+          provisionedHostId = claimedWarmSlot.providerHostId;
+          provisionedGpuType = claimedWarmSlot.gpuType;
+          provisionedHourlyRateUsd = claimedWarmSlot.hourlyRateUsd;
+          provisionedHttpUrl = null;
+          provisionedTlsSupported = false;
+          webhookSecret = claimedWarmSlot.webhookSecret;
+          authAudience = claimedWarmSlot.id;
+          sessionProfileKey = claimedWarmSlot.profileKey;
+        } else {
+          const hasPoolableProvider =
+            canUseWarmPool &&
+            (preferredProvider !== undefined
+              ? Boolean(
+                  registry.get(preferredProvider)?.stop && registry.get(preferredProvider)?.start,
+                )
+              : registry.list().some((p) => Boolean(p.stop && p.start)));
+
+          webhookSecret = Hex.encode(SecureRandom.randomBytesUnsafe(32));
+          const webhookUrl = config.webhookBaseUrl
+            ? `${config.webhookBaseUrl}/internal/webhooks/engine/${sessionId}`
+            : undefined;
+
+          const env = buildEngineEnv({
             instanceId: sessionId,
             userId: input.userId,
-            modalities: uniqueModalities,
-            quality: input.quality,
             hardware,
-            env,
-          },
-          preferredProvider,
-        );
+            webhookUrl,
+            webhookSecret,
+            config,
+            idleTimeoutS: config.idleTimeoutS,
+            disconnectTimeoutS: config.disconnectTimeoutS,
+            initialPrompt: hardware.enableVideo ? (input.initialPrompt ?? undefined) : undefined,
+            initialRefImageUrl: hardware.enableVideo
+              ? (input.initialRefImageUrl ?? undefined)
+              : undefined,
+            initialRefAudioUrl: hardware.enableVoice
+              ? (input.initialRefAudioUrl ?? undefined)
+              : undefined,
+            poolable: hasPoolableProvider,
+          });
+
+          const provisioned = yield* registry.provisionWithFailover(
+            {
+              instanceId: sessionId,
+              userId: input.userId,
+              modalities: uniqueModalities,
+              quality: input.quality,
+              hardware,
+              env,
+            },
+            preferredProvider,
+          );
+
+          const selectedProvider = registry.get(provisioned.provider);
+          const isSlotPoolable =
+            hasPoolableProvider && Boolean(selectedProvider?.stop && selectedProvider.start);
+
+          provisionedProvider = provisioned.provider;
+          provisionedInstanceId = provisioned.providerInstanceId;
+          provisionedMachineId = provisioned.providerMachineId ?? null;
+          provisionedHostId = provisioned.providerHostId ?? null;
+          provisionedGpuType = provisioned.gpuType;
+          provisionedHourlyRateUsd = provisioned.hourlyRateUsd;
+          provisionedHttpUrl = provisioned.httpUrl;
+          provisionedTlsSupported = provisioned.tlsSupported;
+          authAudience = isSlotPoolable ? sessionId : null;
+          sessionProfileKey = isSlotPoolable ? profileKey : null;
+        }
 
         const record = yield* store
           .create({
@@ -541,16 +720,18 @@ export class EngineOrchestrator extends Context.Service<
             status: "provisioning",
             modalities: uniqueModalities,
             quality: input.quality,
-            provider: provisioned.provider,
-            providerInstanceId: provisioned.providerInstanceId,
-            providerMachineId: provisioned.providerMachineId ?? null,
-            providerHostId: provisioned.providerHostId ?? null,
-            gpuType: provisioned.gpuType,
+            provider: provisionedProvider,
+            providerInstanceId: provisionedInstanceId,
+            providerMachineId: provisionedMachineId,
+            providerHostId: provisionedHostId,
+            authAudience,
+            profileKey: sessionProfileKey,
+            gpuType: provisionedGpuType,
             image: hardware.image,
-            httpUrl: provisioned.httpUrl,
-            tlsSupported: provisioned.tlsSupported,
+            httpUrl: provisionedHttpUrl,
+            tlsSupported: provisionedTlsSupported,
             webhookSecret,
-            hourlyRateUsd: provisioned.hourlyRateUsd,
+            hourlyRateUsd: provisionedHourlyRateUsd,
             idleTimeoutS: config.idleTimeoutS,
             disconnectTimeoutS: config.disconnectTimeoutS,
             maxDurationS: config.maxSessionDurationS,
@@ -560,7 +741,7 @@ export class EngineOrchestrator extends Context.Service<
           })
           .pipe(
             Effect.onError(() =>
-              terminateProviderSafely(provisioned.provider, provisioned.providerInstanceId),
+              terminateProviderSafely(provisionedProvider, provisionedInstanceId),
             ),
           );
 
@@ -576,7 +757,7 @@ export class EngineOrchestrator extends Context.Service<
       const handleLogs: EngineOrchestratorShape["handleLogs"] = Effect.fn(
         "EngineOrchestrator.handleLogs",
       )(function* (instanceId: string, rawBody: Uint8Array, signatureHeader: string | undefined) {
-        const record = yield* store.getById(instanceId);
+        const record = yield* resolveSessionForEngineRoute(instanceId);
         if (record === null) {
           return yield* new InstanceNotFoundError({ instanceId });
         }
@@ -670,7 +851,7 @@ export class EngineOrchestrator extends Context.Service<
       const handleWebhook: EngineOrchestratorShape["handleWebhook"] = Effect.fn(
         "EngineOrchestrator.handleWebhook",
       )(function* (instanceId: string, rawBody: Uint8Array, signatureHeader: string | undefined) {
-        const record = yield* store.getById(instanceId);
+        const record = yield* resolveSessionForEngineRoute(instanceId);
         if (record === null) {
           return yield* new InstanceNotFoundError({ instanceId });
         }
@@ -810,12 +991,57 @@ export class EngineOrchestrator extends Context.Service<
           yield* probeAndAdvanceInstance(item, nowMs, { stopOnProviderStopped: true });
         }
 
+        // Expire TTL-elapsed, stale-claiming, or excess warm-pool standby instances
+        const trackedWarmSlotsByKey = new Map<string, WarmPoolRecord>();
+        if (warmPool) {
+          const allWarm = yield* warmPool.listAll.pipe(Effect.orElseSucceed(() => []));
+          let standbyKept = 0;
+          for (const slot of allWarm) {
+            const isExpired = slot.expiresAt.getTime() <= nowMs;
+            const isStaleClaim =
+              slot.status === "claiming" && nowMs - slot.updatedAt.getTime() > 60_000;
+            const isExcessStandby =
+              slot.status === "standby" && standbyKept >= config.warmPoolMaxStopped;
+
+            if (isExpired || isStaleClaim || isExcessStandby) {
+              const reason = isExpired
+                ? "ttl_expired"
+                : isStaleClaim
+                  ? "stale_claim"
+                  : "pool_cap_exceeded";
+              yield* Effect.logInfo(
+                `Terminating warm pool ${slot.provider} instance '${slot.providerInstanceId}' (slot=${slot.id}, reason=${reason})`,
+              );
+              yield* warmPool.remove(slot.id).pipe(Effect.ignore);
+              yield* terminateProviderSafely(slot.provider, slot.providerInstanceId);
+              continue;
+            }
+
+            if (slot.status === "standby") standbyKept += 1;
+            const key = `${slot.provider}:${slot.providerInstanceId}`;
+            knownProviderKeys.add(key);
+            trackedWarmSlotsByKey.set(key, slot);
+          }
+        }
+
         // Terminate orphan provider instances tagged as metamorph-* that have no active DB session
+        // or tracked warm-pool standby entry
         for (const provider of registry.list()) {
           const managed = yield* provider.listManaged.pipe(Effect.orElseSucceed(() => []));
           for (const inst of managed) {
-            if (inst.status === "terminated" || inst.status === "stopped") continue;
             const key = `${inst.provider}:${inst.providerInstanceId}`;
+            const warmSlot = trackedWarmSlotsByKey.get(key);
+            if (warmSlot && warmPool) {
+              if (inst.status === "terminated" || inst.status === "failed") {
+                yield* warmPool.remove(warmSlot.id).pipe(Effect.ignore);
+                if (inst.status === "failed") {
+                  yield* terminateProviderSafely(inst.provider, inst.providerInstanceId);
+                }
+              }
+              continue;
+            }
+
+            if (inst.status === "terminated") continue;
             if (knownProviderKeys.has(key)) continue;
 
             if (inst.instanceId !== null) {
@@ -833,7 +1059,7 @@ export class EngineOrchestrator extends Context.Service<
                 : config.orphanGracePeriodS + 1;
             if (ageS > config.orphanGracePeriodS) {
               yield* Effect.logWarning(
-                `Terminating orphan ${inst.provider} instance '${inst.providerInstanceId}' (instanceId=${inst.instanceId ?? "unknown"})`,
+                `Terminating orphan ${inst.provider} instance '${inst.providerInstanceId}' (instanceId=${inst.instanceId ?? "unknown"}, status=${inst.status})`,
               );
               yield* terminateProviderSafely(inst.provider, inst.providerInstanceId);
             }

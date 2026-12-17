@@ -101,6 +101,8 @@ export const engineSession = pgTable(
     providerInstanceId: text("provider_instance_id").notNull(),
     providerMachineId: text("provider_machine_id"),
     providerHostId: text("provider_host_id"),
+    authAudience: text("auth_audience"),
+    profileKey: text("profile_key"),
     gpuType: text("gpu_type").notNull(),
     image: text("image").notNull(),
     httpUrl: text("http_url"),
@@ -169,5 +171,39 @@ export const providerMachineStats = pgTable(
     primaryKey({ columns: [table.provider, table.machineId, table.image] }),
     index("provider_machine_stats_cached_idx").on(table.provider, table.image, table.imageCached),
     index("provider_machine_stats_host_idx").on(table.provider, table.hostId),
+  ],
+);
+
+/** Stopped warm-standby GPU containers preserving downloaded models/caches on disk between sessions. */
+export const warmPoolInstance = pgTable(
+  "warm_pool_instance",
+  {
+    id: text("id").primaryKey(),
+    provider: text("provider").$type<ProviderName>().notNull(),
+    providerInstanceId: text("provider_instance_id").notNull().unique(),
+    providerMachineId: text("provider_machine_id"),
+    providerHostId: text("provider_host_id"),
+    gpuType: text("gpu_type").notNull(),
+    image: text("image").notNull(),
+    profileKey: text("profile_key").notNull(),
+    webhookSecret: text("webhook_secret").notNull(),
+    hourlyRateUsd: doublePrecision("hourly_rate_usd"),
+    status: text("status").$type<"standby" | "claiming">().default("standby").notNull(),
+    stoppedAt: timestamp("stopped_at").notNull(),
+    expiresAt: timestamp("expires_at").notNull(),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at")
+      .defaultNow()
+      .$onUpdate(() => new Date())
+      .notNull(),
+  },
+  (table) => [
+    index("warm_pool_instance_claim_idx").on(
+      table.provider,
+      table.profileKey,
+      table.status,
+      table.expiresAt,
+    ),
+    index("warm_pool_instance_expires_idx").on(table.status, table.expiresAt),
   ],
 );

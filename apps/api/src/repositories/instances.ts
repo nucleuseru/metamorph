@@ -1,5 +1,5 @@
 import { TERMINAL_SESSION_STATUSES } from "@metamorph/shared";
-import { and, desc, eq, notInArray } from "drizzle-orm";
+import { and, desc, eq, notInArray, or } from "drizzle-orm";
 import { Effect, Layer } from "effect";
 
 import { engineSession } from "../db/schema.ts";
@@ -34,6 +34,8 @@ export const toEngineInstanceRecord = (
   providerInstanceId: row.providerInstanceId,
   providerMachineId: row.providerMachineId,
   providerHostId: row.providerHostId,
+  authAudience: row.authAudience,
+  profileKey: row.profileKey,
   gpuType: row.gpuType,
   image: row.image,
   httpUrl: row.httpUrl,
@@ -76,6 +78,25 @@ export const DrizzleInstanceStoreLayer = Layer.effect(
           Effect.mapError((cause) => new StoreError({ operation: "getById", cause })),
         );
 
+    const findActiveByAuthAudience = (authAudience: string) =>
+      db
+        .select()
+        .from(engineSession)
+        .where(
+          and(
+            or(eq(engineSession.authAudience, authAudience), eq(engineSession.id, authAudience)),
+            notInArray(engineSession.status, TERMINAL_LIST),
+          ),
+        )
+        .orderBy(desc(engineSession.createdAt))
+        .limit(1)
+        .pipe(
+          Effect.map((rows) => (rows[0] ? toEngineInstanceRecord(rows[0]) : null)),
+          Effect.mapError(
+            (cause) => new StoreError({ operation: "findActiveByAuthAudience", cause }),
+          ),
+        );
+
     const findActiveByUserId = (userId: string) =>
       db
         .select()
@@ -104,6 +125,8 @@ export const DrizzleInstanceStoreLayer = Layer.effect(
             providerInstanceId: input.providerInstanceId,
             providerMachineId: input.providerMachineId ?? null,
             providerHostId: input.providerHostId ?? null,
+            authAudience: input.authAudience ?? null,
+            profileKey: input.profileKey ?? null,
             gpuType: input.gpuType,
             image: input.image,
             httpUrl: input.httpUrl,
@@ -138,6 +161,7 @@ export const DrizzleInstanceStoreLayer = Layer.effect(
             }),
           ),
       getById,
+      findActiveByAuthAudience,
       findActiveByUserId,
       listActive: db
         .select()

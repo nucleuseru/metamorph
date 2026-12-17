@@ -796,6 +796,77 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
     };
   });
 
+  const stop: NonNullable<GpuProvider["stop"]> = Effect.fn("VastAiProvider.stop")(function* (
+    providerInstanceId: string,
+  ) {
+    const resp = yield* HttpClientRequest.put(
+      `/instances/${encodeURIComponent(providerInstanceId)}/`,
+    ).pipe(
+      HttpClientRequest.bodyJsonUnsafe({ state: "stopped" }),
+      client.execute,
+      Effect.mapError(
+        mapProviderHttpError("vastai", `Vast.ai PUT /instances/${providerInstanceId}/ (stop)`),
+      ),
+    );
+    if (resp.status === 404 || (resp.status >= 200 && resp.status < 300)) {
+      return;
+    }
+    const text = yield* resp.text.pipe(Effect.orElseSucceed(() => ""));
+    return yield* new ProviderUnavailableError({
+      provider: "vastai",
+      message: `Vast.ai stop /instances/${providerInstanceId}/ returned HTTP ${resp.status}${text ? `: ${text}` : ""}`,
+      retryable: resp.status === 429 || resp.status >= 500,
+    });
+  });
+
+  const start: NonNullable<GpuProvider["start"]> = Effect.fn("VastAiProvider.start")(function* (
+    providerInstanceId: string,
+    options?: { readonly sessionId?: string | undefined },
+  ) {
+    const payload: Record<string, unknown> = { state: "running" };
+    if (options?.sessionId) {
+      payload["label"] = `${METAMORPH_LABEL_PREFIX}${options.sessionId}`;
+    }
+    const resp = yield* HttpClientRequest.put(
+      `/instances/${encodeURIComponent(providerInstanceId)}/`,
+    ).pipe(
+      HttpClientRequest.bodyJsonUnsafe(payload),
+      client.execute,
+      Effect.mapError(
+        mapProviderHttpError("vastai", `Vast.ai PUT /instances/${providerInstanceId}/ (start)`),
+      ),
+    );
+    if (resp.status === 400 || resp.status === 404 || resp.status === 409) {
+      const text = yield* resp.text.pipe(Effect.orElseSucceed(() => ""));
+      return {
+        started: false,
+        reason: `HTTP ${resp.status}${text ? `: ${text}` : ""}`,
+      };
+    }
+    if (resp.status < 200 || resp.status >= 300) {
+      const text = yield* resp.text.pipe(Effect.orElseSucceed(() => ""));
+      return yield* new ProviderUnavailableError({
+        provider: "vastai",
+        message: `Vast.ai start /instances/${providerInstanceId}/ returned HTTP ${resp.status}${text ? `: ${text}` : ""}`,
+        retryable: resp.status === 429 || resp.status >= 500,
+      });
+    }
+    const json = yield* resp.json.pipe(Effect.orElseSucceed(() => null));
+    if (
+      typeof json === "object" &&
+      json !== null &&
+      "success" in json &&
+      (json as { success?: unknown }).success === false
+    ) {
+      const msg =
+        "msg" in json && typeof (json as { msg?: unknown }).msg === "string"
+          ? (json as { msg: string }).msg
+          : "start_rejected";
+      return { started: false, reason: msg };
+    }
+    return { started: true };
+  });
+
   const terminate: GpuProvider["terminate"] = Effect.fn("VastAiProvider.terminate")(function* (
     providerInstanceId: string,
   ) {
@@ -846,6 +917,8 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
     name: "vastai",
     provision,
     getStatus,
+    stop,
+    start,
     terminate,
     listManaged,
   } satisfies GpuProvider;

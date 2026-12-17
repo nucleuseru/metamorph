@@ -20,6 +20,8 @@ export interface EngineInstanceRecord {
   readonly providerInstanceId: string;
   readonly providerMachineId: string | null;
   readonly providerHostId: string | null;
+  readonly authAudience: string | null;
+  readonly profileKey: string | null;
   readonly gpuType: string;
   readonly image: string;
   readonly httpUrl: string | null;
@@ -55,6 +57,8 @@ export interface CreateInstanceRecord {
   readonly providerInstanceId: string;
   readonly providerMachineId?: string | null | undefined;
   readonly providerHostId?: string | null | undefined;
+  readonly authAudience?: string | null | undefined;
+  readonly profileKey?: string | null | undefined;
   readonly gpuType: string;
   readonly image: string;
   readonly httpUrl: string | null;
@@ -88,6 +92,9 @@ export interface InstanceStoreShape {
     record: CreateInstanceRecord,
   ) => Effect.Effect<EngineInstanceRecord, ActiveSessionConflictError | StoreError>;
   readonly getById: (id: string) => Effect.Effect<EngineInstanceRecord | null, StoreError>;
+  readonly findActiveByAuthAudience: (
+    authAudience: string,
+  ) => Effect.Effect<EngineInstanceRecord | null, StoreError>;
   readonly findActiveByUserId: (
     userId: string,
   ) => Effect.Effect<EngineInstanceRecord | null, StoreError>;
@@ -117,6 +124,8 @@ export class InstanceStore extends Context.Service<InstanceStore, InstanceStoreS
             ...input,
             providerMachineId: input.providerMachineId ?? null,
             providerHostId: input.providerHostId ?? null,
+            authAudience: input.authAudience ?? null,
+            profileKey: input.profileKey ?? null,
             failureReason: null,
             runningAt: null,
             readyAt: null,
@@ -153,6 +162,23 @@ export class InstanceStore extends Context.Service<InstanceStore, InstanceStoreS
 
       const getById: InstanceStoreShape["getById"] = (id) =>
         Ref.get(ref).pipe(Effect.map((map) => map.get(id) ?? null));
+
+      const findActiveByAuthAudience: InstanceStoreShape["findActiveByAuthAudience"] = (
+        authAudience,
+      ) =>
+        Ref.get(ref).pipe(
+          Effect.map((map) => {
+            for (const item of map.values()) {
+              if (
+                !TERMINAL_SESSION_STATUSES.has(item.status) &&
+                (item.authAudience === authAudience || item.id === authAudience)
+              ) {
+                return item;
+              }
+            }
+            return null;
+          }),
+        );
 
       const findActiveByUserId: InstanceStoreShape["findActiveByUserId"] = (userId) =>
         Ref.get(ref).pipe(
@@ -217,6 +243,7 @@ export class InstanceStore extends Context.Service<InstanceStore, InstanceStoreS
       return InstanceStore.of({
         create,
         getById,
+        findActiveByAuthAudience,
         findActiveByUserId,
         listActive,
         listByUserId,

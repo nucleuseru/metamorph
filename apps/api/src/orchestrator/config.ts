@@ -11,6 +11,8 @@ export interface OrchestratorConfigShape {
   readonly maxSessionDurationS: number;
   readonly reconcileIntervalS: number;
   readonly orphanGracePeriodS: number;
+  readonly warmPoolMaxStopped: number;
+  readonly warmPoolTtlS: number;
   readonly allowOverrides: boolean;
   readonly webhookBaseUrl: string | undefined;
   readonly jwtIssuer: string | undefined;
@@ -37,6 +39,8 @@ export const defaultOrchestratorConfig: OrchestratorConfigShape = {
   maxSessionDurationS: 7200,
   reconcileIntervalS: 30,
   orphanGracePeriodS: 90,
+  warmPoolMaxStopped: 2,
+  warmPoolTtlS: 3600,
   allowOverrides: false,
   webhookBaseUrl: undefined,
   jwtIssuer: undefined,
@@ -92,6 +96,12 @@ export class OrchestratorConfig extends Context.Service<
       const orphanGracePeriodS = yield* Config.Int("ORCHESTRATOR_ORPHAN_GRACE_PERIOD_S").pipe(
         Config.withDefault(defaultOrchestratorConfig.orphanGracePeriodS),
       );
+      const warmPoolMaxStopped = yield* Config.Int("ORCHESTRATOR_WARM_POOL_MAX_STOPPED").pipe(
+        Config.withDefault(defaultOrchestratorConfig.warmPoolMaxStopped),
+      );
+      const warmPoolTtlS = yield* Config.Int("ORCHESTRATOR_WARM_POOL_TTL_S").pipe(
+        Config.withDefault(defaultOrchestratorConfig.warmPoolTtlS),
+      );
       const allowOverrides = yield* Config.Boolean("ORCHESTRATOR_ALLOW_OVERRIDES").pipe(
         Config.withDefault(defaultOrchestratorConfig.allowOverrides),
       );
@@ -131,6 +141,8 @@ export class OrchestratorConfig extends Context.Service<
         maxSessionDurationS,
         reconcileIntervalS,
         orphanGracePeriodS,
+        warmPoolMaxStopped: Math.max(0, warmPoolMaxStopped),
+        warmPoolTtlS: Math.max(0, warmPoolTtlS),
         allowOverrides,
         webhookBaseUrl,
         jwtIssuer,

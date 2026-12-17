@@ -103,21 +103,31 @@ export interface BuildEngineEnvInput {
   readonly initialPrompt?: string | undefined;
   readonly initialRefImageUrl?: string | undefined;
   readonly initialRefAudioUrl?: string | undefined;
+  /**
+   * When true, omits user-specific env vars (`ENGINE_USER_ID`, `ENGINE_INITIAL_*`) so the
+   * container can be stopped and safely reused by a subsequent session without leaking prior
+   * user identity or reference assets.
+   */
+  readonly poolable?: boolean | undefined;
 }
 
 /** Builds the `ENGINE_*` environment variables required by Python inference engines. */
 export function buildEngineEnv(input: BuildEngineEnvInput): Record<string, string> {
+  const poolable = input.poolable === true;
   const env: Record<string, string> = {
     ENGINE_HOST: "0.0.0.0",
     ENGINE_PORT: "8000",
     ENGINE_INSTANCE_ID: input.instanceId,
-    ENGINE_USER_ID: input.userId,
     ENGINE_JWT_AUDIENCE: input.instanceId,
     ENGINE_ENABLE_VOICE: String(input.hardware.enableVoice),
     ENGINE_ENABLE_VIDEO: String(input.hardware.enableVideo),
     ENGINE_STARTUP_IDLE_TIMEOUT_S: String(input.idleTimeoutS),
     ENGINE_DISCONNECT_TIMEOUT_S: String(input.disconnectTimeoutS),
   };
+
+  if (!poolable) {
+    env["ENGINE_USER_ID"] = input.userId;
+  }
 
   if (input.hardware.enableVideo) {
     env["ENGINE_VIDEO_WIDTH"] = String(input.hardware.videoWidth);
@@ -148,13 +158,13 @@ export function buildEngineEnv(input: BuildEngineEnvInput): Record<string, strin
   if (input.config.videoCompileMode && input.hardware.enableVideo) {
     env["ENGINE_VIDEO_COMPILE_MODE"] = input.config.videoCompileMode;
   }
-  if (input.initialPrompt && input.hardware.enableVideo) {
+  if (!poolable && input.initialPrompt && input.hardware.enableVideo) {
     env["ENGINE_INITIAL_PROMPT"] = input.initialPrompt;
   }
-  if (input.initialRefImageUrl && input.hardware.enableVideo) {
+  if (!poolable && input.initialRefImageUrl && input.hardware.enableVideo) {
     env["ENGINE_INITIAL_REF_IMAGE_URL"] = input.initialRefImageUrl;
   }
-  if (input.initialRefAudioUrl && input.hardware.enableVoice) {
+  if (!poolable && input.initialRefAudioUrl && input.hardware.enableVoice) {
     env["ENGINE_INITIAL_REF_AUDIO_URL"] = input.initialRefAudioUrl;
   }
 

@@ -12,6 +12,7 @@ import {
   AssetRepository,
   DrizzleInstanceStoreLayer,
   DrizzleMachineTelemetryStoreLayer,
+  DrizzleWarmPoolStoreLayer,
   PersonaRepository,
   UsageRepository,
 } from "./repositories/index.ts";
@@ -83,6 +84,7 @@ const DomainServicesLayer = Layer.mergeAll(
   UsageRepository.layer,
   DrizzleInstanceStoreLayer,
   DrizzleMachineTelemetryStoreLayer,
+  DrizzleWarmPoolStoreLayer,
 ).pipe(Layer.provideMerge(CoreInfraLayer));
 
 const FullAppServicesLayer = AppOrchestratorLayer.pipe(Layer.provideMerge(DomainServicesLayer));

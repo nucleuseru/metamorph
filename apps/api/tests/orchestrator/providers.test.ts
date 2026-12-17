@@ -1349,4 +1349,51 @@ describe("GPU providers & failover", () => {
       }).pipe(Effect.provide(Layer.merge(clientLayer, MachineTelemetryStore.layerMemory))),
     );
   });
+
+  test("Vast.ai stop and start handle running, stopped, 409 unavailable, and success=false responses", async () => {
+    const putPayloads: Array<{ readonly url: string; readonly body: Record<string, unknown> }> = [];
+    const clientLayer = makeEffectMockHttpClient(({ method, url, bodyText }) => {
+      if (method === "PUT" && url.includes("/instances/")) {
+        const body = JSON.parse(bodyText) as Record<string, unknown>;
+        putPayloads.push({ url, body });
+        if (url.endsWith("/instances/555/")) {
+          return new Response(JSON.stringify({ success: true }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.endsWith("/instances/556/")) {
+          return new Response("gpu busy", { status: 409 });
+        }
+        if (url.endsWith("/instances/557/")) {
+          return new Response(JSON.stringify({ success: false, msg: "no gpu free" }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const vastai = yield* makeVastAiProvider({ apiKey: "vast_test" });
+
+        yield* vastai.stop("555");
+        const okStart = yield* vastai.start("555", { sessionId: "sess-reclaimed" });
+        const conflictStart = yield* vastai.start("556", { sessionId: "sess-busy" });
+        const rejectedStart = yield* vastai.start("557", { sessionId: "sess-rejected" });
+
+        assert.deepEqual(putPayloads[0]?.body, { state: "stopped" });
+        assert.deepEqual(putPayloads[1]?.body, {
+          state: "running",
+          label: "metamorph-sess-reclaimed",
+        });
+        assert.deepEqual(okStart, { started: true });
+        assert.equal(conflictStart.started, false);
+        assert.match(conflictStart.reason ?? "", /409/);
+        assert.deepEqual(rejectedStart, { started: false, reason: "no gpu free" });
+      }).pipe(Effect.provide(clientLayer)),
+    );
+  });
 });

@@ -159,4 +159,33 @@ describe("Hardware sizing and engine env generation", () => {
     assert.equal(portraitEnv["ENGINE_VIDEO_OUTPUT_WIDTH"], "720");
     assert.equal(portraitEnv["ENGINE_VIDEO_OUTPUT_HEIGHT"], "1280");
   });
+
+  test("omits user-specific env vars when building poolable container env", () => {
+    const hw = resolveHardwareProfile({
+      modalities: ["voice", "video"],
+      quality: "standard",
+      config: defaultOrchestratorConfig,
+    });
+    const env = buildEngineEnv({
+      instanceId: "slot-pool-1",
+      userId: "user-secret",
+      hardware: hw,
+      webhookUrl: "https://api.example.com/internal/webhooks/engine/slot-pool-1",
+      webhookSecret: "sec-pool",
+      config: defaultOrchestratorConfig,
+      idleTimeoutS: 120,
+      disconnectTimeoutS: 30,
+      initialPrompt: "private user prompt",
+      initialRefImageUrl: "https://cdn.example.com/private.png",
+      initialRefAudioUrl: "https://cdn.example.com/private.wav",
+      poolable: true,
+    });
+    assert.equal(env["ENGINE_INSTANCE_ID"], "slot-pool-1");
+    assert.equal(env["ENGINE_JWT_AUDIENCE"], "slot-pool-1");
+    assert.equal(env["ENGINE_USER_ID"], undefined);
+    assert.equal(env["ENGINE_INITIAL_PROMPT"], undefined);
+    assert.equal(env["ENGINE_INITIAL_REF_IMAGE_URL"], undefined);
+    assert.equal(env["ENGINE_INITIAL_REF_AUDIO_URL"], undefined);
+    assert.equal(env["ENGINE_VIDEO_WIDTH"], String(hw.videoWidth));
+  });
 });
