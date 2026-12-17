@@ -1,4 +1,4 @@
-"""Streaming audio DSP helpers: resampling, peak limiting, reference prep, and Silero VAD."""
+"""Streaming audio DSP helpers: resampling, studio vocal chain, reference prep, and Silero VAD."""
 
 from __future__ import annotations
 
@@ -6,8 +6,304 @@ import importlib
 import math
 from collections import deque
 from collections.abc import Callable
+from typing import Any
 
 import numpy as np
+
+
+def _rbj_highpass_sos(freq_hz: float, sr: int, q: float = 0.7071067811865476) -> np.ndarray:
+    """Compute a 2nd-order RBJ high-pass biquad section `[b0, b1, b2, 1.0, a1, a2]`."""
+    fc = max(1.0, min(float(freq_hz), 0.45 * float(sr)))
+    w0 = 2.0 * math.pi * fc / float(sr)
+    cos_w0 = math.cos(w0)
+    alpha = math.sin(w0) / (2.0 * max(q, 1e-4))
+    b0 = (1.0 + cos_w0) * 0.5
+    b1 = -(1.0 + cos_w0)
+    b2 = (1.0 + cos_w0) * 0.5
+    a0 = 1.0 + alpha
+    a1 = -2.0 * cos_w0
+    a2 = 1.0 - alpha
+    return np.array([b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0], dtype=np.float64)
+
+
+def _rbj_peaking_sos(freq_hz: float, sr: int, gain_db: float, q: float) -> np.ndarray:
+    """Compute a 2nd-order RBJ peaking EQ biquad section `[b0, b1, b2, 1.0, a1, a2]`."""
+    if abs(gain_db) < 1e-6 or freq_hz >= 0.45 * float(sr):
+        return np.array([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float64)
+    a_amp = 10.0 ** (float(gain_db) / 40.0)
+    w0 = 2.0 * math.pi * float(freq_hz) / float(sr)
+    cos_w0 = math.cos(w0)
+    alpha = math.sin(w0) / (2.0 * max(q, 1e-4))
+    b0 = 1.0 + alpha * a_amp
+    b1 = -2.0 * cos_w0
+    b2 = 1.0 - alpha * a_amp
+    a0 = 1.0 + alpha / a_amp
+    a1 = -2.0 * cos_w0
+    a2 = 1.0 - alpha / a_amp
+    return np.array([b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0], dtype=np.float64)
+
+
+def _rbj_bandpass_zero_peak_sos(freq_hz: float, sr: int, q: float) -> np.ndarray:
+    """Compute a constant-0dB-peak RBJ bandpass biquad `[b0, b1, b2, 1.0, a1, a2]`."""
+    fc = max(1.0, min(float(freq_hz), 0.45 * float(sr)))
+    w0 = 2.0 * math.pi * fc / float(sr)
+    cos_w0 = math.cos(w0)
+    alpha = math.sin(w0) / (2.0 * max(q, 1e-4))
+    b0 = alpha
+    b1 = 0.0
+    b2 = -alpha
+    a0 = 1.0 + alpha
+    a1 = -2.0 * cos_w0
+    a2 = 1.0 - alpha
+    return np.array([b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0], dtype=np.float64)
+
+
+def _sosfilt_stateful(
+    sos: np.ndarray,
+    x: np.ndarray,
+    zi: np.ndarray,
+    scipy_signal: Any | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Run stateful SOS IIR filtering using SciPy C kernel or exact DF2T fallback."""
+    if x.size == 0:
+        return x.astype(np.float64, copy=False), zi
+    if scipy_signal is not None:
+        y, zf = scipy_signal.sosfilt(sos, x, zi=zi)
+        return np.asarray(y, dtype=np.float64), np.asarray(zf, dtype=np.float64)
+
+    # Exact Direct Form II Transposed fallback matching `scipy.signal.sosfilt`
+    cur = np.asarray(x, dtype=np.float64)
+    zf = np.array(zi, dtype=np.float64, copy=True)
+    n_samples = cur.shape[0]
+    for s_idx in range(sos.shape[0]):
+        b0, b1, b2, _a0, a1, a2 = (
+            float(sos[s_idx, 0]),
+            float(sos[s_idx, 1]),
+            float(sos[s_idx, 2]),
+            float(sos[s_idx, 3]),
+            float(sos[s_idx, 4]),
+            float(sos[s_idx, 5]),
+        )
+        z0 = float(zf[s_idx, 0])
+        z1 = float(zf[s_idx, 1])
+        out = np.empty(n_samples, dtype=np.float64)
+        for i in range(n_samples):
+            xi = float(cur[i])
+            yi = b0 * xi + z0
+            z0 = b1 * xi - a1 * yi + z1
+            z1 = b2 * xi - a2 * yi
+            out[i] = yi
+        zf[s_idx, 0] = z0
+        zf[s_idx, 1] = z1
+        cur = out
+    return cur, zf
+
+
+class StudioVocalChain:
+    """Stateful, zero-lookahead broadcast vocal chain (HPF, EQ, de-esser, comp, limiter)."""
+
+    def __init__(
+        self,
+        sample_rate: int = 48000,
+        *,
+        hpf_hz: float = 80.0,
+        mud_freq_hz: float = 300.0,
+        mud_gain_db: float = -1.5,
+        mud_q: float = 1.2,
+        presence_freq_hz: float = 4000.0,
+        presence_gain_db: float = 1.5,
+        presence_q: float = 0.9,
+        deess_freq_hz: float = 7350.0,
+        deess_q: float = 2.4,
+        deess_threshold_db: float = -22.0,
+        deess_ratio: float = 4.0,
+        deess_max_reduction_db: float = 5.5,
+        deess_attack_ms: float = 2.0,
+        deess_release_ms: float = 35.0,
+        comp_threshold_db: float = -18.0,
+        comp_ratio: float = 2.5,
+        comp_knee_db: float = 6.0,
+        comp_attack_ms: float = 8.0,
+        comp_release_ms: float = 90.0,
+        comp_makeup_db: float = 2.0,
+        limiter_threshold: float = 0.90,
+        limiter_ceiling: float = 0.97,
+    ) -> None:
+        self.sample_rate = int(sample_rate)
+        self._deess_enabled = self.sample_rate >= 20000
+        self._deess_threshold_db = float(deess_threshold_db)
+        self._deess_ratio = max(1.0, float(deess_ratio))
+        self._deess_max_reduction_db = max(0.0, float(deess_max_reduction_db))
+        self._comp_threshold_db = float(comp_threshold_db)
+        self._comp_ratio = max(1.0, float(comp_ratio))
+        self._comp_knee_db = max(0.0, float(comp_knee_db))
+        self._comp_makeup_db = float(comp_makeup_db)
+        self._limiter_threshold = float(limiter_threshold)
+        self._limiter_ceiling = float(limiter_ceiling)
+
+        try:
+            self._scipy_signal: Any | None = importlib.import_module("scipy.signal")
+        except ImportError:
+            self._scipy_signal = None
+
+        self._eq_sos = np.vstack(
+            [
+                _rbj_highpass_sos(hpf_hz, self.sample_rate),
+                _rbj_peaking_sos(mud_freq_hz, self.sample_rate, mud_gain_db, mud_q),
+                _rbj_peaking_sos(presence_freq_hz, self.sample_rate, presence_gain_db, presence_q),
+            ]
+        )
+        self._deess_sos = _rbj_bandpass_zero_peak_sos(
+            deess_freq_hz, self.sample_rate, deess_q
+        ).reshape(1, 6)
+
+        # 1 ms subframe resolution gives fast, click-free envelope tracking with linear gain interp
+        self._subframe_samples = max(1, round(self.sample_rate * 0.001))
+        subframe_s = self._subframe_samples / float(self.sample_rate)
+        self._deess_att = math.exp(-subframe_s / max(deess_attack_ms / 1000.0, 1e-4))
+        self._deess_rel = math.exp(-subframe_s / max(deess_release_ms / 1000.0, 1e-4))
+        self._comp_att = math.exp(-subframe_s / max(comp_attack_ms / 1000.0, 1e-4))
+        self._comp_rel = math.exp(-subframe_s / max(comp_release_ms / 1000.0, 1e-4))
+        self._comp_makeup_lin = 10.0 ** (self._comp_makeup_db / 20.0)
+
+        self._eq_zi = np.zeros((self._eq_sos.shape[0], 2), dtype=np.float64)
+        self._deess_zi = np.zeros((1, 2), dtype=np.float64)
+        self._deess_env = 0.0
+        self._deess_gain_prev = 1.0
+        self._comp_env = 0.0
+        self._comp_gain_prev = self._comp_makeup_lin
+
+    def reset(self) -> None:
+        """Reset all IIR filter states and dynamics envelopes."""
+        self._eq_zi.fill(0.0)
+        self._deess_zi.fill(0.0)
+        self._deess_env = 0.0
+        self._deess_gain_prev = 1.0
+        self._comp_env = 0.0
+        self._comp_gain_prev = self._comp_makeup_lin
+
+    def decay_silence(self, duration_s: float) -> None:
+        """Smoothly relax envelopes and clear filter rings across silent blocks."""
+        steps = max(1, round(max(0.0, float(duration_s)) * 1000.0))
+        self._deess_env *= self._deess_rel**steps
+        self._comp_env *= self._comp_rel**steps
+        self._deess_gain_prev = 1.0
+        self._comp_gain_prev = self._comp_makeup_lin
+        self._eq_zi.fill(0.0)
+        self._deess_zi.fill(0.0)
+
+    def _compute_deess_gain_curve(self, sibilant: np.ndarray) -> np.ndarray:
+        n = sibilant.shape[0]
+        hop = self._subframe_samples
+        gains = np.empty(n, dtype=np.float64)
+        env = self._deess_env
+        prev_gain = self._deess_gain_prev
+        thresh = self._deess_threshold_db
+        slope = 1.0 - 1.0 / self._deess_ratio
+        max_cut = self._deess_max_reduction_db
+        att = self._deess_att
+        rel = self._deess_rel
+
+        pos = 0
+        while pos < n:
+            end = min(pos + hop, n)
+            seg = sibilant[pos:end]
+            rms = float(math.sqrt(float(np.mean(seg * seg)) + 1e-12))
+            coeff = att if rms > env else rel
+            env = coeff * env + (1.0 - coeff) * rms
+            level_db = 20.0 * math.log10(max(env, 1e-6))
+            if level_db > thresh:
+                cut_db = min(max_cut, (level_db - thresh) * slope)
+                target_gain = 10.0 ** (-cut_db / 20.0)
+            else:
+                target_gain = 1.0
+
+            seg_len = end - pos
+            if seg_len == 1 or abs(target_gain - prev_gain) < 1e-7:
+                gains[pos:end] = target_gain
+            else:
+                gains[pos:end] = np.linspace(prev_gain, target_gain, seg_len, endpoint=True)
+            prev_gain = target_gain
+            pos = end
+
+        self._deess_env = env
+        self._deess_gain_prev = prev_gain
+        return gains
+
+    def _compute_comp_gain_curve(self, signal: np.ndarray) -> np.ndarray:
+        n = signal.shape[0]
+        hop = self._subframe_samples
+        gains = np.empty(n, dtype=np.float64)
+        env = self._comp_env
+        prev_gain = self._comp_gain_prev
+        thresh = self._comp_threshold_db
+        ratio = self._comp_ratio
+        inv_ratio_m1 = (1.0 / ratio) - 1.0
+        knee = self._comp_knee_db
+        half_knee = knee * 0.5
+        makeup_db = self._comp_makeup_db
+        att = self._comp_att
+        rel = self._comp_rel
+
+        pos = 0
+        while pos < n:
+            end = min(pos + hop, n)
+            seg = signal[pos:end]
+            rms = float(math.sqrt(float(np.mean(seg * seg)) + 1e-12))
+            coeff = att if rms > env else rel
+            env = coeff * env + (1.0 - coeff) * rms
+            level_db = 20.0 * math.log10(max(env, 1e-6))
+            over = level_db - thresh
+
+            if knee > 0.0 and -half_knee < over < half_knee:
+                gr_db = inv_ratio_m1 * ((over + half_knee) ** 2) / (2.0 * knee)
+            elif over >= half_knee:
+                gr_db = inv_ratio_m1 * over
+            else:
+                gr_db = 0.0
+
+            target_gain = 10.0 ** ((gr_db + makeup_db) / 20.0)
+            seg_len = end - pos
+            if seg_len == 1 or abs(target_gain - prev_gain) < 1e-7:
+                gains[pos:end] = target_gain
+            else:
+                gains[pos:end] = np.linspace(prev_gain, target_gain, seg_len, endpoint=True)
+            prev_gain = target_gain
+            pos = end
+
+        self._comp_env = env
+        self._comp_gain_prev = prev_gain
+        return gains
+
+    def process(self, samples: np.ndarray) -> np.ndarray:
+        """Apply stateful HPF -> EQ -> De-Esser -> Soft-Knee Compressor -> Soft Limiter."""
+        arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if arr.size == 0:
+            return arr
+
+        x = arr.astype(np.float64, copy=False)
+        # 1 + 2. 80 Hz HPF + Studio Vocal EQ (mud cut + presence lift)
+        x, self._eq_zi = _sosfilt_stateful(self._eq_sos, x, self._eq_zi, self._scipy_signal)
+
+        # 3. Split-band De-Esser (dynamic attenuation strictly on the 6-9 kHz sibilant band)
+        if self._deess_enabled:
+            sibilant, self._deess_zi = _sosfilt_stateful(
+                self._deess_sos, x, self._deess_zi, self._scipy_signal
+            )
+            deess_gain = self._compute_deess_gain_curve(sibilant)
+            x = x - (1.0 - deess_gain) * sibilant
+
+        # 4. Soft-knee vocal compressor + makeup gain
+        comp_gain = self._compute_comp_gain_curve(x)
+        x = x * comp_gain
+
+        # 5. Transparent peak limiter
+        out = soft_limit_audio(
+            x.astype(np.float32, copy=False),
+            threshold=self._limiter_threshold,
+            ceiling=self._limiter_ceiling,
+        )
+        return np.clip(out, -1.0, 1.0).astype(np.float32, copy=False)
 
 
 def soft_limit_audio(

@@ -242,10 +242,15 @@ class EngineSessionManager:
             if name != "enabled" and getattr(cfg, name) is not None
         }
 
+    def _default_voice_output_sr(self) -> int:
+        if self._settings.voice_enhance and self._settings.backend == "gpu":
+            return self._settings.voice_output_sample_rate
+        return self._settings.voice_sample_rate
+
     def _build_audio_config(self, override: AudioStartConfig | None) -> AudioSessionConfig:
         base = AudioSessionConfig(
             input_sample_rate=self._settings.voice_sample_rate,
-            output_sample_rate=self._settings.voice_sample_rate,
+            output_sample_rate=self._default_voice_output_sr(),
             diffusion_steps=self._settings.voice_diffusion_steps,
             cfg_rate=self._settings.voice_cfg_rate,
             vad_threshold=self._settings.voice_vad_threshold,

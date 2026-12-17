@@ -71,7 +71,8 @@ class WebRtcPeerTransport(ABC):
         video_out_size: tuple[int, int],
         video_fps: int,
         video_bitrate: int,
-        audio_sample_rate: int,
+        audio_in_sample_rate: int,
+        audio_out_sample_rate: int,
     ) -> str:
         """Accept browser SDP offer, negotiate media + ICE, and return gathered answer SDP."""
 
@@ -163,7 +164,12 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
             settings.video_output_height,
         )
         self._video_fps = settings.video_fps
-        self._audio_sample_rate = settings.voice_sample_rate
+        self._audio_in_sample_rate = settings.voice_sample_rate
+        self._audio_out_sample_rate = (
+            settings.voice_output_sample_rate
+            if settings.voice_enhance and settings.backend == "gpu"
+            else settings.voice_sample_rate
+        )
         self._enable_video = False
         self._enable_audio = False
 
@@ -388,7 +394,8 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         set_if_property(opusenc, "inband-fec", True)
         set_if_property(opusenc, "packet-loss-percentage", self._settings.webrtc_opus_fec_loss_pct)
         set_enum_property_any(opusenc, "frame-size", ("20", 20))
-        set_enum_property_any(opusenc, "audio-type", ("voice", 2048))
+        set_enum_property_any(opusenc, "audio-type", ("generic", 2049))
+        set_enum_property_any(opusenc, "bandwidth", ("fullband", 1105))
         self._audio_encoder = opusenc
 
         pay = gst.ElementFactory.make("rtpopuspay", "audio-pay")
@@ -546,7 +553,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         capsf.set_property(
             "caps",
             gst.Caps.from_string(
-                f"audio/x-raw,format=F32LE,layout=interleaved,rate={self._audio_sample_rate},channels=1"
+                f"audio/x-raw,format=F32LE,layout=interleaved,rate={self._audio_in_sample_rate},channels=1"
             ),
         )
         appsink.set_property("emit-signals", True)
@@ -569,7 +576,8 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
             logger.error("Failed linking webrtcbin audio src pad: %s", ret)
         else:
             logger.info(
-                "Linked incoming WebRTC audio track (OPUS -> F32LE %dHz)", self._audio_sample_rate
+                "Linked incoming WebRTC audio track (OPUS -> F32LE %dHz)",
+                self._audio_in_sample_rate,
             )
 
     def _on_video_sample(self, sink: Any) -> Any:
@@ -616,7 +624,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         self._audio_in_seq += 1
         chunk = AudioChunkIn(
             samples=samples,
-            sample_rate=self._audio_sample_rate,
+            sample_rate=self._audio_in_sample_rate,
             seq=self._audio_in_seq,
             pts_us=pts_us,
             flags=FrameFlags.NONE,
@@ -748,7 +756,8 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         video_out_size: tuple[int, int],
         video_fps: int,
         video_bitrate: int,
-        audio_sample_rate: int,
+        audio_in_sample_rate: int,
+        audio_out_sample_rate: int,
     ) -> str:
         gst = self._rt.Gst
         gst_sdp = self._rt.GstSdp
@@ -757,7 +766,8 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         self._video_in_size = video_in_size
         self._video_out_size = video_out_size
         self._video_fps = video_fps
-        self._audio_sample_rate = audio_sample_rate
+        self._audio_in_sample_rate = audio_in_sample_rate
+        self._audio_out_sample_rate = audio_out_sample_rate
 
         offer_info = parse_offer_sdp_codecs(sdp)
         self._enable_video = enable_video and offer_info.has_video
@@ -792,7 +802,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
                     pipeline,
                     webrtc,
                     payload_type=offer_info.audio_pt,
-                    sample_rate=audio_sample_rate,
+                    sample_rate=audio_out_sample_rate,
                 )
 
         webrtc.connect("pad-added", self._on_pad_added)

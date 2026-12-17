@@ -5,8 +5,6 @@ import * as path from "node:path";
 
 import { Config, Context, Effect, Layer, Schema } from "effect";
 
-export const REF_AUDIO_DENOISE_FILTER = "highpass=f=80,afftdn=nr=16:nf=-30:nt=w:tn=1";
-
 const TARGET_SAMPLE_RATE = "22050";
 const DEFAULT_FFMPEG_TIMEOUT_MS = 30_000;
 const WAV_HEADER_BYTES = 44;
@@ -49,7 +47,7 @@ export interface ProcessedRefAudio {
 }
 
 interface AudioProcessorShape {
-  readonly denoiseRefAudio: (
+  readonly convertRefAudioToWav: (
     input: RefAudioInput,
   ) => Effect.Effect<ProcessedRefAudio, AudioProcessingError>;
 }
@@ -95,7 +93,7 @@ const runFfmpeg = (
 
         const onAbort = () => {
           child.kill("SIGKILL");
-          finish(new Error("Audio noise cancellation was aborted."));
+          finish(new Error("Audio WAV conversion was aborted."));
         };
 
         if (signal.aborted) {
@@ -106,7 +104,7 @@ const runFfmpeg = (
 
         const timer = setTimeout(() => {
           child.kill("SIGKILL");
-          finish(new Error(`Audio noise cancellation timed out after ${timeoutMs}ms.`));
+          finish(new Error(`Audio WAV conversion timed out after ${timeoutMs}ms.`));
         }, timeoutMs);
 
         child.stderr.on("data", (chunk: Buffer) => {
@@ -129,7 +127,7 @@ const runFfmpeg = (
           finish(
             new Error(
               detail.length > 0
-                ? `Could not decode or denoise reference audio: ${detail}`
+                ? `Could not decode or convert reference audio to WAV: ${detail}`
                 : `ffmpeg exited with code ${code ?? "null"} (signal ${termSignal ?? "none"}).`,
             ),
           );
@@ -140,7 +138,7 @@ const runFfmpeg = (
         message:
           cause instanceof Error
             ? cause.message
-            : "Failed to execute ffmpeg for reference audio noise cancellation.",
+            : "Failed to execute ffmpeg for reference audio WAV conversion.",
         cause,
       }),
   });
@@ -156,12 +154,12 @@ const makeAudioProcessor = (options?: {
 
   if (!enabled) {
     return {
-      denoiseRefAudio: (input) => Effect.succeed(input),
+      convertRefAudioToWav: (input) => Effect.succeed(input),
     };
   }
 
   return {
-    denoiseRefAudio: (input) =>
+    convertRefAudioToWav: (input) =>
       Effect.acquireUseRelease(
         Effect.tryPromise({
           try: () => fs.mkdtemp(path.join(os.tmpdir(), "metamorph-audio-")),
@@ -199,8 +197,6 @@ const makeAudioProcessor = (options?: {
                 "-vn",
                 "-sn",
                 "-dn",
-                "-af",
-                REF_AUDIO_DENOISE_FILTER,
                 "-ac",
                 "1",
                 "-ar",
@@ -216,7 +212,7 @@ const makeAudioProcessor = (options?: {
               try: () => fs.readFile(outPath),
               catch: (cause) =>
                 new AudioProcessingError({
-                  message: "Failed to read denoised audio output.",
+                  message: "Failed to read converted WAV audio output.",
                   cause,
                 }),
             });
@@ -240,8 +236,9 @@ const makeAudioProcessor = (options?: {
 };
 
 /**
- * Server-side reference audio preprocessor using native FFmpeg to strip low-frequency
- * hum/noise and normalize uploaded clips to mono 22.05 kHz PCM16 WAV before storage or engine upload.
+ * Server-side reference audio converter using native FFmpeg to transcode uploaded clips
+ * into mono 22.05 kHz PCM16 WAV before storage or engine upload (denoising/enhancement
+ * is handled on GPU by engine-py).
  */
 export class AudioProcessor extends Context.Service<AudioProcessor, AudioProcessorShape>()(
   "@metamorph/api/services/AudioProcessor",
@@ -258,8 +255,7 @@ export class AudioProcessor extends Context.Service<AudioProcessor, AudioProcess
     AudioProcessor,
     Effect.gen(function* () {
       const ffmpegPath = yield* Config.String("FFMPEG_PATH").pipe(Config.withDefault("ffmpeg"));
-      const enabled = yield* Config.Boolean("AUDIO_DENOISE_ENABLED").pipe(Config.withDefault(true));
-      return makeAudioProcessor({ ffmpegPath, enabled });
+      return makeAudioProcessor({ ffmpegPath });
     }),
   );
 }

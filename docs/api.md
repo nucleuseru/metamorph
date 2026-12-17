@@ -29,7 +29,7 @@
 
 ### Reference Assets (`/assets`, Authenticated)
 
-- `POST /assets` — Direct multipart upload (`kind`: `"ref_image"` | `"ref_audio"`, optional `name`, `file`). Validates MIME types (`jpeg`/`png`/`webp` <= 15 MiB, `wav`/`mp3`/`flac`/`ogg`/`m4a`/`webm` <= 25 MiB), runs FFmpeg noise cancellation + `22.05 kHz` mono PCM16 WAV normalization on `ref_audio`, and stores in S3 `ObjectStorage`.
+- `POST /assets` — Direct multipart upload (`kind`: `"ref_image"` | `"ref_audio"`, optional `name`, `file`). Validates MIME types (`jpeg`/`png`/`webp` <= 15 MiB, `wav`/`mp3`/`flac`/`ogg`/`m4a`/`webm` <= 25 MiB), converts `ref_audio` to `22.05 kHz` mono PCM16 WAV via FFmpeg (without modifying audio content), and stores in S3 `ObjectStorage`.
 - `GET /assets?kind=` — List user assets with short-lived signed download URLs.
 - `GET /assets/:id` — Fetch single asset metadata and signed download URL.
 - `DELETE /assets/:id` — Delete asset metadata and stored object.
@@ -88,7 +88,7 @@ Copy [`apps/api/.env.example`](../apps/api/.env.example) to `apps/api/.env` (loa
 | `JWT_ISSUER` / `JWT_AUDIENCE` / `JWT_EXPIRATION_TIME`                    | base URL / base URL / `15m` | Claims and TTL of minted JWTs                                           |
 | `ENGINE_JWT_PRIVATE_KEY` / `ENGINE_JWT_JWKS_URL`                         | unset                       | Optional static Ed25519 PKCS#8 key and JWKS URL for engine-py           |
 | `S3_BUCKET` / `S3_REGION` / `S3_ENDPOINT` / `S3_FORCE_PATH_STYLE`        | required / `us-east-1`      | S3-compatible object storage (assets + auto-cached engine artifacts)    |
-| `AUDIO_DENOISE_ENABLED` / `FFMPEG_PATH`                                  | `true` / `ffmpeg`           | Toggle server-side `ref_audio` FFmpeg denoising and binary path         |
+| `FFMPEG_PATH`                                                            | `ffmpeg`                    | Path to FFmpeg binary used for `ref_audio` WAV conversion               |
 | `ORCHESTRATOR_PROVIDERS` / `ORCHESTRATOR_ALLOW_OVERRIDES`                | `vastai` / `false`          | Ordered GPU provider list (`vastai`, `local`) and override toggle       |
 | `LOCAL_ENGINE_BACKEND` / `LOCAL_ENGINE_HOST`                             | `mock` / `127.0.0.1`        | Local provider engine backend (`mock` or `gpu`) and bind host           |
 | `LOCAL_ENGINE_UV_BIN` / `LOCAL_ENGINE_CWD`                               | `uv` / unset                | `uv` binary path and workspace root for local spawn-on-demand           |

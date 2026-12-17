@@ -1046,3 +1046,52 @@ class HiftGraphCache(_BaseCudaGraphCache):
             in_mel.copy_(mel_fp32)
             graph.replay()
             return out_wave.clone().squeeze()
+
+
+class LavaSRGraphCache(_BaseCudaGraphCache):
+    """CUDA graph cache for fixed-shape live LavaSR v2 16 kHz -> 48 kHz BWE inference."""
+
+    def __init__(
+        self,
+        torch_mod: Any,
+        device: Any,
+        enhance_fn_eager: Callable[[Any], Any],
+        *,
+        enabled: bool,
+        maxsize: int = 2,
+    ) -> None:
+        super().__init__(torch_mod, device, enabled=enabled, maxsize=maxsize)
+        self._enhance_fn_eager = enhance_fn_eager
+
+    def run(self, wav_16k: Any, *, stream: Any = None) -> Any:
+        if not self._cuda_graph_supported():
+            return self._enhance_fn_eager(wav_16k)
+
+        key = (tuple(int(d) for d in wav_16k.shape), str(wav_16k.dtype))
+        if key in self._failed_keys:
+            return self._enhance_fn_eager(wav_16k)
+
+        entry = self._entries.get(key)
+        if entry is None:
+            with self._replay_stream_ctx(stream):
+                in_wav = self._torch.empty_like(wav_16k)
+                in_wav.copy_(wav_16k)
+            captured = self._capture_with_stream(
+                key,
+                stream,
+                functools.partial(self._enhance_fn_eager, in_wav),
+            )
+            if captured is None:
+                return self._enhance_fn_eager(wav_16k)
+            graph, out_wav = captured
+            entry = (graph, in_wav, out_wav)
+            self._store_entry(key, entry)
+            with self._replay_stream_ctx(stream):
+                return out_wav.clone()
+
+        self._entries.move_to_end(key)
+        graph, in_wav, out_wav = entry
+        with self._replay_stream_ctx(stream):
+            in_wav.copy_(wav_16k)
+            graph.replay()
+            return out_wav.clone()

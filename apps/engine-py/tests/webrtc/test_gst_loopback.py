@@ -229,7 +229,8 @@ async def test_gst_webrtc_end_to_end_h264_opus_datachannel_loopback() -> None:
             video_out_size=(160, 120),
             video_fps=15,
             video_bitrate=400_000,
-            audio_sample_rate=22050,
+            audio_in_sample_rate=22050,
+            audio_out_sample_rate=22050,
         )
 
         res, ans_msg = gst_sdp.SDPMessage.new_from_text(answer_sdp)
@@ -340,7 +341,8 @@ async def test_gst_webrtc_voice_only_chrome_offer_stats_and_ice_restart() -> Non
             video_out_size=(160, 120),
             video_fps=15,
             video_bitrate=400_000,
-            audio_sample_rate=22050,
+            audio_in_sample_rate=22050,
+            audio_out_sample_rate=48000,
         )
         gc.collect()
         assert "m=audio" in answer

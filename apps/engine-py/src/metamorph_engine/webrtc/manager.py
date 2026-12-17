@@ -474,8 +474,17 @@ class WebRtcSessionController:
             video_bitrate = (
                 v_cfg.output_bitrate if v_cfg is not None else self._settings.video_output_bitrate
             )
-            audio_sr = (
+            audio_in_sr = (
                 a_cfg.input_sample_rate if a_cfg is not None else self._settings.voice_sample_rate
+            )
+            audio_out_sr = (
+                a_cfg.output_sample_rate
+                if a_cfg is not None
+                else (
+                    self._settings.voice_output_sample_rate
+                    if self._settings.voice_enhance and self._settings.backend == "gpu"
+                    else self._settings.voice_sample_rate
+                )
             )
 
             answer_sdp = await transport.accept_offer(
@@ -487,7 +496,8 @@ class WebRtcSessionController:
                 video_out_size=video_out_size,
                 video_fps=video_fps,
                 video_bitrate=video_bitrate,
-                audio_sample_rate=audio_sr,
+                audio_in_sample_rate=audio_in_sr,
+                audio_out_sample_rate=audio_out_sr,
             )
         except Exception:
             with contextlib.suppress(Exception):

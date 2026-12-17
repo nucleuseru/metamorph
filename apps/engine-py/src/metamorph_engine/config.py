@@ -62,7 +62,7 @@ class EngineSettings(BaseSettings):
     webrtc_disconnect_grace_s: float = Field(default=10.0, gt=0.0, le=60.0)
     webrtc_heartbeat_timeout_s: float = Field(default=20.0, gt=0.0, le=120.0)
     webrtc_ice_transport_policy: Literal["all", "relay"] = "all"
-    webrtc_audio_bitrate: int = Field(default=64_000, ge=16_000, le=256_000)
+    webrtc_audio_bitrate: int = Field(default=128_000, ge=16_000, le=256_000)
     webrtc_jitter_buffer_ms: int = Field(default=100, ge=20, le=500)
     webrtc_opus_fec_loss_pct: int = Field(default=10, ge=0, le=50)
     webrtc_abr_enabled: bool = True
@@ -98,8 +98,11 @@ class EngineSettings(BaseSettings):
     max_ref_image_bytes: int = Field(default=15 * 1024 * 1024, ge=1024)
     max_ref_audio_bytes: int = Field(default=25 * 1024 * 1024, ge=1024)
 
-    # Voice pipeline (Seed-VC v1 real-time)
+    # Voice pipeline (Seed-VC v1 real-time + LavaSR v2 48 kHz enhancement & Studio DSP)
     voice_sample_rate: int = Field(default=22050, ge=8000, le=96000)
+    voice_output_sample_rate: int = Field(default=48000, ge=8000, le=96000)
+    voice_enhance: bool = True
+    voice_dsp_enabled: bool = True
     voice_diffusion_steps: int = Field(default=30, ge=1, le=50)
     voice_cfg_rate: float = Field(default=0.7, ge=0.0, le=2.0)
     voice_vad_threshold: float = Field(default=0.5, ge=0.0, le=1.0)

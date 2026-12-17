@@ -47,7 +47,7 @@ class AudioStartConfig(BaseModel):
 
     enabled: bool = True
     input_sample_rate: int = Field(default=22050, ge=8000, le=96000)
-    output_sample_rate: int = Field(default=22050, ge=8000, le=96000)
+    output_sample_rate: int | None = Field(default=None, ge=8000, le=96000)
     diffusion_steps: int | None = Field(default=None, ge=1, le=50)
     cfg_rate: float | None = Field(default=None, ge=0.0, le=2.0)
     block_time_s: float | None = Field(default=None, gt=0.02, le=2.0)

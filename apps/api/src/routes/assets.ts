@@ -122,7 +122,7 @@ export const AssetsHandlers = HttpApiBuilder.group(
           const processed =
             kind === "ref_audio"
               ? yield* audioProcessor
-                  .denoiseRefAudio({
+                  .convertRefAudioToWav({
                     bytes: fileBytes,
                     filename: fileName ?? "",
                     mimeType: fileMime,

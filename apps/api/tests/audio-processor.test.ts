@@ -5,7 +5,7 @@ import * as os from "node:os";
 import { after, describe, test } from "node:test";
 
 import { NodeCrypto } from "@effect/platform-node";
-import { ConfigProvider, Effect, Exit, Layer, Context } from "effect";
+import { Context, Effect, Exit, Layer } from "effect";
 import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http";
 
 import {
@@ -186,16 +186,16 @@ function makeTestAuthShape(): AuthShape {
 }
 
 describe("AudioProcessor", () => {
-  test("denoises noisy WAV to 22.05 kHz mono PCM16 WAV and cleans up temp dirs", async () => {
+  test("converts stereo 44.1 kHz audio to 22.05 kHz mono PCM16 WAV without filtering and cleans up temp dirs", async () => {
     const beforeDirs = await listTempAudioDirs();
-    const { wav, inputNoiseRms } = makeNoisyVoiceClipWav();
+    const { wav, inputNoiseRms, inputSpeechRms } = makeNoisyVoiceClipWav();
 
     const processed = await Effect.runPromise(
       Effect.gen(function* () {
         const processor = yield* AudioProcessor;
-        return yield* processor.denoiseRefAudio({
+        return yield* processor.convertRefAudioToWav({
           bytes: wav,
-          filename: "noisy-clip.mp3",
+          filename: "raw-clip.mp3",
           mimeType: "audio/mpeg",
         });
       }).pipe(Effect.provide(AudioProcessor.layer)),
@@ -207,7 +207,7 @@ describe("AudioProcessor", () => {
     }
 
     assert.equal(processed.mimeType, "audio/wav");
-    assert.equal(processed.filename, "noisy-clip.wav");
+    assert.equal(processed.filename, "raw-clip.wav");
 
     const decoded = decodePcm16Wav(processed.bytes);
     assert.equal(decoded.channels, 1);
@@ -217,13 +217,14 @@ describe("AudioProcessor", () => {
     const outputNoiseRms = segmentRms(decoded.samples, decoded.sampleRate, 0.15, 0.9);
     const outputSpeechRms = segmentRms(decoded.samples, decoded.sampleRate, 1.1, 1.9);
 
+    // Format-only conversion preserves signal energy without applying denoise/highpass filters
     assert.ok(
-      outputNoiseRms < inputNoiseRms / 2.5,
-      `Expected noise RMS to drop >=2.5x (in=${inputNoiseRms.toFixed(4)}, out=${outputNoiseRms.toFixed(4)})`,
+      Math.abs(outputNoiseRms - inputNoiseRms) < 0.02,
+      `Expected raw signal preserved (in=${inputNoiseRms.toFixed(4)}, out=${outputNoiseRms.toFixed(4)})`,
     );
     assert.ok(
-      outputSpeechRms > 0.12 && outputSpeechRms > outputNoiseRms * 5,
-      `Expected speech band preserved (speech=${outputSpeechRms.toFixed(4)}, noise=${outputNoiseRms.toFixed(4)})`,
+      Math.abs(outputSpeechRms - inputSpeechRms) < 0.02,
+      `Expected speech RMS preserved (in=${inputSpeechRms.toFixed(4)}, out=${outputSpeechRms.toFixed(4)})`,
     );
   });
 
@@ -233,7 +234,7 @@ describe("AudioProcessor", () => {
     const exit = await Effect.runPromiseExit(
       Effect.gen(function* () {
         const processor = yield* AudioProcessor;
-        return yield* processor.denoiseRefAudio({
+        return yield* processor.convertRefAudioToWav({
           bytes: new Uint8Array([0, 1, 2, 3, 4, 5]),
           filename: "broken.mp3",
           mimeType: "audio/mpeg",
@@ -251,25 +252,17 @@ describe("AudioProcessor", () => {
     assert.ok(err instanceof AudioProcessingError);
   });
 
-  test("AudioProcessor.layer passes audio through unchanged when AUDIO_DENOISE_ENABLED=false", async () => {
+  test("AudioProcessor.layerNoop passes audio through unchanged", async () => {
     const raw = new Uint8Array([1, 2, 3, 4]);
     const processed = await Effect.runPromise(
       Effect.gen(function* () {
         const processor = yield* AudioProcessor;
-        return yield* processor.denoiseRefAudio({
+        return yield* processor.convertRefAudioToWav({
           bytes: raw,
           filename: "clip.mp3",
           mimeType: "audio/mpeg",
         });
-      }).pipe(
-        Effect.provide(
-          AudioProcessor.layer.pipe(
-            Layer.provide(
-              ConfigProvider.layer(ConfigProvider.fromUnknown({ AUDIO_DENOISE_ENABLED: "false" })),
-            ),
-          ),
-        ),
-      ),
+      }).pipe(Effect.provide(AudioProcessor.layerNoop)),
     );
 
     assert.deepEqual(processed.bytes, raw);
@@ -278,7 +271,7 @@ describe("AudioProcessor", () => {
   });
 });
 
-describe("HTTP reference audio noise cancellation", () => {
+describe("HTTP reference audio WAV conversion", () => {
   const mockEngineClient = Layer.succeed(
     EngineClient,
     EngineClient.of({
@@ -330,8 +323,8 @@ describe("HTTP reference audio noise cancellation", () => {
     await dispose();
   });
 
-  test("POST /assets denoises ref_audio, stores WAV with updated sha256/byteSize, and rejects corrupt audio", async () => {
-    const { wav, inputNoiseRms } = makeNoisyVoiceClipWav();
+  test("POST /assets converts ref_audio to WAV, stores updated sha256/byteSize, and rejects corrupt audio", async () => {
+    const { wav, inputSpeechRms } = makeNoisyVoiceClipWav();
     const form = new FormData();
     form.set("kind", "ref_audio");
     form.set("file", new Blob([wav], { type: "audio/wav" }), "studio-take.wav");
@@ -364,10 +357,10 @@ describe("HTTP reference audio noise cancellation", () => {
     const decoded = decodePcm16Wav(downloadedBytes);
     assert.equal(decoded.sampleRate, 22_050);
     assert.equal(decoded.channels, 1);
-    const outputNoiseRms = segmentRms(decoded.samples, decoded.sampleRate, 0.15, 0.9);
+    const outputSpeechRms = segmentRms(decoded.samples, decoded.sampleRate, 1.1, 1.9);
     assert.ok(
-      outputNoiseRms < inputNoiseRms / 2.5,
-      `Expected POST /assets noise RMS to drop >=2.5x (in=${inputNoiseRms.toFixed(4)}, out=${outputNoiseRms.toFixed(4)})`,
+      Math.abs(outputSpeechRms - inputSpeechRms) < 0.02,
+      `Expected POST /assets speech RMS preserved (in=${inputSpeechRms.toFixed(4)}, out=${outputSpeechRms.toFixed(4)})`,
     );
 
     // Custom display name is preserved even after format normalization to WAV

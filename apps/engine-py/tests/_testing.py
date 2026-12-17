@@ -81,6 +81,8 @@ class FakeWebRtcPeerTransport(WebRtcPeerTransport):
         self.keyframe_requests: int = 0
         self.ice_restart_offers: list[tuple[str, list[IceServerConfig]]] = []
         self.next_network_feedback: NetworkFeedback | None = None
+        self.audio_in_sample_rate: int | None = None
+        self.audio_out_sample_rate: int | None = None
         self.closed = False
 
     async def accept_offer(
@@ -94,12 +96,15 @@ class FakeWebRtcPeerTransport(WebRtcPeerTransport):
         video_out_size: tuple[int, int],
         video_fps: int,
         video_bitrate: int,
-        audio_sample_rate: int,
+        audio_in_sample_rate: int,
+        audio_out_sample_rate: int,
     ) -> str:
-        del enable_video, enable_audio, video_in_size, video_out_size, video_fps, audio_sample_rate
+        del enable_video, enable_audio, video_in_size, video_out_size, video_fps
         self.offer_sdp = sdp
         self.ice_servers = list(ice_servers)
         self.bitrates.append(video_bitrate)
+        self.audio_in_sample_rate = audio_in_sample_rate
+        self.audio_out_sample_rate = audio_out_sample_rate
         self.loop.call_soon(lambda: asyncio.create_task(self.callbacks.on_control_open()))
         return (
             "v=0\r\n"

@@ -39,10 +39,12 @@ from metamorph_engine.voice.base import (
 )
 from metamorph_engine.voice.dsp import (
     SileroStreamingVad,
+    StudioVocalChain,
     prepare_reference_audio,
     resample_audio_hq,
     soft_limit_audio,
 )
+from metamorph_engine.voice.enhancer import LavaSREnhancer
 
 logger = logging.getLogger("metamorph_engine.voice.seedvc")
 
@@ -322,6 +324,7 @@ class _LoadedSeedVC:
         xlsr_graph_cache: XlsrGraphCache,
         cfm_graph_cache: CfmGraphCache,
         hift_graph_cache: HiftGraphCache,
+        enhancer: LavaSREnhancer | None = None,
     ) -> None:
         self.torch = torch_mod
         self.torchaudio = torchaudio_mod
@@ -329,6 +332,7 @@ class _LoadedSeedVC:
         self.device = device
         self.dtype = dtype
         self.sr = sr
+        self.out_sr = enhancer.output_sample_rate if enhancer is not None else sr
         self.hop_length = hop_length
         self.model = model
         self.semantic_fn = semantic_fn
@@ -339,6 +343,7 @@ class _LoadedSeedVC:
         self.xlsr_graph_cache = xlsr_graph_cache
         self.cfm_graph_cache = cfm_graph_cache
         self.hift_graph_cache = hift_graph_cache
+        self.enhancer = enhancer
 
 
 class SeedVCVoiceSession(VoiceSession):
@@ -351,6 +356,8 @@ class SeedVCVoiceSession(VoiceSession):
         self._torch = self._loaded.torch
         self._sr = self._loaded.sr
         self._zc = self._sr // 50  # 20ms frame hop at 50Hz semantic rate
+        self._sola_sr = self._loaded.out_sr
+        self._sola_zc = self._sola_sr // 50
 
         self._out_seq = 0
         self._pending_in = np.zeros(0, dtype=np.float32)
@@ -370,6 +377,20 @@ class SeedVCVoiceSession(VoiceSession):
             if self._loaded.torchaudio is not None
             else None
         )
+        self._resampler_passthrough: Any | None = (
+            self._loaded.torchaudio.transforms.Resample(
+                orig_freq=self._sr,
+                new_freq=self._sola_sr,
+                dtype=self._torch.float32,
+            ).to(self._loaded.device)
+            if (self._loaded.torchaudio is not None and self._sola_sr != self._sr)
+            else None
+        )
+        self._vocal_chain: StudioVocalChain | None = (
+            StudioVocalChain(sample_rate=config.output_sample_rate)
+            if pipeline.settings.voice_dsp_enabled
+            else None
+        )
 
         self._init_buffers()
         self._vad = SileroStreamingVad.from_torch(
@@ -383,11 +404,13 @@ class SeedVCVoiceSession(VoiceSession):
         torch = self._torch
         device = self._loaded.device
 
-        self._block_frame = (
-            max(1, round(self._config.block_time_s * self._sr / self._zc)) * self._zc
-        )
-        self._crossfade_frame = max(1, round(VOICE_CROSSFADE_S * self._sr / self._zc)) * self._zc
-        self._sola_buffer_frame = min(self._crossfade_frame, 4 * self._zc)
+        self._block_frames_50hz = max(1, round(self._config.block_time_s * self._sr / self._zc))
+        self._crossfade_frames_50hz = max(1, round(VOICE_CROSSFADE_S * self._sr / self._zc))
+        self._sola_buffer_frames_50hz = min(self._crossfade_frames_50hz, 4)
+
+        self._block_frame = self._block_frames_50hz * self._zc
+        self._crossfade_frame = self._crossfade_frames_50hz * self._zc
+        self._sola_buffer_frame = self._sola_buffer_frames_50hz * self._zc
         self._sola_search_frame = self._zc
         self._extra_frame = (
             max(1, round(VOICE_EXTRA_CONTEXT_LEFT_S * self._sr / self._zc)) * self._zc
@@ -401,11 +424,14 @@ class SeedVCVoiceSession(VoiceSession):
             max(0, round(VOICE_EXTRA_CONTEXT_RIGHT_S * self._sr / self._zc)) * self._zc
         )
 
+        # SOLA crossfade runs at `self._sola_sr` (48 kHz when LavaSR v2 is active, else 22.05 kHz)
+        self._out_block_frame = self._block_frames_50hz * self._sola_zc
+        self._out_sola_buffer_frame = self._sola_buffer_frames_50hz * self._sola_zc
+        self._out_sola_search_frame = self._sola_zc
+
         self._skip_head = self._extra_frame // self._zc
         self._skip_tail = self._extra_frame_right // self._zc
-        self._return_length = (
-            self._block_frame + self._sola_buffer_frame + self._sola_search_frame
-        ) // self._zc
+        self._return_length = self._block_frames_50hz + self._sola_buffer_frames_50hz + 1
         self._ce_dit_diff_s = max(
             0.0,
             (self._extra_frame - self._extra_dit_frame) / float(self._sr),
@@ -427,9 +453,11 @@ class SeedVCVoiceSession(VoiceSession):
         self._input_wav_res = torch.zeros(
             320 * total_len // self._zc, device=device, dtype=torch.float32
         )
-        self._sola_buffer = torch.zeros(self._sola_buffer_frame, device=device, dtype=torch.float32)
+        self._sola_buffer = torch.zeros(
+            self._out_sola_buffer_frame, device=device, dtype=torch.float32
+        )
         self._sola_ones = torch.ones(
-            1, 1, self._sola_buffer_frame, device=device, dtype=torch.float32
+            1, 1, self._out_sola_buffer_frame, device=device, dtype=torch.float32
         )
         self._sola_is_silent = True
         self._rms_in_ema = None
@@ -440,7 +468,9 @@ class SeedVCVoiceSession(VoiceSession):
         self._infer_logged_first = False
         self._fade_in_window = (
             torch.sin(
-                0.5 * np.pi * torch.linspace(0.0, 1.0, steps=self._sola_buffer_frame, device=device)
+                0.5
+                * np.pi
+                * torch.linspace(0.0, 1.0, steps=self._out_sola_buffer_frame, device=device)
             )
             ** 2
         )
@@ -448,6 +478,12 @@ class SeedVCVoiceSession(VoiceSession):
         if hasattr(self, "_vad"):
             self._vad.update_window(self._config.block_time_s + self._lookahead_us / 1_000_000.0)
             self._vad.reset()
+        if getattr(self, "_vocal_chain", None) is not None:
+            assert self._vocal_chain is not None
+            if self._vocal_chain.sample_rate != self._config.output_sample_rate:
+                self._vocal_chain = StudioVocalChain(sample_rate=self._config.output_sample_rate)
+            else:
+                self._vocal_chain.reset()
 
     def _resample_incoming(self, samples: np.ndarray, input_sr: int) -> np.ndarray:
         if input_sr == self._sr or samples.size == 0:
@@ -456,9 +492,27 @@ class SeedVCVoiceSession(VoiceSession):
 
     def _resample_outgoing(self, tensor: Any, output_sr: int) -> np.ndarray:
         audio = tensor.detach().cpu().numpy().astype(np.float32)
-        if output_sr == self._sr or audio.size == 0:
+        if output_sr == self._sola_sr or audio.size == 0:
             return audio
-        return resample_audio_hq(audio, self._sr, output_sr)
+        return resample_audio_hq(audio, self._sola_sr, output_sr)
+
+    def _passthrough_at_sola_sr(self) -> Any:
+        raw = self._input_wav[self._extra_frame :].clone()
+        needed = self._out_block_frame + self._out_sola_buffer_frame + self._out_sola_search_frame
+        if self._sola_sr == self._sr:
+            out = raw
+        elif self._resampler_passthrough is not None:
+            out = self._resampler_passthrough(raw.unsqueeze(0)).squeeze(0)
+        else:
+            resampled = resample_audio_hq(
+                raw.detach().cpu().numpy().astype(np.float32),
+                self._sr,
+                self._sola_sr,
+            )
+            out = self._torch.from_numpy(resampled).to(self._loaded.device)
+        if int(out.shape[0]) < needed:
+            out = self._loaded.F.pad(out, (0, needed - int(out.shape[0])))
+        return out
 
     def push_audio(self, chunk: AudioChunkIn) -> list[AudioChunkOut]:
         samples = self._resample_incoming(chunk.samples, chunk.sample_rate)
@@ -537,7 +591,7 @@ class SeedVCVoiceSession(VoiceSession):
                 flags = FrameFlags.NONE
                 infer_t0: float | None = None
                 if self._config.passthrough or not self._pipeline.has_reference_audio:
-                    infer_wav = self._input_wav[self._extra_frame :].clone()
+                    infer_wav = self._passthrough_at_sola_sr()
                     if self._config.passthrough:
                         flags |= FrameFlags.PASSTHROUGH
                 else:
@@ -560,20 +614,29 @@ class SeedVCVoiceSession(VoiceSession):
 
                 is_silent = bool(flags & FrameFlags.SILENCE)
                 if is_silent and self._sola_is_silent:
-                    zero_block = np.zeros(self._block_frame, dtype=np.float32)
-                    if self._config.output_sample_rate == self._sr:
+                    zero_block = np.zeros(self._out_block_frame, dtype=np.float32)
+                    if self._config.output_sample_rate == self._sola_sr:
                         emitted_np = zero_block
                     else:
                         emitted_np = resample_audio_hq(
-                            zero_block, self._sr, self._config.output_sample_rate
+                            zero_block, self._sola_sr, self._config.output_sample_rate
                         )
+                    if self._vocal_chain is not None:
+                        self._vocal_chain.decay_silence(self._config.block_time_s)
                 else:
+                    sola_min_len = (
+                        self._out_block_frame
+                        + self._out_sola_buffer_frame
+                        + self._out_sola_search_frame
+                    )
                     if infer_wav is None:
-                        infer_wav = torch.zeros_like(self._input_wav[self._extra_frame :])
+                        infer_wav = torch.zeros(sola_min_len, device=device, dtype=torch.float32)
+                    elif int(infer_wav.shape[0]) < sola_min_len:
+                        infer_wav = F.pad(infer_wav, (0, sola_min_len - int(infer_wav.shape[0])))
 
-                    # SOLA crossfade for artifact-free chunk stitching
+                    # SOLA crossfade at `self._sola_sr` for artifact-free chunk stitching
                     conv_input = infer_wav[
-                        None, None, : self._sola_buffer_frame + self._sola_search_frame
+                        None, None, : self._out_sola_buffer_frame + self._out_sola_search_frame
                     ]
                     cor_nom = F.conv1d(conv_input, self._sola_buffer[None, None, :])
                     cor_den = torch.sqrt(F.conv1d(conv_input**2, self._sola_ones) + 1e-8)
@@ -583,17 +646,17 @@ class SeedVCVoiceSession(VoiceSession):
                     )
 
                     infer_wav = infer_wav[sola_offset:]
-                    infer_wav[: self._sola_buffer_frame] *= self._fade_in_window
-                    infer_wav[: self._sola_buffer_frame] += (
+                    infer_wav[: self._out_sola_buffer_frame] *= self._fade_in_window
+                    infer_wav[: self._out_sola_buffer_frame] += (
                         self._sola_buffer * self._fade_out_window
                     )
                     self._sola_buffer[:] = infer_wav[
-                        self._block_frame : self._block_frame + self._sola_buffer_frame
+                        self._out_block_frame : self._out_block_frame + self._out_sola_buffer_frame
                     ]
                     self._sola_is_silent = is_silent and (
-                        self._block_frame >= self._sola_buffer_frame
+                        self._out_block_frame >= self._out_sola_buffer_frame
                     )
-                    emitted_tensor = infer_wav[: self._block_frame]
+                    emitted_tensor = infer_wav[: self._out_block_frame]
                     emitted_np = self._resample_outgoing(
                         emitted_tensor, self._config.output_sample_rate
                     )
@@ -604,29 +667,36 @@ class SeedVCVoiceSession(VoiceSession):
                         and self._pipeline.has_reference_audio
                         and emitted_np.size > 0
                     ):
-                        if not is_silent:
-                            in_rms = float(np.sqrt(np.mean(np.square(block, dtype=np.float32))))
-                            out_rms = float(
-                                np.sqrt(np.mean(np.square(emitted_np, dtype=np.float32)))
-                            )
-                            if in_rms > 1e-4 and out_rms > 1e-5:
-                                if self._rms_in_ema is None or self._rms_out_ema is None:
-                                    self._rms_in_ema = in_rms
-                                    self._rms_out_ema = out_rms
-                                else:
-                                    alpha = 0.25
-                                    self._rms_in_ema = (
-                                        1.0 - alpha
-                                    ) * self._rms_in_ema + alpha * in_rms
-                                    self._rms_out_ema = (
-                                        1.0 - alpha
-                                    ) * self._rms_out_ema + alpha * out_rms
-                        if self._rms_in_ema is not None and self._rms_out_ema is not None:
-                            gain = float(
-                                np.clip(self._rms_in_ema / max(self._rms_out_ema, 1e-5), 0.1, 1.5)
-                            )
-                            emitted_np = emitted_np * gain
-                    emitted_np = soft_limit_audio(emitted_np)
+                        if self._vocal_chain is not None:
+                            emitted_np = self._vocal_chain.process(emitted_np)
+                        else:
+                            if not is_silent:
+                                in_rms = float(np.sqrt(np.mean(np.square(block, dtype=np.float32))))
+                                out_rms = float(
+                                    np.sqrt(np.mean(np.square(emitted_np, dtype=np.float32)))
+                                )
+                                if in_rms > 1e-4 and out_rms > 1e-5:
+                                    if self._rms_in_ema is None or self._rms_out_ema is None:
+                                        self._rms_in_ema = in_rms
+                                        self._rms_out_ema = out_rms
+                                    else:
+                                        alpha = 0.25
+                                        self._rms_in_ema = (
+                                            1.0 - alpha
+                                        ) * self._rms_in_ema + alpha * in_rms
+                                        self._rms_out_ema = (
+                                            1.0 - alpha
+                                        ) * self._rms_out_ema + alpha * out_rms
+                            if self._rms_in_ema is not None and self._rms_out_ema is not None:
+                                gain = float(
+                                    np.clip(
+                                        self._rms_in_ema / max(self._rms_out_ema, 1e-5), 0.1, 1.5
+                                    )
+                                )
+                                emitted_np = emitted_np * gain
+                            emitted_np = soft_limit_audio(emitted_np)
+                    else:
+                        emitted_np = soft_limit_audio(emitted_np)
 
         self._out_seq += 1
         return AudioChunkOut(
@@ -662,7 +732,10 @@ class SeedVCVoiceSession(VoiceSession):
             self._infer_ms_max = 0.0
 
     def update_config(self, config: AudioSessionConfig) -> None:
-        reinit = abs(config.block_time_s - self._config.block_time_s) > 1e-4
+        reinit = (
+            abs(config.block_time_s - self._config.block_time_s) > 1e-4
+            or config.output_sample_rate != self._config.output_sample_rate
+        )
         self._config = config
         self._vad.update_threshold(config.vad_threshold)
         if reinit:
@@ -674,6 +747,8 @@ class SeedVCVoiceSession(VoiceSession):
     def close(self) -> None:
         self._pending_in = np.zeros(0, dtype=np.float32)
         self._vad.reset()
+        if self._vocal_chain is not None:
+            self._vocal_chain.reset()
 
 
 class SeedVCVoicePipeline(VoicePipeline):
@@ -907,6 +982,18 @@ class SeedVCVoicePipeline(VoicePipeline):
         def to_mel(x: Any) -> Any:
             return audio_mod.mel_spectrogram(x, **mel_fn_args)
 
+        enhancer: LavaSREnhancer | None = None
+        if self.settings.voice_enhance:
+            enhancer = LavaSREnhancer.from_pretrained(
+                model_dir=model_dir,
+                device=device,
+                torch_mod=torch,
+                torchaudio_mod=torchaudio,
+                torch_f=torch_f,
+                input_sr=sr,
+                enable_cuda_graph=(device.type == "cuda"),
+            )
+
         self._loaded = _LoadedSeedVC(
             torch_mod=torch,
             torchaudio_mod=torchaudio,
@@ -924,9 +1011,10 @@ class SeedVCVoicePipeline(VoicePipeline):
             xlsr_graph_cache=xlsr_graph_cache,
             cfm_graph_cache=cfm_graph_cache,
             hift_graph_cache=hift_graph_cache,
+            enhancer=enhancer,
         )
 
-        # Fast warmup pass (2 steps by default) to initialize CUDA/cuBLAS/cuDNN/mel caches
+        # Fast warmup pass (2 steps by default) to initialize CUDA/cuBLAS/cuDNN/mel/LavaSR caches
         if self.settings.warmup_on_startup:
             warmup_steps = min(
                 VOICE_WARMUP_DIFFUSION_STEPS,
@@ -938,7 +1026,7 @@ class SeedVCVoicePipeline(VoicePipeline):
             sess = self.create_session(
                 AudioSessionConfig(
                     input_sample_rate=sr,
-                    output_sample_rate=sr,
+                    output_sample_rate=self._loaded.out_sr,
                     diffusion_steps=warmup_steps,
                     cfg_rate=self.settings.voice_cfg_rate,
                     block_time_s=VOICE_BLOCK_TIME_S,
@@ -988,6 +1076,17 @@ class SeedVCVoicePipeline(VoicePipeline):
             torch.inference_mode(),
             stream_ctx,
         ):
+            if loaded.enhancer is not None and cleaned_ref.size > 0:
+                cleaned_ref, sample_rate = loaded.enhancer.denoise_reference(
+                    cleaned_ref,
+                    sample_rate,
+                    stream=self.cuda_stream,
+                )
+                peak = float(np.max(np.abs(cleaned_ref))) if cleaned_ref.size > 0 else 0.0
+                if peak >= 0.003:
+                    cleaned_ref = np.clip(cleaned_ref * (0.891 / peak), -1.0, 1.0).astype(
+                        np.float32, copy=False
+                    )
             if sample_rate == sr:
                 ref_tensor = torch.from_numpy(
                     np.asarray(cleaned_ref[:max_samples], dtype=np.float32)
@@ -1100,8 +1199,20 @@ class SeedVCVoicePipeline(VoicePipeline):
         else:
             vc_wave = loaded.vocoder_fn(vc_target.float()).squeeze()
 
-        end_idx = -tail_len if tail_len > 0 else None
-        return vc_wave[-output_len - tail_len : end_idx]
+        if loaded.enhancer is not None:
+            vc_wave = loaded.enhancer.upscale_tensor(
+                vc_wave,
+                input_sr=loaded.sr,
+                stream=self.cuda_stream,
+            )
+            out_sr = loaded.enhancer.output_sample_rate
+        else:
+            out_sr = loaded.sr
+
+        output_len_out = return_length * out_sr // 50
+        tail_len_out = skip_tail * out_sr // 50
+        end_idx = -tail_len_out if tail_len_out > 0 else None
+        return vc_wave[-output_len_out - tail_len_out : end_idx]
 
     def create_session(self, config: AudioSessionConfig) -> VoiceSession:
         return SeedVCVoiceSession(self, config)
@@ -1111,6 +1222,8 @@ class SeedVCVoicePipeline(VoicePipeline):
             self._loaded.xlsr_graph_cache.clear()
             self._loaded.cfm_graph_cache.clear()
             self._loaded.hift_graph_cache.clear()
+            if self._loaded.enhancer is not None:
+                self._loaded.enhancer.clear()
         self._prompt_condition = None
         self._mel2 = None
         self._style2 = None

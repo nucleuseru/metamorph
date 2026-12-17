@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download, prune (XLSR-L12 FP16), and optimize (DiT FP16) Seed-VC checkpoints."""
+"""Download, prune (XLSR-L12 FP16), optimize (DiT FP16), and bake LavaSR v2 voice checkpoints."""
 
 from __future__ import annotations
 
@@ -78,7 +78,7 @@ def prepare_voice_models(
     xlsr_layers: int = 12,
     force: bool = False,
 ) -> None:
-    """Download Seed-VC v1 checkpoints, prune XLSR, and optimize DiT (keeping HiFT FP32)."""
+    """Download Seed-VC v1 checkpoints, prune XLSR, optimize DiT (HiFT FP32), and bake LavaSR v2."""
     hf_hub: Any = importlib.import_module("huggingface_hub")
     dest.mkdir(parents=True, exist_ok=True)
 
@@ -116,6 +116,19 @@ def prepare_voice_models(
             ],
         )
         prune_xlsr(xlsr_src, xlsr_pruned, layers=xlsr_layers)
+
+    lavasr_dir = dest / "lavasr"
+    if force or not ((lavasr_dir / "enhancer_v2").is_dir() and (lavasr_dir / "denoiser").is_dir()):
+        hf_hub.snapshot_download(
+            repo_id="YatharthS/LavaSR",
+            local_dir=str(lavasr_dir),
+            force_download=force,
+            allow_patterns=[
+                "config.json",
+                "denoiser/*",
+                "enhancer_v2/*",
+            ],
+        )
 
     optimize_dit_checkpoint(dest / "DiT_uvit_tat_xlsr_ema.pth", dtype=dit_dtype)
 
