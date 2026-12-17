@@ -37,7 +37,7 @@ def _make_shim_module(name: str, *, is_package: bool = False) -> Any:
 
 
 def ensure_lavasr_importable() -> None:
-    """Ensure lightweight `librosa`/`soundfile` shims exist when running tensor-only LavaSR."""
+    """Ensure lightweight `librosa`/`soundfile`/`encodec` shims exist for tensor-only LavaSR."""
     if "librosa" not in sys.modules and importlib.util.find_spec("librosa") is None:
         librosa_mod = _make_shim_module("librosa", is_package=True)
         librosa_filters_mod = _make_shim_module("librosa.filters")
@@ -46,6 +46,15 @@ def ensure_lavasr_importable() -> None:
         sys.modules["librosa.filters"] = librosa_filters_mod
     if "soundfile" not in sys.modules and importlib.util.find_spec("soundfile") is None:
         sys.modules["soundfile"] = _make_shim_module("soundfile")
+    if "encodec" not in sys.modules and importlib.util.find_spec("encodec") is None:
+        encodec_mod = _make_shim_module("encodec", is_package=True)
+
+        class _UnavailableEncodecModel:
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                raise ImportError("Install encodec to use Vocos EncodecFeatures")
+
+        encodec_mod.EncodecModel = _UnavailableEncodecModel
+        sys.modules["encodec"] = encodec_mod
 
 
 @contextlib.contextmanager

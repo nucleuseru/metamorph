@@ -111,6 +111,15 @@ def test_seedvc_shims_set_valid_module_specs_for_find_spec(
     assert importlib.util.find_spec("dac.nn.quantize") is not None
     assert importlib.util.find_spec("dac.nonexistent") is None
 
+    from metamorph_engine.voice.enhancer import ensure_lavasr_importable
+
+    for name in ("soundfile", "encodec"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    ensure_lavasr_importable()
+    assert importlib.util.find_spec("soundfile") is not None
+    assert importlib.util.find_spec("encodec") is not None
+    assert hasattr(sys.modules["encodec"], "EncodecModel")
+
 
 def test_voice_cuda_graph_caches_fallback_to_eager_on_cpu() -> None:
     """XlsrGraphCache, CfmGraphCache, HiftGraphCache, and patch_hift_generator handle CPU/mocks."""
