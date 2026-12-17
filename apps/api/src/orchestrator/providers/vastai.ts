@@ -20,41 +20,7 @@ import {
   type MachineTelemetryStoreShape,
 } from "../telemetry.ts";
 
-export const DEFAULT_EU_COUNTRY_CODES: ReadonlyArray<string> = [
-  "DE",
-  "NL",
-  "FR",
-  "FI",
-  "SE",
-  "PL",
-  "GB",
-  "NO",
-  "CH",
-  "AT",
-  "BE",
-  "CZ",
-  "DK",
-  "ES",
-  "IE",
-  "IT",
-  "PT",
-  "RO",
-  "HU",
-  "BG",
-  "SK",
-  "SI",
-  "HR",
-  "EE",
-  "LV",
-  "LT",
-  "LU",
-  "GR",
-  "CY",
-  "MT",
-  "IS",
-];
-
-const DEFAULT_EU_COUNTRY_SET: ReadonlySet<string> = new Set(DEFAULT_EU_COUNTRY_CODES);
+const EMPTY_REGION_SET: ReadonlySet<string> = new Set();
 
 export interface VastAiConfig {
   readonly apiKey: string;
@@ -267,8 +233,8 @@ const computeTelemetryMultiplier = (
 /**
  * Scores a Vast.ai offer using a physics-based startup time model (image pull + layer extraction
  * + 49 GB model download/load for full) and total effective session cost over `expectedSessionHours`,
- * blended with observed per-machine/host telemetry, reliability, datacenter, EU region preference,
- * and confirmed cache affinity.
+ * blended with observed per-machine/host telemetry, reliability, datacenter peering, optional
+ * region preference (global by default), and confirmed cache affinity.
  */
 export const scoreVastOffer = (
   offer: VastOfferInfo,
@@ -280,7 +246,7 @@ export const scoreVastOffer = (
     0.1,
     options.expectedSessionHours ?? DEFAULT_EXPECTED_SESSION_HOURS,
   );
-  const preferredRegions = options.preferredRegions ?? DEFAULT_EU_COUNTRY_SET;
+  const preferredRegions = options.preferredRegions ?? EMPTY_REGION_SET;
   const machineStats = options.machineStats;
   const hostReputation = options.hostReputation;
   const nowMs = options.nowMs ?? Date.now();
@@ -419,7 +385,7 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
     0.1,
     config.expectedSessionHours ?? DEFAULT_EXPECTED_SESSION_HOURS,
   );
-  const preferredRegionList = (config.preferredRegions ?? DEFAULT_EU_COUNTRY_CODES)
+  const preferredRegionList = (config.preferredRegions ?? [])
     .map((code) => code.trim().toUpperCase())
     .filter((code) => code.length === 2);
   const preferredRegionSet = new Set(preferredRegionList);
@@ -546,8 +512,8 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
       hasMaxVramFilter = true;
     }
 
-    // Build deduplicated search tiers: preferred EU region (strict -> relaxed I/O) first,
-    // then global fallback (strict -> relaxed I/O -> base floors).
+    // Build deduplicated search tiers: optional preferred-region tiers (when configured) first,
+    // then global search (strict -> relaxed I/O -> base floors).
     const searchTiers: Array<Record<string, unknown>> = [];
     const seenTierKeys = new Set<string>();
     const addTier = (query: Record<string, unknown>): void => {

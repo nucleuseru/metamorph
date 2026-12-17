@@ -7,7 +7,6 @@ import { HttpClient, HttpClientResponse } from "effect/http";
 import { defaultOrchestratorConfig } from "../../src/orchestrator/config.ts";
 import { makeProviderRegistry } from "../../src/orchestrator/provider.ts";
 import {
-  DEFAULT_EU_COUNTRY_CODES,
   extractVastCountryCode,
   makeVastAiProvider,
   scoreVastOffer,
@@ -196,10 +195,10 @@ describe("GPU providers & failover", () => {
         assert.equal(bundleCalls, 2);
         assert.equal(searchBodies[0]?.["limit"], 256);
         assert.equal(searchBodies[0]?.["gpu_name"], undefined);
+        assert.equal("geolocation" in (searchBodies[0] ?? {}), false);
+        assert.equal("geolocation" in (searchBodies[1] ?? {}), false);
         assert.deepEqual(searchBodies[0]?.["gpu_ram"], { gte: 4000, lte: 24000 });
         assert.deepEqual(searchBodies[1]?.["gpu_ram"], { gte: 4000, lte: 24000 });
-        assert.deepEqual(searchBodies[0]?.["geolocation"], { in: DEFAULT_EU_COUNTRY_CODES });
-        assert.deepEqual(searchBodies[1]?.["geolocation"], { in: DEFAULT_EU_COUNTRY_CODES });
         assert.ok(
           (getGteThreshold(searchBodies[1], "inet_down") ?? Infinity) <
             (getGteThreshold(searchBodies[0], "inet_down") ?? 0),
@@ -225,7 +224,7 @@ describe("GPU providers & failover", () => {
     );
   });
 
-  test("Vast.ai falls through EU and global relaxed tiers preserving cpu_ram before base fallback", async () => {
+  test("Vast.ai falls through global relaxed tiers preserving cpu_ram before base fallback", async () => {
     const searchBodies: Array<Record<string, unknown>> = [];
     let bundleCalls = 0;
     const clientLayer = makeEffectMockHttpClient(({ method, url, bodyText }) => {
@@ -242,7 +241,7 @@ describe("GPU providers & failover", () => {
             { status: 200, headers: { "content-type": "application/json" } },
           );
         }
-        if (bundleCalls <= 4) {
+        if (bundleCalls === 2) {
           return new Response(JSON.stringify({ offers: [] }), {
             status: 200,
             headers: { "content-type": "application/json" },
@@ -294,11 +293,11 @@ describe("GPU providers & failover", () => {
           env: {},
         });
 
-        // Tiers: 1=strict EU, 2=relaxed BW EU, 3=strict global, 4=relaxed BW global, 5=base global
-        assert.equal(bundleCalls, 5);
-        assert.deepEqual(searchBodies[0]?.["geolocation"], { in: DEFAULT_EU_COUNTRY_CODES });
-        assert.deepEqual(searchBodies[1]?.["geolocation"], { in: DEFAULT_EU_COUNTRY_CODES });
-        assert.equal("geolocation" in (searchBodies[2] ?? {}), false);
+        // Tiers: 1=strict global, 2=relaxed BW global (preserving cpu_ram), 3=base global
+        assert.equal(bundleCalls, 3);
+        for (const body of searchBodies) {
+          assert.equal("geolocation" in body, false);
+        }
         assert.ok(
           (getGteThreshold(searchBodies[1], "inet_down") ?? Infinity) <
             (getGteThreshold(searchBodies[0], "inet_down") ?? 0),
@@ -308,16 +307,12 @@ describe("GPU providers & failover", () => {
             (getGteThreshold(searchBodies[0], "disk_bw") ?? 0),
         );
         assert.equal(
-          getGteThreshold(searchBodies[2], "inet_down"),
-          getGteThreshold(searchBodies[0], "inet_down"),
-        );
-        assert.equal(
-          getGteThreshold(searchBodies[3], "cpu_ram"),
+          getGteThreshold(searchBodies[1], "cpu_ram"),
           getGteThreshold(searchBodies[0], "cpu_ram"),
         );
-        assert.equal("cpu_ram" in (searchBodies[4] ?? {}), false);
+        assert.equal("cpu_ram" in (searchBodies[2] ?? {}), false);
         assert.equal(
-          getGteThreshold(searchBodies[4], "compute_cap"),
+          getGteThreshold(searchBodies[2], "compute_cap"),
           getGteThreshold(searchBodies[0], "compute_cap"),
         );
         assert.equal(provisioned.providerInstanceId, "99933");
@@ -897,7 +892,7 @@ describe("GPU providers & failover", () => {
     assert.ok(goodUncached.total > overpricedIdenticalCached.total);
   });
 
-  test("scoreVastOffer prefers fast EU NVMe voice hosts over slightly cheaper slow SATA non-EU hosts", () => {
+  test("scoreVastOffer is globally neutral by default while preferring fast NVMe voice hosts over slow SATA hosts", () => {
     const voiceHw = resolveHardwareProfile({
       modalities: ["voice"],
       quality: "standard",
@@ -912,7 +907,7 @@ describe("GPU providers & failover", () => {
       env: {},
     };
 
-    const slowSataNonEu = scoreVastOffer(
+    const slowSata = scoreVastOffer(
       {
         id: 1,
         machine_id: 156872,
@@ -931,7 +926,7 @@ describe("GPU providers & failover", () => {
       req,
     );
 
-    const fastNvmeEu = scoreVastOffer(
+    const fastNvmeDe = scoreVastOffer(
       {
         id: 2,
         machine_id: 99901,
@@ -951,10 +946,31 @@ describe("GPU providers & failover", () => {
       req,
     );
 
-    assert.equal(slowSataNonEu.inPreferredRegion, false);
-    assert.equal(fastNvmeEu.inPreferredRegion, true);
-    assert.ok(fastNvmeEu.imagePullS < slowSataNonEu.imagePullS / 2);
-    assert.ok(fastNvmeEu.total > slowSataNonEu.total);
+    const fastNvmeUs = scoreVastOffer(
+      {
+        id: 3,
+        machine_id: 99902,
+        gpu_name: "RTX 4060",
+        gpu_ram: 8192,
+        dph_total: 0.11,
+        inet_down: 2000,
+        inet_up: 500,
+        disk_bw: 2500,
+        cpu_cores_effective: 8,
+        cpu_ghz: 3.4,
+        reliability: 0.996,
+        duration: 86400,
+        hosting_type: 1,
+        geolocation: "Virginia, US",
+      },
+      req,
+    );
+
+    assert.equal(slowSata.inPreferredRegion, false);
+    assert.equal(fastNvmeDe.inPreferredRegion, false);
+    assert.equal(fastNvmeDe.total, fastNvmeUs.total);
+    assert.ok(fastNvmeDe.imagePullS < slowSata.imagePullS / 2);
+    assert.ok(fastNvmeDe.total > slowSata.total);
   });
 
   test("scoreVastOffer penalizes 49GB ingress-cost traps and disk bottlenecks on RTX 5090 full offers", () => {
