@@ -189,6 +189,7 @@ export class EngineOrchestrator extends Context.Service<
             hostId: record.providerHostId,
             image: record.image,
             warmupS,
+            enableVideo: record.modalities.includes("video"),
             at: new Date(readyAtMs),
           })
           .pipe(

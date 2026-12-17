@@ -24,7 +24,8 @@ const toMachineStatsRecord = (
   geolocation: row.geolocation,
   imageCached: row.imageCached,
   avgImagePullS: row.avgImagePullS,
-  avgWarmupS: row.avgWarmupS,
+  avgVoiceWarmupS: row.avgVoiceWarmupS,
+  avgVideoWarmupS: row.avgVideoWarmupS,
   successCount: row.successCount,
   failureCount: row.failureCount,
   consecutiveFailures: row.consecutiveFailures,
@@ -129,6 +130,8 @@ export const DrizzleMachineTelemetryStoreLayer = Layer.effect(
         const now = input.at ?? new Date();
         const pullSample = sanitizeSample(input.imagePullS);
         const warmupSample = sanitizeSample(input.warmupS);
+        const voiceSample = input.enableVideo ? null : warmupSample;
+        const videoSample = input.enableVideo ? warmupSample : null;
         return db
           .insert(providerMachineStats)
           .values({
@@ -139,7 +142,8 @@ export const DrizzleMachineTelemetryStoreLayer = Layer.effect(
             geolocation: input.geolocation ?? null,
             imageCached: true,
             avgImagePullS: pullSample,
-            avgWarmupS: warmupSample,
+            avgVoiceWarmupS: voiceSample,
+            avgVideoWarmupS: videoSample,
             successCount: 1,
             failureCount: 0,
             consecutiveFailures: 0,
@@ -168,13 +172,20 @@ export const DrizzleMachineTelemetryStoreLayer = Layer.effect(
                       ELSE ${providerMachineStats.avgImagePullS} * ${keepWeight} + ${pullSample} * ${TELEMETRY_EWMA_ALPHA}
                     END`
                   : providerMachineStats.avgImagePullS,
-              avgWarmupS:
-                warmupSample !== null
+              avgVoiceWarmupS:
+                voiceSample !== null
                   ? sql`CASE
-                      WHEN ${providerMachineStats.avgWarmupS} IS NULL THEN ${warmupSample}
-                      ELSE ${providerMachineStats.avgWarmupS} * ${keepWeight} + ${warmupSample} * ${TELEMETRY_EWMA_ALPHA}
+                      WHEN ${providerMachineStats.avgVoiceWarmupS} IS NULL THEN ${voiceSample}
+                      ELSE ${providerMachineStats.avgVoiceWarmupS} * ${keepWeight} + ${voiceSample} * ${TELEMETRY_EWMA_ALPHA}
                     END`
-                  : providerMachineStats.avgWarmupS,
+                  : providerMachineStats.avgVoiceWarmupS,
+              avgVideoWarmupS:
+                videoSample !== null
+                  ? sql`CASE
+                      WHEN ${providerMachineStats.avgVideoWarmupS} IS NULL THEN ${videoSample}
+                      ELSE ${providerMachineStats.avgVideoWarmupS} * ${keepWeight} + ${videoSample} * ${TELEMETRY_EWMA_ALPHA}
+                    END`
+                  : providerMachineStats.avgVideoWarmupS,
               successCount: sql`${providerMachineStats.successCount} + 1`,
               consecutiveFailures: 0,
               lastSuccessAt: now,

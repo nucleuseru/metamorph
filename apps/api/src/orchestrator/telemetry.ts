@@ -14,7 +14,8 @@ export interface MachineStatsRecord {
   readonly geolocation: string | null;
   readonly imageCached: boolean;
   readonly avgImagePullS: number | null;
-  readonly avgWarmupS: number | null;
+  readonly avgVoiceWarmupS: number | null;
+  readonly avgVideoWarmupS: number | null;
   readonly successCount: number;
   readonly failureCount: number;
   readonly consecutiveFailures: number;
@@ -59,6 +60,8 @@ export interface RecordStartupReadyInput {
   readonly geolocation?: string | null | undefined;
   readonly imagePullS?: number | null | undefined;
   readonly warmupS: number;
+  /** Selects whether `warmupS` updates `avgVideoWarmupS` (true) or `avgVoiceWarmupS` (false). */
+  readonly enableVideo: boolean;
   readonly at?: Date | undefined;
 }
 
@@ -216,7 +219,8 @@ export class MachineTelemetryStore extends Context.Service<
             avgImagePullS: prev?.imageCached
               ? prev.avgImagePullS
               : computeTelemetryEwma(prev?.avgImagePullS ?? null, input.imagePullS),
-            avgWarmupS: prev?.avgWarmupS ?? null,
+            avgVoiceWarmupS: prev?.avgVoiceWarmupS ?? null,
+            avgVideoWarmupS: prev?.avgVideoWarmupS ?? null,
             successCount: prev?.successCount ?? 0,
             failureCount: prev?.failureCount ?? 0,
             consecutiveFailures: prev?.consecutiveFailures ?? 0,
@@ -245,7 +249,12 @@ export class MachineTelemetryStore extends Context.Service<
               input.imagePullS != null && !prev?.imageCached
                 ? computeTelemetryEwma(prev?.avgImagePullS ?? null, input.imagePullS)
                 : (prev?.avgImagePullS ?? null),
-            avgWarmupS: computeTelemetryEwma(prev?.avgWarmupS ?? null, input.warmupS),
+            avgVoiceWarmupS: input.enableVideo
+              ? (prev?.avgVoiceWarmupS ?? null)
+              : computeTelemetryEwma(prev?.avgVoiceWarmupS ?? null, input.warmupS),
+            avgVideoWarmupS: input.enableVideo
+              ? computeTelemetryEwma(prev?.avgVideoWarmupS ?? null, input.warmupS)
+              : (prev?.avgVideoWarmupS ?? null),
             successCount: (prev?.successCount ?? 0) + 1,
             failureCount: prev?.failureCount ?? 0,
             consecutiveFailures: 0,
@@ -271,7 +280,8 @@ export class MachineTelemetryStore extends Context.Service<
             geolocation: input.geolocation ?? prev?.geolocation ?? null,
             imageCached: input.beforeRunning ? false : (prev?.imageCached ?? false),
             avgImagePullS: prev?.avgImagePullS ?? null,
-            avgWarmupS: prev?.avgWarmupS ?? null,
+            avgVoiceWarmupS: prev?.avgVoiceWarmupS ?? null,
+            avgVideoWarmupS: prev?.avgVideoWarmupS ?? null,
             successCount: prev?.successCount ?? 0,
             failureCount: (prev?.failureCount ?? 0) + 1,
             consecutiveFailures: (prev?.consecutiveFailures ?? 0) + 1,

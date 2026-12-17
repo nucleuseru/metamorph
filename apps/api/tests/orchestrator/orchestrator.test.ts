@@ -546,7 +546,7 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
           provider: "vastai",
           providerInstanceId: "pod-expired",
           gpuType: "RTX 5090",
-          image: "metamorph-engine:voice",
+          image: "metamorph-engine:latest",
           hourlyRateUsd: 1.0,
           httpUrl: "https://engine.local",
           tlsSupported: true,
@@ -693,7 +693,7 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
           provider: "vastai",
           providerInstanceId: "pod-logs",
           gpuType: "RTX 5090",
-          image: "metamorph-engine:full",
+          image: "metamorph-engine:latest",
           hourlyRateUsd: 1.0,
           httpUrl: "http://engine.local:8000",
           tlsSupported: false,
@@ -828,7 +828,8 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
         assert.equal(m1501.successCount, 1);
         assert.equal(m1501.consecutiveFailures, 0);
         assert.ok(m1501.avgImagePullS !== null && m1501.avgImagePullS >= 0);
-        assert.ok(m1501.avgWarmupS !== null && m1501.avgWarmupS >= 0);
+        assert.ok(m1501.avgVoiceWarmupS !== null && m1501.avgVoiceWarmupS >= 0);
+        assert.equal(m1501.avgVideoWarmupS, null);
         assert.deepEqual(snapAfterOk.cachedMachineIds, ["1501"]);
 
         // 2. Startup failure before running -> records machine & host failure and keeps uncached

@@ -8,7 +8,7 @@ import sys
 
 
 def test_voice_and_session_manager_do_not_eagerly_import_video_modules() -> None:
-    """Slim `:voice` runtime must not pull in `metamorph_engine.video` modules."""
+    """Voice-only startup must not pull in `metamorph_engine.video` modules."""
     script = (
         "import json, sys\n"
         "import metamorph_engine.voice.dsp\n"

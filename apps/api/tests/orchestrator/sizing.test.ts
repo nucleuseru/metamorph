@@ -5,14 +5,13 @@ import { defaultOrchestratorConfig } from "../../src/orchestrator/config.ts";
 import { buildEngineEnv, resolveHardwareProfile } from "../../src/orchestrator/sizing.ts";
 
 describe("Hardware sizing and engine env generation", () => {
-  test("targets RTX 5090 for video/video+voice, smaller GPUs for voice, and applies overrides", () => {
+  test("uses single unified engine image while sizing RTX 5090 for video and smaller Ampere GPUs for voice", () => {
     const voiceStd = resolveHardwareProfile({
       modalities: ["voice"],
       quality: "standard",
       config: defaultOrchestratorConfig,
     });
-    assert.equal(voiceStd.imageTarget, "voice");
-    assert.equal(voiceStd.image, "metamorph-engine:voice");
+    assert.equal(voiceStd.image, "metamorph-engine:latest");
     assert.equal(voiceStd.enableVoice, true);
     assert.equal(voiceStd.enableVideo, false);
     assert.equal(voiceStd.gpuName, undefined);
@@ -25,8 +24,7 @@ describe("Hardware sizing and engine env generation", () => {
       quality: "standard",
       config: defaultOrchestratorConfig,
     });
-    assert.equal(videoStd.imageTarget, "full");
-    assert.equal(videoStd.image, "metamorph-engine:full");
+    assert.equal(videoStd.image, "metamorph-engine:latest");
     assert.equal(videoStd.gpuName, "RTX 5090");
     assert.equal(videoStd.minVramGb, 32);
     assert.equal(videoStd.maxVramGb, undefined);
@@ -41,7 +39,7 @@ describe("Hardware sizing and engine env generation", () => {
       quality: "high",
       config: defaultOrchestratorConfig,
     });
-    assert.equal(dualHighDefault.imageTarget, "full");
+    assert.equal(dualHighDefault.image, "metamorph-engine:latest");
     assert.equal(dualHighDefault.gpuName, "RTX 5090");
     assert.equal(dualHighDefault.minVramGb, 32);
     assert.equal(dualHighDefault.enableVoice, true);
@@ -55,7 +53,7 @@ describe("Hardware sizing and engine env generation", () => {
       config: defaultOrchestratorConfig,
       gpuTypeOverride: "H100 SXM",
     });
-    assert.equal(dualHighOverride.imageTarget, "full");
+    assert.equal(dualHighOverride.image, "metamorph-engine:latest");
     assert.equal(dualHighOverride.gpuName, "H100 SXM");
     assert.equal(dualHighOverride.minVramGb, 32);
   });

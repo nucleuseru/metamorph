@@ -63,7 +63,7 @@ export function computeWarmPoolProfileKey(hardware: HardwareSpec): string {
   const video = hardware.enableVideo
     ? `${hardware.videoWidth}x${hardware.videoHeight}->${hardware.videoOutputWidth}x${hardware.videoOutputHeight}@${hardware.videoFps}`
     : "novideo";
-  return `${hardware.imageTarget}|${hardware.image}|${gpu}|${mods}|${video}`;
+  return `${hardware.image}|${gpu}|${mods}|${video}`;
 }
 
 export class WarmPoolStore extends Context.Service<WarmPoolStore, WarmPoolStoreShape>()(

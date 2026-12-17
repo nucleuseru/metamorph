@@ -1087,7 +1087,8 @@ describe("GPU providers & failover", () => {
         geolocation: "Frankfurt, DE",
         imageCached: false,
         avgImagePullS: 200,
-        avgWarmupS: 12,
+        avgVoiceWarmupS: 12,
+        avgVideoWarmupS: null,
         successCount: 1,
         failureCount: 0,
         consecutiveFailures: 0,
@@ -1114,6 +1115,55 @@ describe("GPU providers & failover", () => {
     assert.ok(baseline.total > observedSlow.total);
     assert.equal(hostCooldown.telemetryMult, 2.2);
     assert.ok(baseline.total > hostCooldown.total);
+
+    // Under unified image, voice warmup (10s) must NOT pollute a video session's 49 GB model download estimate,
+    // while imageCached=true IS shared across modalities.
+    const videoHw = resolveHardwareProfile({
+      modalities: ["video"],
+      quality: "standard",
+      config: defaultOrchestratorConfig,
+    });
+    const videoReq = {
+      instanceId: "inst-video-shared-img",
+      userId: "user-1",
+      modalities: ["video"] as const,
+      quality: "standard" as const,
+      hardware: videoHw,
+      env: {},
+    };
+    const videoOffer = {
+      ...baseOffer,
+      gpu_name: "RTX 5090",
+      gpu_ram: 32607,
+      dph_total: 0.78,
+    };
+    const videoUncached = scoreVastOffer(videoOffer, videoReq, { nowMs });
+    const videoAfterVoiceCached = scoreVastOffer(videoOffer, videoReq, {
+      nowMs,
+      machineStats: {
+        provider: "vastai",
+        machineId: "400",
+        image: videoHw.image,
+        hostId: "900",
+        geolocation: "Frankfurt, DE",
+        imageCached: true,
+        avgImagePullS: 28,
+        avgVoiceWarmupS: 9,
+        avgVideoWarmupS: null,
+        successCount: 1,
+        failureCount: 0,
+        consecutiveFailures: 0,
+        lastSuccessAt: new Date(nowMs - 60_000),
+        lastFailureAt: null,
+        lastFailureReason: null,
+        updatedAt: new Date(nowMs - 60_000),
+      },
+    });
+    assert.equal(videoAfterVoiceCached.cached, true);
+    assert.equal(videoAfterVoiceCached.imagePullS, 5);
+    // Still includes full 49 GB model download + load (not pulled down to 9s voice warmup!)
+    assert.ok(videoAfterVoiceCached.estimatedStartupS > 300);
+    assert.ok(videoAfterVoiceCached.estimatedStartupS < videoUncached.estimatedStartupS);
   });
 
   test("Vast.ai with MachineTelemetryStore confirms cache only after running/ready, persists across restarts, and avoids failing hosts", async () => {
@@ -1299,6 +1349,7 @@ describe("GPU providers & failover", () => {
           hostId: "801",
           image: voiceHw.image,
           warmupS: 10,
+          enableVideo: false,
         });
 
         const vastAfterRestart = yield* makeVastAiProvider({ apiKey: "vast_test", telemetry });

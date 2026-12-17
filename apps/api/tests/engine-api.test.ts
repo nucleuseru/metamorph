@@ -963,7 +963,7 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WebRTC Signaling", (
         provider: "local",
         providerInstanceId: "mock-unreachable",
         gpuType: "NVIDIA RTX 5090",
-        image: "metamorph-engine:voice",
+        image: "metamorph-engine:latest",
         hourlyRateUsd: 1,
         httpUrl: "http://127.0.0.1:1",
         tlsSupported: false,

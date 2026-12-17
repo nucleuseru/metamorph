@@ -225,7 +225,7 @@ function makeSession(modalities: Array<"voice" | "video"> = ["voice", "video"]):
     quality: "standard",
     provider: "local",
     gpuType: "local-cpu-sim",
-    image: "metamorph-engine:full",
+    image: "metamorph-engine:latest",
     hourlyRateUsd: 0,
     idleTimeoutS: 120,
     disconnectTimeoutS: 30,

@@ -67,14 +67,15 @@ Claims:
 
 ## Docker & GPU Deployment
 
-### Docker Images
+### Docker Image
 
-Images are built from the **repository root** via [engine-docker.yml](../.github/workflows/engine-docker.yml):
+A single unified GPU image is built from the **repository root** via [engine-docker.yml](../.github/workflows/engine-docker.yml) (`docker build -f apps/engine-py/Dockerfile -t metamorph-engine:latest .`):
 
-| App / Dockerfile            | Target  | Base Image                  | Purpose                                                                                                                                                      |
-| :-------------------------- | :------ | :-------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `apps/engine-py/Dockerfile` | `voice` | `python:3.12-slim-bookworm` | Slim voice-only image (`Seed-VC` + cu128 PyTorch + GStreamer WebRTC/Opus + `PyGObject==3.50.0` + baked `/models`)                                            |
-| `apps/engine-py/Dockerfile` | `full`  | `ubuntu:22.04`              | Unified `sm_89+` GPU image (`JoyAI-Video-Edit` + `joyomni_ops` FP8 + SageAttention + GStreamer WebRTC/NVENC/x264/Opus + `PyGObject==3.50.0` + baked Seed-VC) |
+| App / Dockerfile            | Base Image     | Purpose                                                                                                                                                                     |
+| :-------------------------- | :------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `apps/engine-py/Dockerfile` | `ubuntu:22.04` | Unified CUDA 12.8 GPU image (`Seed-VC` + baked `/models` + `JoyAI-Video-Edit` + `joyomni_ops` FP8 + SageAttention + GStreamer WebRTC/NVENC/x264/Opus + `PyGObject==3.50.0`) |
+
+Runtime modalities are selected via `ENGINE_ENABLE_VOICE` and `ENGINE_ENABLE_VIDEO` (so voice-only sessions skip video module imports and run on any Ampere+ `sm_80+` GPU with ≥ 4 GB VRAM, while sharing the same Docker layer cache across all hosts).
 
 For local development without a GPU or ML/CUDA dependencies, set `ENGINE_BACKEND=mock` to run the lightweight mock pipelines (`SimulatedVoicePipeline`, `SimulatedVideoPipeline`), which honor engine settings, chunking, hot-swapping, and simulated latency. The same mocks power `uv run pytest -v` with `simulate_latency=False`.
 
@@ -82,8 +83,8 @@ For local development without a GPU or ML/CUDA dependencies, set `ENGINE_BACKEND
 
 Engines target ephemeral GPUs on **Vast.ai** with zero persistent volume dependencies:
 
-- **Voice (`:voice`)**: Pruned XLSR-L12 and stripped full-precision Seed-VC checkpoints are baked directly into `/models` during the Docker build.
-- **Full (`:full`)**: Supports **Ada / Hopper / Blackwell (`sm_89+`)** GPUs with FP8 tensor cores (L40S, RTX 6000 Ada, H100, H200, B200, RTX 5090, RTX PRO 5000/6000 Blackwell). `JoyAIVideoPipeline.warmup()` auto-detects per-GPU `JOYOMNI_SAGE_ATTN` / `JOYOMNI_FP8_FAST_ACCUM` (enabled for GeForce, disabled for Workstation/Datacenter) and `JOYOMNI_LOW_VRAM` (`1` under 64 GB VRAM, `0` for ≥ 64 GB cards), requiring ≥ 32 GB VRAM for 480p24 and ≥ 48 GB for 720p16. On startup, `JoyAIVideoPipeline.warmup()` downloads missing `JoyAI-Video-Edit` and `MiMo-VL-7B-RL-2508` weights into `ENGINE_VIDEO_MODEL_DIR` (default `/models/checkpoints`).
+- **Voice (`ENGINE_ENABLE_VOICE=true`)**: Pruned XLSR-L12 and stripped FP16 Seed-VC DiT + FP32 HiFT checkpoints are baked directly into `/models` during the Docker build.
+- **Video (`ENGINE_ENABLE_VIDEO=true`)**: Supports **Ada / Hopper / Blackwell (`sm_89+`)** GPUs with FP8 tensor cores (L40S, RTX 6000 Ada, H100, H200, B200, RTX 5090, RTX PRO 5000/6000 Blackwell). `JoyAIVideoPipeline.warmup()` auto-detects per-GPU `JOYOMNI_SAGE_ATTN` / `JOYOMNI_FP8_FAST_ACCUM` (enabled for GeForce, disabled for Workstation/Datacenter) and `JOYOMNI_LOW_VRAM` (`1` under 64 GB VRAM, `0` for ≥ 64 GB cards), requiring ≥ 32 GB VRAM for 480p24 and ≥ 48 GB for 720p16. On startup, `JoyAIVideoPipeline.warmup()` downloads missing `JoyAI-Video-Edit` and `MiMo-VL-7B-RL-2508` weights into `ENGINE_VIDEO_MODEL_DIR` (default `/models/checkpoints`).
 - **S3 Compile Cache Auto-Warm**:
   - `apps/api` checks `S3_BUCKET` (`ObjectStorage`) per GPU model (`engine-cache/compile/<gpu-slug>.tar.zst`) and injects presigned S3 GET or PUT URLs into the spawned engine.
   - **Cache hit** (`ENGINE_VIDEO_COMPILE_CACHE_URL`): `JoyAIVideoPipeline.prepare()` stream-extracts `.tar.zst` in parallel with HuggingFace model downloads.
@@ -91,7 +92,7 @@ Engines target ephemeral GPUs on **Vast.ai** with zero persistent volume depende
 
 ### Optimal GPU Profiles (24 FPS Real-Time)
 
-`:full` video inference requires an NVIDIA **Ada / Hopper / Blackwell (`sm_89+`)** GPU with FP8 tensor cores, **≥ 32 GB VRAM**, and **CUDA 12.8+**.
+Video inference (`ENGINE_ENABLE_VIDEO=true`) requires an NVIDIA **Ada / Hopper / Blackwell (`sm_89+`)** GPU with FP8 tensor cores, **≥ 32 GB VRAM**, and **CUDA 12.8+**.
 
 By default, `metamorph-engine` runs JoyAI DiT + xVAE at **480p @ 24 FPS** (`840x480` landscape or `480x840` portrait) and upscales on GPU via **SPAN 2x** (`span_x2.safetensors`) to **720p @ 24 FPS** (`1280x720` / `720x1280`) encoded at `8 Mbps` H.264. Only **B200** with `flash-attn-4` can run native `1248x720` DiT+xVAE at ≥ 24 FPS (up to 30 FPS).
 
@@ -99,18 +100,18 @@ By default, `metamorph-engine` runs JoyAI DiT + xVAE at **480p @ 24 FPS** (`840x
 
 #### Supported 24 FPS GPU Matrix
 
-| GPU                        | Arch / VRAM                                    | Optimal 24 FPS Pipeline                                                                                 | Attention & Kernel Flags (Auto unless noted)                                                    | `JOYOMNI_LOW_VRAM` | Notes                                                                                                                                                                                                       |
-| :------------------------- | :--------------------------------------------- | :------------------------------------------------------------------------------------------------------ | :---------------------------------------------------------------------------------------------- | :----------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **RTX 5090**               | Blackwell `sm_120`, 32 GB (GeForce)            | `480p24 -> 720p24` (SPAN 2x)                                                                            | `JOYOMNI_FA4_ATTN=0`, `JOYOMNI_SAGE_ATTN=1`, `JOYOMNI_FP8_FAST_ACCUM=1`                         | `1` (auto)         | Requires patched SageAttention 2.2.0 (`sageattention-cudagraph-stream.patch`) because GeForce runs FP32-accum SDPA at half rate. Has NVENC.                                                                 |
-| **RTX PRO 6000 Blackwell** | Blackwell `sm_120`, 96 GB (Workstation/Server) | `480p24 -> 720p24` (SPAN 2x; native 720p caps at 16 FPS)                                                | `JOYOMNI_FA4_ATTN=0`, `JOYOMNI_SAGE_ATTN=0`, `JOYOMNI_FP8_FAST_ACCUM=0`                         | `0` (auto)         | Faster on PyTorch cuDNN SDPA than SageAttention; skip SageAttention on custom builds. Has NVENC.                                                                                                            |
-| **RTX PRO 5000 Blackwell** | Blackwell `sm_120`, 48 GB (Workstation)        | `480p24 -> 720p24` (SPAN 2x)                                                                            | `JOYOMNI_FA4_ATTN=0`, `JOYOMNI_SAGE_ATTN=0`, `JOYOMNI_FP8_FAST_ACCUM=0`                         | `1` (auto)         | Uses cuDNN SDPA and CPU-offloaded text encoder to stay within 48 GB. Has NVENC.                                                                                                                             |
-| **B200**                   | Blackwell `sm_100`, 180–192 GB (Datacenter)    | Native `720p @ 24–30 FPS` (`1248x720` / `720x1248`, `ENGINE_VIDEO_UPSCALE=false`) or `480p24 -> 720p24` | `JOYOMNI_FA4_ATTN=1` (**explicit override**), `JOYOMNI_SAGE_ATTN=0`, `JOYOMNI_FP8_FAST_ACCUM=0` | `0` (auto)         | Requires `flash-attn-4==4.0.0b13`, `nvidia-cutlass-dsl==4.5.1`, `quack-kernels==0.4.1`, `apache-tvm-ffi==0.1.12` (not baked into default `:full` image). No NVENC (auto-falls back to GStreamer `x264enc`). |
-| **H100 / H200**            | Hopper `sm_90a`, 80 GB / 141 GB (Datacenter)   | `480p24 -> 720p24` (SPAN 2x)                                                                            | `JOYOMNI_FA4_ATTN=0`, `JOYOMNI_SAGE_ATTN=0`, `JOYOMNI_FP8_FAST_ACCUM=0`                         | `0` (auto)         | Full VRAM layout with cuDNN SDPA. No NVENC (auto-falls back to GStreamer `x264enc`).                                                                                                                        |
-| **L40S / RTX 6000 Ada**    | Ada `sm_89`, 48 GB (Server/Workstation)        | `480p24 -> 720p24` (SPAN 2x)                                                                            | `JOYOMNI_FA4_ATTN=0`, `JOYOMNI_SAGE_ATTN=0`, `JOYOMNI_FP8_FAST_ACCUM=0`                         | `1` (auto)         | Entry-tier FP8 cards; rely on `JOYOMNI_CUDA_GRAPH=1` and a pre-warmed `max-autotune-no-cudagraphs` compile cache to sustain 24 FPS. Have NVENC.                                                             |
+| GPU                        | Arch / VRAM                                    | Optimal 24 FPS Pipeline                                                                                 | Attention & Kernel Flags (Auto unless noted)                                                    | `JOYOMNI_LOW_VRAM` | Notes                                                                                                                                                                                               |
+| :------------------------- | :--------------------------------------------- | :------------------------------------------------------------------------------------------------------ | :---------------------------------------------------------------------------------------------- | :----------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **RTX 5090**               | Blackwell `sm_120`, 32 GB (GeForce)            | `480p24 -> 720p24` (SPAN 2x)                                                                            | `JOYOMNI_FA4_ATTN=0`, `JOYOMNI_SAGE_ATTN=1`, `JOYOMNI_FP8_FAST_ACCUM=1`                         | `1` (auto)         | Requires patched SageAttention 2.2.0 (`sageattention-cudagraph-stream.patch`) because GeForce runs FP32-accum SDPA at half rate. Has NVENC.                                                         |
+| **RTX PRO 6000 Blackwell** | Blackwell `sm_120`, 96 GB (Workstation/Server) | `480p24 -> 720p24` (SPAN 2x; native 720p caps at 16 FPS)                                                | `JOYOMNI_FA4_ATTN=0`, `JOYOMNI_SAGE_ATTN=0`, `JOYOMNI_FP8_FAST_ACCUM=0`                         | `0` (auto)         | Faster on PyTorch cuDNN SDPA than SageAttention; skip SageAttention on custom builds. Has NVENC.                                                                                                    |
+| **RTX PRO 5000 Blackwell** | Blackwell `sm_120`, 48 GB (Workstation)        | `480p24 -> 720p24` (SPAN 2x)                                                                            | `JOYOMNI_FA4_ATTN=0`, `JOYOMNI_SAGE_ATTN=0`, `JOYOMNI_FP8_FAST_ACCUM=0`                         | `1` (auto)         | Uses cuDNN SDPA and CPU-offloaded text encoder to stay within 48 GB. Has NVENC.                                                                                                                     |
+| **B200**                   | Blackwell `sm_100`, 180–192 GB (Datacenter)    | Native `720p @ 24–30 FPS` (`1248x720` / `720x1248`, `ENGINE_VIDEO_UPSCALE=false`) or `480p24 -> 720p24` | `JOYOMNI_FA4_ATTN=1` (**explicit override**), `JOYOMNI_SAGE_ATTN=0`, `JOYOMNI_FP8_FAST_ACCUM=0` | `0` (auto)         | Requires `flash-attn-4==4.0.0b13`, `nvidia-cutlass-dsl==4.5.1`, `quack-kernels==0.4.1`, `apache-tvm-ffi==0.1.12` (not baked into default image). No NVENC (auto-falls back to GStreamer `x264enc`). |
+| **H100 / H200**            | Hopper `sm_90a`, 80 GB / 141 GB (Datacenter)   | `480p24 -> 720p24` (SPAN 2x)                                                                            | `JOYOMNI_FA4_ATTN=0`, `JOYOMNI_SAGE_ATTN=0`, `JOYOMNI_FP8_FAST_ACCUM=0`                         | `0` (auto)         | Full VRAM layout with cuDNN SDPA. No NVENC (auto-falls back to GStreamer `x264enc`).                                                                                                                |
+| **L40S / RTX 6000 Ada**    | Ada `sm_89`, 48 GB (Server/Workstation)        | `480p24 -> 720p24` (SPAN 2x)                                                                            | `JOYOMNI_FA4_ATTN=0`, `JOYOMNI_SAGE_ATTN=0`, `JOYOMNI_FP8_FAST_ACCUM=0`                         | `1` (auto)         | Entry-tier FP8 cards; rely on `JOYOMNI_CUDA_GRAPH=1` and a pre-warmed `max-autotune-no-cudagraphs` compile cache to sustain 24 FPS. Have NVENC.                                                     |
 
-#### Shared Optimal Runtime Settings (`:full`)
+#### Shared Optimal Runtime Settings (Video)
 
-- **JoyOmni runtime flags** (baked into `:full` in [`Dockerfile`](../apps/engine-py/Dockerfile)):
+- **JoyOmni runtime flags** (baked into [`Dockerfile`](../apps/engine-py/Dockerfile)):
   - `JOYOMNI_PE_BACKEND=none` (avoids loading local 27B Qwen PE; use API-side PE if needed)
   - `JOYOMNI_FP8_IMG=1`, `JOYOMNI_FP8_TXT=1` (FP8 GEMMs via `joyomni_ops`)
   - `JOYOMNI_CUDA_GRAPH=1` (captures steady-state DiT denoise loop; largest single latency win)
@@ -137,18 +138,18 @@ ENGINE_VIDEO_OUTPUT_WIDTH=1248 ENGINE_VIDEO_OUTPUT_HEIGHT=720 \
 metamorph-engine
 ```
 
-> **Voice-only (`:voice`)**: Seed-VC uses ~1.5–2 GB VRAM with CUDA graphs and runs real-time on any CUDA GPU with ≥ 4 GB VRAM (including L4 and RTX 3060/4060+).
+> **Voice-only (`ENGINE_ENABLE_VOICE=true ENGINE_ENABLE_VIDEO=false`)**: Seed-VC uses ~1.6 GB VRAM with CUDA graphs and runs real-time on any Ampere+ (`sm_80+`) CUDA GPU with ≥ 4 GB VRAM (including L4 and RTX 3050/3060/4060+).
 
 ### CI/CD (GitHub Actions -> Docker Hub)
 
-[engine-docker.yml](../.github/workflows/engine-docker.yml) runs `pytest`, `ruff`, and `ty`, then builds and pushes `voice` and `full` GPU images on pushes to `main`, `engine-v*` tags, and manual `workflow_dispatch` runs (PRs run tests and checks without building Docker images).
+[engine-docker.yml](../.github/workflows/engine-docker.yml) runs `pytest`, `ruff`, and `ty`, then builds and pushes the unified GPU image (`latest` on `main` / `engine-v*`, `dev` on `development`, plus short SHA and semver tags; PRs run tests and checks without building Docker images).
 
 - **Required Secrets**: `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN` (plus optional `SUBMODULES_TOKEN` if vendor submodules are private).
 - **Optional Repository Variable**: `DOCKERHUB_IMAGE` (defaults to `metamorph-engine`).
 
 ### Container Runtime Contract (`apps/api`)
 
-- **Targets & CUDA**: `voice`, `full` (CUDA 12.8+).
+- **Image & CUDA**: Single unified image (`ENGINE_IMAGE_REPO:ENGINE_IMAGE_TAG`, CUDA 12.8+).
 - **Port**: Exposes container port `8000` (`0.0.0.0:8000`).
 - **Required `ENGINE_*` env vars**:
   - `ENGINE_INSTANCE_ID`, `ENGINE_USER_ID`

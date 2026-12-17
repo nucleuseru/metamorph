@@ -1,0 +1,77 @@
+{
+  "type": "diff",
+  "version": "10",
+  "dialect": "postgres",
+  "id": "74f4baf8-10c1-4cac-bafc-d20780a3da7e",
+  "prevIds": ["1eec173e-acc2-444e-b8ff-e153a0f80782"],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": ["column", "public", "provider_machine_stats", "avg_voice_warmup_s"],
+      "writes": [
+        "s|col|public.provider_machine_stats.avg_voice_warmup_s",
+        "n|col|public.provider_machine_stats.avg_voice_warmup_s",
+        "e|col|public.provider_machine_stats.avg_voice_warmup_s"
+      ],
+      "reads": ["n|tbl|public.provider_machine_stats", "n|sch|public"]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": ["column", "public", "provider_machine_stats", "avg_video_warmup_s"],
+      "writes": [
+        "s|col|public.provider_machine_stats.avg_video_warmup_s",
+        "n|col|public.provider_machine_stats.avg_video_warmup_s",
+        "e|col|public.provider_machine_stats.avg_video_warmup_s"
+      ],
+      "reads": ["n|tbl|public.provider_machine_stats", "n|sch|public"]
+    },
+    {
+      "statementType": "drop_column",
+      "statementTarget": ["column", "public", "provider_machine_stats", "avg_warmup_s"],
+      "writes": [
+        "s|col|public.provider_machine_stats.avg_warmup_s",
+        "n|col|public.provider_machine_stats.avg_warmup_s",
+        "e|col|public.provider_machine_stats.avg_warmup_s"
+      ],
+      "reads": ["n|tbl|public.provider_machine_stats", "n|sch|public"]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_machine_stats",
+        "name": "avg_voice_warmup_s",
+        "type": "double precision",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_machine_stats",
+        "name": "avg_video_warmup_s",
+        "type": "double precision",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "drop",
+      "key": "columns\u0000[\"public\",\"provider_machine_stats\",\"avg_warmup_s\"]"
+    }
+  ]
+}

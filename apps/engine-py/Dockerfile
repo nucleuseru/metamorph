@@ -1,158 +1,18 @@
 # syntax=docker/dockerfile:1.7
-# Multi-target Dockerfile for metamorph-engine (CUDA 12.8):
-#   - voice : Slim CUDA 12.8 runtime image for voice-only instances (Seed-VC)
-#   - full  : Full CUDA 12.8 runtime image for voice + video instances (JoyAI-Video-Edit + Seed-VC)
+# Unified GPU Dockerfile for metamorph-engine (CUDA 12.8):
+#   Supports voice-only (Seed-VC, >=4 GB VRAM sm_80+) and full video+voice
+#   (JoyAI-Video-Edit + Seed-VC, >=32 GB VRAM sm_89+) in a single container image
+#   controlled at runtime via ENGINE_ENABLE_VOICE / ENGINE_ENABLE_VIDEO.
 #
 # Always build with the repository root as build context:
-#   docker build -f apps/engine-py/Dockerfile --target full -t metamorph-engine:full .
+#   docker build -f apps/engine-py/Dockerfile -t metamorph-engine:latest .
 
 FROM ghcr.io/astral-sh/uv:0.12 AS uv-bin
 
 # ==============================================================================
-# Stage 1a: Voice-only GPU builder (Python 3.12 bookworm + cu128 PyTorch + PyGObject)
+# Stage 1: GPU builder (CUDA 12.8 devel + PyTorch + baked models + custom CUDA ops)
 # ==============================================================================
-FROM python:3.12-slim-bookworm AS voice-builder
-
-COPY --from=uv-bin /uv /uvx /usr/local/bin/
-
-ENV DEBIAN_FRONTEND=noninteractive \
-    UV_PYTHON_PREFERENCE=only-system \
-    UV_PYTHON_DOWNLOADS=never \
-    UV_LINK_MODE=copy \
-    PATH="/app/.venv/bin:$PATH" \
-    PYTHONUNBUFFERED=1
-
-RUN --mount=type=cache,id=apt-debian-cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,id=apt-debian-lists,target=/var/lib/apt/lists,sharing=locked \
-    rm -f /etc/apt/apt.conf.d/docker-clean \
-    && apt-get update && apt-get install -y --no-install-recommends \
-        build-essential \
-        ca-certificates \
-        libcairo2-dev \
-        libgirepository1.0-dev \
-        libglib2.0-dev \
-        meson \
-        ninja-build \
-        pkg-config
-
-WORKDIR /app
-
-# 1) Create venv and install heavy pinned CUDA/PyTorch/voice/PyGObject stack BEFORE reading uv.lock
-RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
-    uv venv /app/.venv \
-    && uv pip install --python /app/.venv/bin/python \
-        --extra-index-url https://download.pytorch.org/whl/cu128 \
-        --index-strategy unsafe-best-match \
-        torch==2.9.1+cu128 \
-        torchaudio==2.9.1+cu128 \
-        PyGObject==3.50.0 \
-        einops==0.8.2 \
-        "huggingface-hub>=0.28.1,<1.0" \
-        munch==4.0.0 \
-        pyyaml>=6.0.2 \
-        scipy>=1.13.0 \
-        "silero-vad>=5.1.2" \
-        transformers==4.46.3
-
-# 2) Bake pruned XLSR-L12 + stripped FP16 Seed-VC DiT (with FP32 HiFT) into /models
-COPY apps/engine-py/scripts/prepare_voice_models.py ./scripts/prepare_voice_models.py
-
-RUN --mount=type=cache,id=hf-cache,target=/root/.cache/huggingface \
-    python /app/scripts/prepare_voice_models.py --dest /models
-
-# 3) Sync remaining locked runtime deps without clobbering pinned CUDA/PyTorch wheels, then prune .venv
-RUN --mount=type=bind,source=pyproject.toml,target=/app/pyproject.toml \
-    --mount=type=bind,source=uv.lock,target=/app/uv.lock \
-    --mount=type=bind,source=.python-version,target=/app/.python-version \
-    --mount=type=bind,source=apps/engine-py/pyproject.toml,target=/app/apps/engine-py/pyproject.toml \
-    --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
-    uv export --frozen --no-dev --no-emit-workspace --no-hashes --no-header --no-annotate \
-        --package metamorph-engine \
-    | python -c 'import importlib.metadata, re, sys; norm = lambda s: re.sub(r"[-_.]+", "-", s).lower(); installed = {norm(d.metadata["Name"]) for d in importlib.metadata.distributions() if d.metadata.get("Name")}; [print(s) for line in sys.stdin if (s := line.strip()) and not s.startswith("#") and (s.startswith("-") or norm(re.split(r"[=<>!~;@\s\[]", s, maxsplit=1)[0]) not in installed)]' \
-    > /tmp/workspace-reqs.txt \
-    && if [ -s /tmp/workspace-reqs.txt ]; then \
-        uv pip install --python /app/.venv/bin/python --no-deps -r /tmp/workspace-reqs.txt; \
-    fi \
-    && rm -f /tmp/workspace-reqs.txt \
-    && (uv pip uninstall --python /app/.venv/bin/python triton || true) \
-    && rm -rf \
-        /app/.venv/lib/python3.12/site-packages/torch/include \
-        /app/.venv/lib/python3.12/site-packages/torch/test \
-        /app/.venv/lib/python3.12/site-packages/torch/share \
-        /app/.venv/lib/python3.12/site-packages/nvidia/*/include \
-        /app/.venv/lib/python3.12/site-packages/nvidia/*/bin \
-    && find /app/.venv/lib/python3.12/site-packages -type f -name '*.a' -delete \
-    && find /app/.venv/lib/python3.12/site-packages -type d -name '__pycache__' -prune -exec rm -rf {} + \
-    && find /app/.venv/lib/python3.12/site-packages -type f -name '*.pyc' -delete \
-    && python -c "import torch, torchaudio, silero_vad"
-
-# ==============================================================================
-# Stage 1b: Voice-only GPU runtime image (Seed-VC + GStreamer WebRTC on bookworm)
-# ==============================================================================
-FROM python:3.12-slim-bookworm AS voice
-
-ENV DEBIAN_FRONTEND=noninteractive \
-    PATH="/app/.venv/bin:$PATH" \
-    PYTHONUNBUFFERED=1 \
-    NVIDIA_VISIBLE_DEVICES=all \
-    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
-    ENGINE_ASYNC_STARTUP=true \
-    ENGINE_ENABLE_VOICE=true \
-    ENGINE_ENABLE_VIDEO=false \
-    ENGINE_VENDOR_DIR=/app/vendor \
-    ENGINE_VOICE_MODEL_DIR=/models \
-    ENGINE_HOST=0.0.0.0 \
-    ENGINE_PORT=8000
-
-RUN --mount=type=cache,id=apt-debian-cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,id=apt-debian-lists,target=/var/lib/apt/lists,sharing=locked \
-    rm -f /etc/apt/apt.conf.d/docker-clean \
-    && apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates \
-        curl \
-        gir1.2-glib-2.0 \
-        gir1.2-gst-plugins-bad-1.0 \
-        gir1.2-gst-plugins-base-1.0 \
-        gir1.2-gstreamer-1.0 \
-        gstreamer1.0-nice \
-        gstreamer1.0-plugins-bad \
-        gstreamer1.0-plugins-base \
-        gstreamer1.0-plugins-good \
-        libcairo2 \
-        libgirepository-1.0-1
-
-WORKDIR /app
-
-# Coldest / largest layers first
-COPY --from=voice-builder /models /models
-COPY --from=voice-builder /app/.venv /app/.venv
-COPY vendor/seed-vc/modules ./vendor/seed-vc/modules
-COPY vendor/seed-vc/campplus_cn_common.bin ./vendor/seed-vc/campplus_cn_common.bin
-COPY vendor/seed-vc/configs/hifigan.yml ./vendor/seed-vc/configs/hifigan.yml
-COPY vendor/seed-vc/configs/presets/config_dit_mel_seed_uvit_xlsr_tiny.yml ./vendor/seed-vc/configs/presets/config_dit_mel_seed_uvit_xlsr_tiny.yml
-
-# Hottest source layers last (editable install only adds ~20 KB metadata on top of cached .venv)
-COPY apps/engine-py/pyproject.toml ./apps/engine-py/pyproject.toml
-COPY apps/engine-py/src ./apps/engine-py/src
-
-RUN --mount=from=uv-bin,source=/uv,target=/usr/local/bin/uv \
-    --mount=type=bind,source=pyproject.toml,target=/app/pyproject.toml \
-    --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
-    UV_LINK_MODE=copy uv pip install --python /app/.venv/bin/python --no-deps \
-        --editable ./apps/engine-py \
-    && python -c "from pathlib import Path; import gc, torch, torchaudio, transformers, scipy, einops, munch, yaml, metamorph_engine, metamorph_engine.main; from metamorph_engine.webrtc.runtime import GstRuntime, is_gstreamer_available; assert is_gstreamer_available(); rt = GstRuntime.get(); assert all(rt.Gst.ElementFactory.find(x) is not None for x in ('webrtcbin', 'dtlssrtpenc', 'dtlssrtpdec', 'sctpenc', 'sctpdec', 'nicesrc', 'nicesink', 'opusenc', 'opusdec', 'rtpopuspay', 'rtpopusdepay')); res, msg = rt.GstSdp.SDPMessage.new_from_text('v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n'); assert res == rt.GstSdp.SDPResult.OK; d = rt.GstWebRTC.WebRTCSessionDescription.new(rt.GstWebRTC.WebRTCSDPType.OFFER, msg).copy(); assert 'v=0' in d.sdp.as_text(); del d, msg; gc.collect(); GstRuntime.stop_if_running(); assert Path('/app/vendor/seed-vc/configs/hifigan.yml').is_file()"
-
-EXPOSE 8000
-
-HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
-    CMD curl -fsS "http://127.0.0.1:${ENGINE_PORT}/health" >/dev/null || exit 1
-
-ENTRYPOINT ["metamorph-engine"]
-
-# ==============================================================================
-# Stage 2a: Full GPU builder (CUDA 12.8 devel + joyomni_ops + SageAttention + voice/video)
-# ==============================================================================
-FROM nvidia/cuda:12.8.1-cudnn-devel-ubuntu22.04 AS full-builder
+FROM nvidia/cuda:12.8.1-cudnn-devel-ubuntu22.04 AS builder
 
 COPY --from=uv-bin /uv /uvx /usr/local/bin/
 
@@ -161,6 +21,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     UV_PYTHON_PREFERENCE=only-managed \
     UV_LINK_MODE=copy \
     CUDA_HOME=/usr/local/cuda \
+    HF_XET_HIGH_PERFORMANCE=1 \
     PATH="/app/.venv/bin:$PATH"
 
 RUN --mount=type=cache,id=apt-ubuntu22-cache,target=/var/cache/apt,sharing=locked \
@@ -212,7 +73,14 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
         "setuptools<82" \
         wheel
 
-# 2) Build joyomni_ops (FP8 GEMM via pinned CUTLASS commit dcf215af) for Ada/Hopper/Blackwell (sm_89+)
+# 2) Bake pruned XLSR-L12 + stripped FP16 Seed-VC DiT (FP32 HiFT) + SPAN 2x upscaler into /models
+COPY apps/engine-py/scripts/prepare_voice_models.py ./scripts/prepare_voice_models.py
+
+RUN --mount=type=cache,id=hf-cache,target=/root/.cache/huggingface \
+    python /app/scripts/prepare_voice_models.py --dest /models \
+    && python -c "import os, shutil; from huggingface_hub import hf_hub_download; os.makedirs('/models', exist_ok=True); src = hf_hub_download(repo_id='Phips/2xNomosUni_span_multijpg', filename='2xNomosUni_span_multijpg.safetensors'); shutil.copyfile(src, '/models/span_x2.safetensors')"
+
+# 3) Build joyomni_ops (FP8 GEMM via pinned CUTLASS commit dcf215af) for Ada/Hopper/Blackwell (sm_89+)
 ARG MAX_JOBS=8
 ARG JOYOMNI_OPS_CUDA_ARCHS="89;90a;100a;120a"
 COPY vendor/JoyAI-Video-Edit/deploy/joyomni_ops /tmp/joyomni_ops
@@ -230,7 +98,7 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
        uv pip install --python /app/.venv/bin/python --no-build-isolation --no-deps /tmp/joyomni_ops \
     && rm -rf /tmp/cutlass /tmp/joyomni_ops /tmp/joyomni_ops-broadcast-norm.patch
 
-# 3) SageAttention 2.2.0 for GeForce GPUs (sm_89 RTX 4090 / sm_120 RTX 5090; datacenter uses SDPA)
+# 4) SageAttention 2.2.0 for GeForce GPUs (sm_89 RTX 4090 / sm_120 RTX 5090; datacenter uses SDPA)
 ARG SAGE_EXT_PARALLEL=1
 ARG SAGE_NVCC_THREADS=1
 ARG SAGE_CUDA_ARCH_LIST="8.9;12.0"
@@ -249,7 +117,7 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
     && cd /app \
     && rm -rf /tmp/SageAttention /tmp/sageattention-cudagraph-stream.patch
 
-# 4) Sync remaining locked runtime deps from uv.lock without clobbering pinned numpy/pillow/CUDA wheels, then prune
+# 5) Sync remaining locked runtime deps from uv.lock without clobbering pinned numpy/pillow/CUDA wheels, then prune
 RUN --mount=type=bind,source=pyproject.toml,target=/app/pyproject.toml \
     --mount=type=bind,source=uv.lock,target=/app/uv.lock \
     --mount=type=bind,source=.python-version,target=/app/.python-version \
@@ -277,13 +145,12 @@ RUN --mount=type=bind,source=pyproject.toml,target=/app/pyproject.toml \
     && find /app/.venv/lib/python3.12/site-packages /opt/uv-python -type f -name '*.a' -delete \
     && find /app/.venv/lib/python3.12/site-packages /opt/uv-python -type d -name '__pycache__' -prune -exec rm -rf {} + \
     && find /app/.venv/lib/python3.12/site-packages /opt/uv-python -type f -name '*.pyc' -delete \
-    && python -c "import os, shutil; from huggingface_hub import hf_hub_download; os.makedirs('/models', exist_ok=True); src = hf_hub_download(repo_id='Phips/2xNomosUni_span_multijpg', filename='2xNomosUni_span_multijpg.safetensors'); shutil.copyfile(src, '/models/span_x2.safetensors')" \
     && python -c "import torch, torchvision, torchaudio, joyomni_ops, silero_vad"
 
 # ==============================================================================
-# Stage 2b: Final full GPU runtime image (JoyAI-Video-Edit + Seed-VC on ubuntu:22.04)
+# Stage 2: Final unified GPU runtime image (JoyAI-Video-Edit + Seed-VC on ubuntu:22.04)
 # ==============================================================================
-FROM ubuntu:22.04 AS full
+FROM ubuntu:22.04 AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive \
     UV_PYTHON_INSTALL_DIR=/opt/uv-python \
@@ -339,10 +206,9 @@ RUN --mount=type=cache,id=apt-ubuntu22-cache,target=/var/cache/apt,sharing=locke
 WORKDIR /app
 
 # Coldest / largest layers first
-COPY --from=voice-builder /models /models
-COPY --from=full-builder /models/span_x2.safetensors /models/span_x2.safetensors
-COPY --from=full-builder /opt/uv-python /opt/uv-python
-COPY --from=full-builder /app/.venv /app/.venv
+COPY --from=builder /models /models
+COPY --from=builder /opt/uv-python /opt/uv-python
+COPY --from=builder /app/.venv /app/.venv
 COPY vendor/seed-vc/modules ./vendor/seed-vc/modules
 COPY vendor/seed-vc/campplus_cn_common.bin ./vendor/seed-vc/campplus_cn_common.bin
 COPY vendor/seed-vc/configs/hifigan.yml ./vendor/seed-vc/configs/hifigan.yml
@@ -361,7 +227,7 @@ RUN --mount=from=uv-bin,source=/uv,target=/usr/local/bin/uv \
     --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
     UV_LINK_MODE=copy uv pip install --python /app/.venv/bin/python --no-deps \
         --editable ./apps/engine-py \
-    && python -c "from pathlib import Path; import gc, torch, torchvision, torchaudio, transformers, diffusers, cv2, numpy, PIL, scipy, munch, metamorph_engine, metamorph_engine.main, joyomni_ops, sageattention; from metamorph_engine.webrtc.codecs import extract_i420_from_sample, make_i420_gst_buffer; from metamorph_engine.webrtc.runtime import GstRuntime, is_gstreamer_available; assert is_gstreamer_available(); rt = GstRuntime.get(); assert all(rt.Gst.ElementFactory.find(x) is not None for x in ('webrtcbin', 'dtlssrtpenc', 'dtlssrtpdec', 'sctpenc', 'sctpdec', 'nicesrc', 'nicesink', 'x264enc', 'avdec_h264', 'rtph264pay', 'rtph264depay', 'aspectratiocrop', 'opusenc', 'opusdec', 'rtpopuspay', 'rtpopusdepay')); crop = rt.Gst.ElementFactory.make('aspectratiocrop', None); rt.Gst.util_set_object_arg(crop, 'aspect-ratio', '16/9'); frame = numpy.zeros((180, 160), dtype=numpy.uint8); buf = make_i420_gst_buffer(rt.Gst, rt.GstVideo, frame, 160, 120, 0, 66000000); caps = rt.Gst.Caps.from_string('video/x-raw,format=I420,width=160,height=120,framerate=15/1'); out = extract_i420_from_sample(rt.Gst.Sample.new(buf, caps, None, None), rt.Gst, rt.GstVideo); assert out is not None and out[1:] == (160, 120); del out, buf, crop; gc.collect(); version = rt.Gst.version_string(); GstRuntime.stop_if_running(); assert Path('/usr/lib/x86_64-linux-gnu/gstreamer-1.0/libgstnvcodec.so').is_file(); assert Path('/app/vendor/seed-vc/configs/hifigan.yml').is_file(); assert numpy.__version__ == '2.2.6' and PIL.__version__ == '12.2.0'; print('full runtime ok:', torch.__version__, version, numpy.__version__, PIL.__version__)"
+    && python -c "from pathlib import Path; import gc, torch, torchvision, torchaudio, transformers, diffusers, cv2, numpy, PIL, scipy, munch, metamorph_engine, metamorph_engine.main, joyomni_ops, sageattention; from metamorph_engine.webrtc.codecs import extract_i420_from_sample, make_i420_gst_buffer; from metamorph_engine.webrtc.runtime import GstRuntime, is_gstreamer_available; assert is_gstreamer_available(); rt = GstRuntime.get(); assert all(rt.Gst.ElementFactory.find(x) is not None for x in ('webrtcbin', 'dtlssrtpenc', 'dtlssrtpdec', 'sctpenc', 'sctpdec', 'nicesrc', 'nicesink', 'x264enc', 'avdec_h264', 'rtph264pay', 'rtph264depay', 'aspectratiocrop', 'opusenc', 'opusdec', 'rtpopuspay', 'rtpopusdepay')); crop = rt.Gst.ElementFactory.make('aspectratiocrop', None); rt.Gst.util_set_object_arg(crop, 'aspect-ratio', '16/9'); frame = numpy.zeros((180, 160), dtype=numpy.uint8); buf = make_i420_gst_buffer(rt.Gst, rt.GstVideo, frame, 160, 120, 0, 66000000); caps = rt.Gst.Caps.from_string('video/x-raw,format=I420,width=160,height=120,framerate=15/1'); out = extract_i420_from_sample(rt.Gst.Sample.new(buf, caps, None, None), rt.Gst, rt.GstVideo); assert out is not None and out[1:] == (160, 120); del out, buf, crop; gc.collect(); version = rt.Gst.version_string(); GstRuntime.stop_if_running(); assert Path('/usr/lib/x86_64-linux-gnu/gstreamer-1.0/libgstnvcodec.so').is_file(); assert Path('/app/vendor/seed-vc/configs/hifigan.yml').is_file(); assert Path('/models/DiT_uvit_tat_xlsr_ema.pth').is_file(); assert Path('/models/hift.pt').is_file(); assert Path('/models/span_x2.safetensors').is_file(); assert numpy.__version__ == '2.2.6' and PIL.__version__ == '12.2.0'; print('engine runtime ok:', torch.__version__, version, numpy.__version__, PIL.__version__)"
 
 EXPOSE 8000
 

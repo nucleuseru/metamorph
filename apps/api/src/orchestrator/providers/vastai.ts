@@ -169,8 +169,7 @@ const extractInstanceIdFromLabel = (label: string | null | undefined): string | 
 
 const MAX_CACHED_MACHINES_PER_IMAGE = 32;
 
-const VOICE_IMAGE_GB = 3.5;
-const FULL_IMAGE_GB = 3.7;
+const ENGINE_IMAGE_GB = 3.7;
 const FULL_MODEL_DOWNLOAD_GB = 49.0;
 const FULL_COMPILE_CACHE_GB = 1.0;
 const IMAGE_EXTRACT_MULTIPLIER = 2.2;
@@ -304,15 +303,14 @@ export const scoreVastOffer = (
       : 1.0;
   const cpuExtractFactor = coresFactor * ghzFactor;
 
-  const imageGb = enableVideo ? FULL_IMAGE_GB : VOICE_IMAGE_GB;
   let imagePullS: number;
   if (cached) {
     imagePullS = 5;
   } else {
     const effImageDownMbps = Math.min(inetDownMbps * 0.65, 2000);
-    const wireS = (imageGb * 8000) / effImageDownMbps;
+    const wireS = (ENGINE_IMAGE_GB * 8000) / effImageDownMbps;
     const effExtractMBps = clamp(diskBwMBps * 0.4 * cpuExtractFactor, 40, 1200);
-    const extractS = (imageGb * IMAGE_EXTRACT_MULTIPLIER * 1000) / effExtractMBps;
+    const extractS = (ENGINE_IMAGE_GB * IMAGE_EXTRACT_MULTIPLIER * 1000) / effExtractMBps;
     const syntheticImagePullS = Math.max(wireS, extractS) + 0.25 * Math.min(wireS, extractS) + 8;
     imagePullS =
       machineStats?.avgImagePullS != null
@@ -331,8 +329,11 @@ export const scoreVastOffer = (
     const modelLoadS = (FULL_MODEL_DOWNLOAD_GB * 1000) / modelLoadMBps;
     paidWarmupS = modelDownloadS + modelLoadS + 25;
   }
-  if (machineStats?.avgWarmupS != null) {
-    paidWarmupS = 0.75 * machineStats.avgWarmupS + 0.25 * paidWarmupS;
+  const observedWarmupS = enableVideo
+    ? machineStats?.avgVideoWarmupS
+    : machineStats?.avgVoiceWarmupS;
+  if (observedWarmupS != null) {
+    paidWarmupS = 0.75 * observedWarmupS + 0.25 * paidWarmupS;
   }
 
   const estimatedStartupS = imagePullS + paidWarmupS;
@@ -345,10 +346,10 @@ export const scoreVastOffer = (
     ((Math.max(0, offer.storage_cost ?? 0) * request.hardware.diskGb) / 730) *
     (sessionHours + estimatedStartupS / 3600);
   const downGb = enableVideo
-    ? (cached ? 0 : FULL_IMAGE_GB) + FULL_MODEL_DOWNLOAD_GB + FULL_COMPILE_CACHE_GB
+    ? (cached ? 0 : ENGINE_IMAGE_GB) + FULL_MODEL_DOWNLOAD_GB + FULL_COMPILE_CACHE_GB
     : cached
       ? 0.1
-      : VOICE_IMAGE_GB;
+      : ENGINE_IMAGE_GB;
   const upGb = (enableVideo ? FULL_EGRESS_GB_PER_HR : VOICE_EGRESS_GB_PER_HR) * sessionHours;
   const networkCostUsd =
     Math.max(0, offer.inet_down_cost ?? 0) * downGb + Math.max(0, offer.inet_up_cost ?? 0) * upGb;

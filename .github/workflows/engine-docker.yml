@@ -24,20 +24,12 @@ on:
       - ".github/workflows/engine-docker.yml"
   workflow_dispatch:
     inputs:
-      targets:
-        description: "Image targets to build"
-        type: choice
-        default: all
-        options:
-          - all
-          - voice
-          - full
       max_jobs:
-        description: "Parallel CUDA compiler jobs (full target)"
+        description: "Parallel CUDA compiler jobs"
         type: string
         default: "2"
       push:
-        description: "Push built images to Docker Hub"
+        description: "Push built image to Docker Hub"
         type: boolean
         default: true
 
@@ -54,30 +46,7 @@ jobs:
     # Pin Ubuntu 24.04 LTS: ships Python 3.12 matching .python-version so prebuilt python3-gi
     # works out of the box without compiling PyGObject, and pairs with GStreamer 1.24 / GLib 2.80.
     runs-on: ubuntu-24.04
-    outputs:
-      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
-      - name: Determine image build matrix
-        id: plan
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_TARGETS: ${{ inputs.targets }}
-        run: |
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            echo 'matrix={"include":[]}' >> "$GITHUB_OUTPUT"
-          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TARGETS" ] && [ "$INPUT_TARGETS" != "all" ]; then
-            case "$INPUT_TARGETS" in
-              voice)
-                echo 'matrix={"include":[{"name":"voice","dockerfile":"apps/engine-py/Dockerfile","target":"voice","tag":"voice"}]}' >> "$GITHUB_OUTPUT"
-                ;;
-              full)
-                echo 'matrix={"include":[{"name":"full","dockerfile":"apps/engine-py/Dockerfile","target":"full","tag":"full"}]}' >> "$GITHUB_OUTPUT"
-                ;;
-            esac
-          else
-            echo 'matrix={"include":[{"name":"voice","dockerfile":"apps/engine-py/Dockerfile","target":"voice","tag":"voice"},{"name":"full","dockerfile":"apps/engine-py/Dockerfile","target":"full","tag":"full"}]}' >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Checkout repository with submodules
         uses: actions/checkout@v6
         with:
@@ -189,13 +158,10 @@ jobs:
           uv run --no-sync ty check
 
   build-and-deploy:
-    name: Build & Deploy (${{ matrix.name }})
+    name: Build & Deploy Engine
     needs: test
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.test.outputs.matrix) }}
 
     steps:
       - name: Maximize free runner disk space & configure swap
@@ -224,7 +190,6 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_PUSH: ${{ inputs.push }}
-          NAME: ${{ matrix.name }}
           DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
           DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
           DH_IMAGE: ${{ vars.DOCKERHUB_IMAGE }}
@@ -252,12 +217,15 @@ jobs:
             echo "image_repo=${full_repo}"
             if [ "$should_push" = "true" ]; then
               echo "outputs=type=registry,compression=zstd,compression-level=9,force-compression=true,oci-mediatypes=true"
-              echo "cache_from=type=registry,ref=${full_repo}:buildcache-${NAME}"
-              echo "cache_to=type=registry,ref=${full_repo}:buildcache-${NAME},mode=max,compression=zstd,oci-mediatypes=true"
+              echo "cache_from<<EOF"
+              echo "type=registry,ref=${full_repo}:buildcache"
+              echo "type=registry,ref=${full_repo}:buildcache-full"
+              echo "EOF"
+              echo "cache_to=type=registry,ref=${full_repo}:buildcache,mode=max,compression=zstd,oci-mediatypes=true"
             else
               echo "outputs="
-              echo "cache_from=type=gha,scope=engine-${NAME}"
-              echo "cache_to=type=gha,scope=engine-${NAME},mode=max"
+              echo "cache_from=type=gha,scope=engine"
+              echo "cache_to=type=gha,scope=engine,mode=max"
             fi
           } >> "$GITHUB_OUTPUT"
 
@@ -284,19 +252,16 @@ jobs:
         with:
           images: ${{ steps.flags.outputs.image_repo }}
           tags: |
-            type=raw,value=${{ matrix.tag }},enable=${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/engine-v') || github.event_name == 'workflow_dispatch' }}
-            type=raw,value=${{ matrix.tag }}-dev,enable=${{ github.ref == 'refs/heads/development' }}
-            type=raw,value=latest,enable=${{ matrix.name == 'full' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/engine-v')) }}
-            type=sha,prefix=${{ matrix.tag }}-,format=short
-            type=match,pattern=^engine-v(.+)$,group=1,prefix=${{ matrix.tag }}-,enable=${{ startsWith(github.ref, 'refs/tags/engine-v') }}
-            type=match,pattern=^engine-v(.+)$,group=1,enable=${{ matrix.name == 'full' && startsWith(github.ref, 'refs/tags/engine-v') }}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/engine-v') || github.event_name == 'workflow_dispatch' }}
+            type=raw,value=dev,enable=${{ github.ref == 'refs/heads/development' }}
+            type=sha,format=short
+            type=match,pattern=^engine-v(.+)$,group=1,enable=${{ startsWith(github.ref, 'refs/tags/engine-v') }}
 
       - name: Build and deploy Docker image
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: ${{ matrix.dockerfile }}
-          target: ${{ matrix.target }}
+          file: apps/engine-py/Dockerfile
           platforms: linux/amd64
           push: ${{ steps.flags.outputs.should_push == 'true' }}
           outputs: ${{ steps.flags.outputs.outputs }}

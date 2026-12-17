@@ -3,7 +3,6 @@ import type { Modality, QualityTier, VideoOrientation } from "@metamorph/shared"
 import type { OrchestratorConfigShape } from "./config.ts";
 
 export interface HardwareSpec {
-  readonly imageTarget: "voice" | "full";
   readonly image: string;
   readonly minVramGb: number;
   readonly maxVramGb?: number | undefined;
@@ -44,21 +43,18 @@ export function resolveHardwareProfile(input: ResolveHardwareInput): HardwareSpe
   const videoOutputHeight = isPortrait ? 1280 : 720;
   const videoFps = 24;
 
-  let imageTarget: "voice" | "full" = "full";
   let minVramGb = 32;
   let maxVramGb: number | undefined;
   let minComputeCap = 890;
-  let diskGb = 60;
+  let diskGb = 70;
   let gpuName: string | undefined;
 
   if (!enableVideo) {
-    imageTarget = "voice";
     minVramGb = 4;
     maxVramGb = input.gpuTypeOverride ? undefined : 24;
     minComputeCap = 800;
     diskGb = 15;
   } else {
-    imageTarget = "full";
     minVramGb = 32;
     minComputeCap = 890;
     diskGb = 70;
@@ -69,11 +65,9 @@ export function resolveHardwareProfile(input: ResolveHardwareInput): HardwareSpe
     gpuName = input.gpuTypeOverride;
   }
 
-  const tag = imageTarget === "voice" ? input.config.imageTagVoice : input.config.imageTagFull;
-  const image = input.imageOverride ?? `${input.config.imageRepo}:${tag}`;
+  const image = input.imageOverride ?? `${input.config.imageRepo}:${input.config.imageTag}`;
 
   return {
-    imageTarget,
     image,
     minVramGb,
     maxVramGb,
