@@ -86,6 +86,9 @@ export interface ProvisionRequest {
 export interface ProvisionedInstance {
   readonly provider: ProviderName;
   readonly providerInstanceId: string;
+  readonly providerMachineId?: string | null | undefined;
+  readonly providerHostId?: string | null | undefined;
+  readonly providerGeolocation?: string | null | undefined;
   readonly gpuType: string;
   readonly hourlyRateUsd: number | null;
   readonly httpUrl: string | null;

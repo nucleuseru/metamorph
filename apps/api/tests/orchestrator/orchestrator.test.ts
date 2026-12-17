@@ -16,6 +16,7 @@ import {
   type ManagedProviderInstance,
 } from "../../src/orchestrator/provider.ts";
 import { InstanceStore } from "../../src/orchestrator/store.ts";
+import { MachineTelemetryStore } from "../../src/orchestrator/telemetry.ts";
 import { signWebhookPayload } from "../../src/orchestrator/webhooks.ts";
 
 describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation", () => {
@@ -723,6 +724,137 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
           orchestrator.handleLogs("inst-logs-dual", bodyBytes, "sha256=" + "0".repeat(64)),
         );
         assert.equal(badSigErr._tag, "WebhookVerificationError");
+      }).pipe(Effect.provide(testLayer)),
+    );
+  });
+
+  test("records machine pull, warmup, confirmed cache, and startup failure telemetry across lifecycle", async () => {
+    let providerMode: "healthy" | "fail_before_running" = "healthy";
+    const provider: GpuProvider = {
+      name: "vastai",
+      provision: (req) =>
+        Effect.succeed({
+          provider: "vastai",
+          providerInstanceId: `pod-${req.instanceId}`,
+          providerMachineId: providerMode === "healthy" ? "1501" : "1502",
+          providerHostId: providerMode === "healthy" ? "2501" : "2502",
+          providerGeolocation: "Frankfurt, DE",
+          gpuType: "RTX 4060",
+          hourlyRateUsd: 0.11,
+          httpUrl: null,
+          tlsSupported: false,
+        }),
+      getStatus: () =>
+        providerMode === "healthy"
+          ? Effect.succeed({
+              status: "running",
+              httpUrl: "http://engine.local:8000",
+              tlsSupported: false,
+            })
+          : Effect.succeed({
+              status: "failed",
+              httpUrl: null,
+              tlsSupported: false,
+              reason: "exited",
+            }),
+      terminate: () => Effect.void,
+      listManaged: Effect.succeed([]),
+    };
+
+    const httpLayer = Layer.succeed(
+      HttpClient.HttpClient,
+      HttpClient.make((req) =>
+        Effect.succeed(
+          HttpClientResponse.fromWeb(
+            req,
+            new Response(
+              JSON.stringify({
+                status: "ready",
+                lifecycle_state: "ready_idle",
+                instance_id: "inst-tel-ok",
+                enabled_modalities: ["voice"],
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            ),
+          ),
+        ),
+      ),
+    );
+
+    const testLayer = EngineOrchestrator.layer.pipe(
+      Layer.provideMerge(
+        OrchestratorConfig.layerFrom({
+          ...defaultOrchestratorConfig,
+          readinessPollIntervalMs: 15,
+        }),
+      ),
+      Layer.provideMerge(InstanceStore.layerMemory),
+      Layer.provideMerge(MachineTelemetryStore.layerMemory),
+      Layer.provideMerge(ProviderRegistry.layerFrom([provider])),
+      Layer.provideMerge(EngineClient.layer.pipe(Layer.provide(httpLayer))),
+      Layer.provideMerge(OrchestratorEventBus.layer),
+      Layer.provideMerge(Mac.layerWebCrypto.pipe(Layer.provide(SecureRandom.layerWebCrypto))),
+    );
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const orchestrator = yield* EngineOrchestrator;
+        const eventBus = yield* OrchestratorEventBus;
+        const telemetry = yield* MachineTelemetryStore;
+
+        // 1. Healthy startup -> confirms image cache and records pull + warmup timings
+        providerMode = "healthy";
+        const okSession = yield* orchestrator.provisionSession({
+          userId: "user-tel-1",
+          modalities: ["voice"],
+          quality: "standard",
+          instanceId: "inst-tel-ok",
+        });
+        assert.equal(okSession.providerMachineId, "1501");
+        assert.equal(okSession.providerHostId, "2501");
+
+        yield* eventBus.subscribe("inst-tel-ok").pipe(
+          Stream.filter((evt) => evt.type === "session_ready"),
+          Stream.take(1),
+          Stream.runCollect,
+        );
+
+        const snapAfterOk = yield* telemetry.getSnapshot("vastai", okSession.image);
+        const m1501 = snapAfterOk.byMachineId.get("1501");
+        assert.ok(m1501);
+        assert.equal(m1501.imageCached, true);
+        assert.equal(m1501.successCount, 1);
+        assert.equal(m1501.consecutiveFailures, 0);
+        assert.ok(m1501.avgImagePullS !== null && m1501.avgImagePullS >= 0);
+        assert.ok(m1501.avgWarmupS !== null && m1501.avgWarmupS >= 0);
+        assert.deepEqual(snapAfterOk.cachedMachineIds, ["1501"]);
+
+        // 2. Startup failure before running -> records machine & host failure and keeps uncached
+        providerMode = "fail_before_running";
+        const failSession = yield* orchestrator.provisionSession({
+          userId: "user-tel-2",
+          modalities: ["voice"],
+          quality: "standard",
+          instanceId: "inst-tel-fail",
+        });
+
+        yield* eventBus.subscribe("inst-tel-fail").pipe(
+          Stream.filter((evt) => evt.type === "session_failed"),
+          Stream.take(1),
+          Stream.runCollect,
+        );
+
+        const snapAfterFail = yield* telemetry.getSnapshot("vastai", failSession.image);
+        const m1502 = snapAfterFail.byMachineId.get("1502");
+        assert.ok(m1502);
+        assert.equal(m1502.imageCached, false);
+        assert.equal(m1502.failureCount, 1);
+        assert.equal(m1502.consecutiveFailures, 1);
+        assert.ok(m1502.lastFailureAt !== null);
+        const h2502 = snapAfterFail.byHostId.get("2502");
+        assert.ok(h2502);
+        assert.equal(h2502.failureCount, 1);
+        assert.equal(h2502.consecutiveFailures, 1);
       }).pipe(Effect.provide(testLayer)),
     );
   });

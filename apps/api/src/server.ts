@@ -11,6 +11,7 @@ import { ReconcilerLayer } from "./orchestrator/index.ts";
 import {
   AssetRepository,
   DrizzleInstanceStoreLayer,
+  DrizzleMachineTelemetryStoreLayer,
   PersonaRepository,
   UsageRepository,
 } from "./repositories/index.ts";
@@ -81,6 +82,7 @@ const DomainServicesLayer = Layer.mergeAll(
   PersonaRepository.layer,
   UsageRepository.layer,
   DrizzleInstanceStoreLayer,
+  DrizzleMachineTelemetryStoreLayer,
 ).pipe(Layer.provideMerge(CoreInfraLayer));
 
 const FullAppServicesLayer = AppOrchestratorLayer.pipe(Layer.provideMerge(DomainServicesLayer));

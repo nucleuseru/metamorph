@@ -13,6 +13,7 @@ import {
   scoreVastOffer,
 } from "../../src/orchestrator/providers/vastai.ts";
 import { resolveHardwareProfile } from "../../src/orchestrator/sizing.ts";
+import { MachineTelemetryStore } from "../../src/orchestrator/telemetry.ts";
 
 const makeEffectMockHttpClient = (
   handler: (req: {
@@ -1041,5 +1042,311 @@ describe("GPU providers & failover", () => {
     assert.equal(extractVastCountryCode(" "), null);
     assert.equal(extractVastCountryCode(null), null);
     assert.equal(extractVastCountryCode(undefined), null);
+  });
+
+  test("scoreVastOffer blends measured pull/warmup speeds and enforces host/machine failure cooldown", () => {
+    const voiceHw = resolveHardwareProfile({
+      modalities: ["voice"],
+      quality: "standard",
+      config: defaultOrchestratorConfig,
+    });
+    const req = {
+      instanceId: "inst-telemetry-score",
+      userId: "user-1",
+      modalities: ["voice"] as const,
+      quality: "standard" as const,
+      hardware: voiceHw,
+      env: {},
+    };
+    const baseOffer = {
+      id: 1,
+      machine_id: 400,
+      host_id: 900,
+      gpu_name: "RTX 4060",
+      gpu_ram: 8192,
+      dph_total: 0.1,
+      inet_down: 2000,
+      inet_up: 500,
+      disk_bw: 2500,
+      reliability: 0.996,
+      duration: 86400,
+      geolocation: "Frankfurt, DE",
+    };
+    const nowMs = Date.UTC(2026, 11, 17, 3, 0, 0);
+
+    const baseline = scoreVastOffer(baseOffer, req, { nowMs });
+
+    // Host claims 2000 Mbps / 2500 MB/s, but observed cold pull was 200s
+    const observedSlow = scoreVastOffer(baseOffer, req, {
+      nowMs,
+      machineStats: {
+        provider: "vastai",
+        machineId: "400",
+        image: voiceHw.image,
+        hostId: "900",
+        geolocation: "Frankfurt, DE",
+        imageCached: false,
+        avgImagePullS: 200,
+        avgWarmupS: 12,
+        successCount: 1,
+        failureCount: 0,
+        consecutiveFailures: 0,
+        lastSuccessAt: new Date(nowMs - 60_000),
+        lastFailureAt: null,
+        lastFailureReason: null,
+        updatedAt: new Date(nowMs - 60_000),
+      },
+    });
+
+    // Sibling machine on the same host had 2 consecutive failures 5 minutes ago
+    const hostCooldown = scoreVastOffer({ ...baseOffer, id: 2, machine_id: 401 }, req, {
+      nowMs,
+      hostReputation: {
+        hostId: "900",
+        successCount: 0,
+        failureCount: 2,
+        consecutiveFailures: 2,
+        lastFailureAt: new Date(nowMs - 5 * 60_000),
+      },
+    });
+
+    assert.ok(observedSlow.imagePullS > 150);
+    assert.ok(baseline.total > observedSlow.total);
+    assert.equal(hostCooldown.telemetryMult, 2.2);
+    assert.ok(baseline.total > hostCooldown.total);
+  });
+
+  test("Vast.ai with MachineTelemetryStore confirms cache only after running/ready, persists across restarts, and avoids failing hosts", async () => {
+    const searchBodies: Array<Record<string, unknown>> = [];
+    const rentedOfferIds: Array<string> = [];
+    let round = 1;
+
+    const clientLayer = makeEffectMockHttpClient(({ method, url, bodyText }) => {
+      if (method === "POST" && url.endsWith("/bundles/")) {
+        const body = JSON.parse(bodyText) as Record<string, unknown>;
+        searchBodies.push(body);
+
+        if (body["machine_id"]) {
+          return new Response(
+            JSON.stringify({
+              offers: [
+                {
+                  id: 3001,
+                  machine_id: 701,
+                  host_id: 801,
+                  gpu_name: "RTX 4060",
+                  gpu_ram: 8192,
+                  dph_total: 0.12,
+                  inet_down: 2000,
+                  inet_up: 400,
+                  disk_bw: 2500,
+                  reliability: 0.996,
+                  duration: 86400,
+                  geolocation: "Frankfurt, DE",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+
+        if (round === 1) {
+          return new Response(
+            JSON.stringify({
+              offers: [
+                {
+                  id: 3001,
+                  machine_id: 701,
+                  host_id: 801,
+                  gpu_name: "RTX 4060",
+                  gpu_ram: 8192,
+                  dph_total: 0.1,
+                  inet_down: 2000,
+                  inet_up: 400,
+                  disk_bw: 2500,
+                  reliability: 0.996,
+                  duration: 86400,
+                  geolocation: "Frankfurt, DE",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+
+        if (round === 2) {
+          // Unconfirmed machine 701 should NOT trigger targeted machine_id lookup yet
+          return new Response(
+            JSON.stringify({
+              offers: [
+                {
+                  id: 3002,
+                  machine_id: 702,
+                  host_id: 802,
+                  gpu_name: "RTX 4060",
+                  gpu_ram: 8192,
+                  dph_total: 0.1,
+                  inet_down: 2000,
+                  inet_up: 400,
+                  disk_bw: 2500,
+                  reliability: 0.996,
+                  duration: 86400,
+                  geolocation: "Frankfurt, DE",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+
+        // Round 3 & 4: offer 3002 (uncached) vs 3001 (confirmed cached via targeted lookup / failure test)
+        return new Response(
+          JSON.stringify({
+            offers: [
+              {
+                id: 3002,
+                machine_id: 702,
+                host_id: 802,
+                gpu_name: "RTX 4060",
+                gpu_ram: 8192,
+                dph_total: 0.1,
+                inet_down: 2000,
+                inet_up: 400,
+                disk_bw: 2500,
+                reliability: 0.996,
+                duration: 86400,
+                geolocation: "Frankfurt, DE",
+              },
+              {
+                id: 3003,
+                machine_id: 703,
+                host_id: 803,
+                gpu_name: "RTX 4060",
+                gpu_ram: 8192,
+                dph_total: 0.11,
+                inet_down: 2000,
+                inet_up: 400,
+                disk_bw: 2500,
+                reliability: 0.996,
+                duration: 86400,
+                geolocation: "Frankfurt, DE",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      if (method === "PUT" && url.includes("/asks/")) {
+        const id = url.split("/asks/")[1]?.replace("/", "") ?? "";
+        rentedOfferIds.push(id);
+        return new Response(JSON.stringify({ success: true, new_contract: Number(id) + 50000 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const telemetry = yield* MachineTelemetryStore;
+        const voiceHw = resolveHardwareProfile({
+          modalities: ["voice"],
+          quality: "standard",
+          config: defaultOrchestratorConfig,
+        });
+
+        const vast1 = yield* makeVastAiProvider({ apiKey: "vast_test", telemetry });
+        round = 1;
+        const p1 = yield* vast1.provision({
+          instanceId: "inst-t1",
+          userId: "user-1",
+          modalities: ["voice"],
+          quality: "standard",
+          hardware: voiceHw,
+          env: {},
+        });
+        assert.equal(p1.providerMachineId, "701");
+        assert.equal(p1.providerHostId, "801");
+
+        // Round 2 before machine 701 is confirmed running/ready: must NOT lookup machine_id=[701]
+        round = 2;
+        yield* vast1.provision({
+          instanceId: "inst-t2",
+          userId: "user-1",
+          modalities: ["voice"],
+          quality: "standard",
+          hardware: voiceHw,
+          env: {},
+        });
+        assert.equal(
+          searchBodies.some((body) => "machine_id" in body),
+          false,
+        );
+
+        // Confirm machine 701 completed pull + warmup, then instantiate a FRESH provider (API restart)
+        yield* telemetry.recordImagePullCompleted({
+          provider: "vastai",
+          machineId: "701",
+          hostId: "801",
+          image: voiceHw.image,
+          imagePullS: 25,
+        });
+        yield* telemetry.recordStartupReady({
+          provider: "vastai",
+          machineId: "701",
+          hostId: "801",
+          image: voiceHw.image,
+          warmupS: 10,
+        });
+
+        const vastAfterRestart = yield* makeVastAiProvider({ apiKey: "vast_test", telemetry });
+        round = 3;
+        yield* vastAfterRestart.provision({
+          instanceId: "inst-t3",
+          userId: "user-1",
+          modalities: ["voice"],
+          quality: "standard",
+          hardware: voiceHw,
+          env: {},
+        });
+        assert.ok(
+          searchBodies.some(
+            (body) => JSON.stringify(body["machine_id"]) === JSON.stringify({ in: [701] }),
+          ),
+        );
+        assert.equal(rentedOfferIds[2], "3001");
+
+        // Record failure on machine 701 & host 802 -> should avoid both and pick 3003 (machine 703)
+        yield* telemetry.recordStartupFailure({
+          provider: "vastai",
+          machineId: "701",
+          hostId: "801",
+          image: voiceHw.image,
+          reason: "startup_timeout",
+          beforeRunning: true,
+        });
+        yield* telemetry.recordStartupFailure({
+          provider: "vastai",
+          machineId: "702",
+          hostId: "802",
+          image: voiceHw.image,
+          reason: "startup_failed",
+          beforeRunning: false,
+        });
+
+        round = 4;
+        yield* vastAfterRestart.provision({
+          instanceId: "inst-t4",
+          userId: "user-1",
+          modalities: ["voice"],
+          quality: "standard",
+          hardware: voiceHw,
+          env: {},
+        });
+        assert.equal(rentedOfferIds[3], "3003");
+      }).pipe(Effect.provide(Layer.merge(clientLayer, MachineTelemetryStore.layerMemory))),
+    );
   });
 });

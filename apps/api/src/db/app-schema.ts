@@ -14,6 +14,7 @@ import {
   integer,
   jsonb,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   uniqueIndex,
@@ -98,6 +99,8 @@ export const engineSession = pgTable(
     quality: text("quality").$type<QualityTier>().notNull(),
     provider: text("provider").$type<ProviderName>().notNull(),
     providerInstanceId: text("provider_instance_id").notNull(),
+    providerMachineId: text("provider_machine_id"),
+    providerHostId: text("provider_host_id"),
     gpuType: text("gpu_type").notNull(),
     image: text("image").notNull(),
     httpUrl: text("http_url"),
@@ -115,6 +118,7 @@ export const engineSession = pgTable(
       onDelete: "set null",
     }),
     failureReason: text("failure_reason"),
+    runningAt: timestamp("running_at"),
     readyAt: timestamp("ready_at"),
     connectedAt: timestamp("connected_at"),
     disconnectedAt: timestamp("disconnected_at"),
@@ -134,5 +138,36 @@ export const engineSession = pgTable(
     uniqueIndex("engine_session_one_active_per_user")
       .on(table.userId)
       .where(sql`${table.status} NOT IN ('stopped', 'failed')`),
+  ],
+);
+
+/** Persistent per-machine startup telemetry and confirmed Docker image cache state. */
+export const providerMachineStats = pgTable(
+  "provider_machine_stats",
+  {
+    provider: text("provider").$type<ProviderName>().notNull(),
+    machineId: text("machine_id").notNull(),
+    image: text("image").notNull(),
+    hostId: text("host_id"),
+    geolocation: text("geolocation"),
+    imageCached: boolean("image_cached").default(false).notNull(),
+    avgImagePullS: doublePrecision("avg_image_pull_s"),
+    avgWarmupS: doublePrecision("avg_warmup_s"),
+    successCount: integer("success_count").default(0).notNull(),
+    failureCount: integer("failure_count").default(0).notNull(),
+    consecutiveFailures: integer("consecutive_failures").default(0).notNull(),
+    lastSuccessAt: timestamp("last_success_at"),
+    lastFailureAt: timestamp("last_failure_at"),
+    lastFailureReason: text("last_failure_reason"),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at")
+      .defaultNow()
+      .$onUpdate(() => new Date())
+      .notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.provider, table.machineId, table.image] }),
+    index("provider_machine_stats_cached_idx").on(table.provider, table.image, table.imageCached),
+    index("provider_machine_stats_host_idx").on(table.provider, table.hostId),
   ],
 );

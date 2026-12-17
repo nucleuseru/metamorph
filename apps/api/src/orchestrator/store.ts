@@ -18,6 +18,8 @@ export interface EngineInstanceRecord {
   readonly quality: QualityTier;
   readonly provider: ProviderName;
   readonly providerInstanceId: string;
+  readonly providerMachineId: string | null;
+  readonly providerHostId: string | null;
   readonly gpuType: string;
   readonly image: string;
   readonly httpUrl: string | null;
@@ -31,6 +33,7 @@ export interface EngineInstanceRecord {
   readonly refImageAssetId: string | null;
   readonly refAudioAssetId: string | null;
   readonly failureReason: string | null;
+  readonly runningAt: Date | null;
   readonly readyAt: Date | null;
   readonly connectedAt: Date | null;
   readonly disconnectedAt: Date | null;
@@ -50,6 +53,8 @@ export interface CreateInstanceRecord {
   readonly quality: QualityTier;
   readonly provider: ProviderName;
   readonly providerInstanceId: string;
+  readonly providerMachineId?: string | null | undefined;
+  readonly providerHostId?: string | null | undefined;
   readonly gpuType: string;
   readonly image: string;
   readonly httpUrl: string | null;
@@ -69,6 +74,7 @@ export interface UpdateInstanceRecord {
   readonly httpUrl?: string | null | undefined;
   readonly tlsSupported?: boolean | undefined;
   readonly failureReason?: string | null | undefined;
+  readonly runningAt?: Date | null | undefined;
   readonly readyAt?: Date | null | undefined;
   readonly connectedAt?: Date | null | undefined;
   readonly disconnectedAt?: Date | null | undefined;
@@ -109,7 +115,10 @@ export class InstanceStore extends Context.Service<InstanceStore, InstanceStoreS
           const now = new Date();
           const record: EngineInstanceRecord = {
             ...input,
+            providerMachineId: input.providerMachineId ?? null,
+            providerHostId: input.providerHostId ?? null,
             failureReason: null,
+            runningAt: null,
             readyAt: null,
             connectedAt: null,
             disconnectedAt: null,
@@ -189,6 +198,7 @@ export class InstanceStore extends Context.Service<InstanceStore, InstanceStoreS
             ...(patch.httpUrl !== undefined ? { httpUrl: patch.httpUrl } : {}),
             ...(patch.tlsSupported !== undefined ? { tlsSupported: patch.tlsSupported } : {}),
             ...(patch.failureReason !== undefined ? { failureReason: patch.failureReason } : {}),
+            ...(patch.runningAt !== undefined ? { runningAt: patch.runningAt } : {}),
             ...(patch.readyAt !== undefined ? { readyAt: patch.readyAt } : {}),
             ...(patch.connectedAt !== undefined ? { connectedAt: patch.connectedAt } : {}),
             ...(patch.disconnectedAt !== undefined ? { disconnectedAt: patch.disconnectedAt } : {}),

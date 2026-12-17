@@ -1,4 +1,4 @@
-import { Effect, Schema } from "effect";
+import { Clock, Effect, Schema } from "effect";
 import { HttpClient, HttpClientRequest } from "effect/http";
 
 import { NoCapacityError, ProviderUnavailableError } from "../errors.ts";
@@ -13,6 +13,12 @@ import {
   type ProvisionRequest,
   type ProvisionedInstance,
 } from "../provider.ts";
+import {
+  EMPTY_MACHINE_TELEMETRY_SNAPSHOT,
+  type HostReputationSummary,
+  type MachineStatsRecord,
+  type MachineTelemetryStoreShape,
+} from "../telemetry.ts";
 
 export const DEFAULT_EU_COUNTRY_CODES: ReadonlyArray<string> = [
   "DE",
@@ -64,6 +70,7 @@ export interface VastAiConfig {
   readonly expectedSessionHours?: number | undefined;
   readonly preferredRegions?: ReadonlyArray<string> | undefined;
   readonly resolveCacheUrl?: CacheUrlResolver | undefined;
+  readonly telemetry?: MachineTelemetryStoreShape | undefined;
 }
 
 const VastOffer = Schema.Struct({
@@ -170,6 +177,7 @@ const IMAGE_EXTRACT_MULTIPLIER = 2.2;
 const VOICE_EGRESS_GB_PER_HR = 0.05;
 const FULL_EGRESS_GB_PER_HR = 3.6;
 const DEFAULT_EXPECTED_SESSION_HOURS = 1.0;
+const FAILURE_COOLDOWN_WINDOW_MS = 30 * 60 * 1000;
 
 const clamp = (value: number, min: number, max: number): number =>
   Math.max(min, Math.min(max, value));
@@ -190,6 +198,9 @@ export interface ScoreVastOfferOptions {
   readonly cachedMachineIds?: ReadonlySet<number> | undefined;
   readonly expectedSessionHours?: number | undefined;
   readonly preferredRegions?: ReadonlySet<string> | undefined;
+  readonly machineStats?: MachineStatsRecord | undefined;
+  readonly hostReputation?: HostReputationSummary | undefined;
+  readonly nowMs?: number | undefined;
 }
 
 export interface VastOfferScore {
@@ -201,12 +212,64 @@ export interface VastOfferScore {
   readonly modelDownloadS: number;
   readonly cached: boolean;
   readonly inPreferredRegion: boolean;
+  readonly telemetryMult: number;
 }
+
+const computeTelemetryMultiplier = (
+  machineStats: MachineStatsRecord | undefined,
+  hostReputation: HostReputationSummary | undefined,
+  nowMs: number,
+): number => {
+  if (!machineStats && !hostReputation) return 1.0;
+
+  const consecutiveFailures = Math.max(
+    machineStats?.consecutiveFailures ?? 0,
+    hostReputation?.consecutiveFailures ?? 0,
+  );
+  const machineFailMs = machineStats?.lastFailureAt?.getTime() ?? null;
+  const hostFailMs = hostReputation?.lastFailureAt?.getTime() ?? null;
+  const latestFailureMs =
+    machineFailMs !== null && hostFailMs !== null
+      ? Math.max(machineFailMs, hostFailMs)
+      : (machineFailMs ?? hostFailMs);
+
+  if (consecutiveFailures > 0) {
+    if (latestFailureMs !== null && nowMs - latestFailureMs <= FAILURE_COOLDOWN_WINDOW_MS) {
+      if (consecutiveFailures === 1) return 1.45;
+      if (consecutiveFailures === 2) return 2.2;
+      return 3.5;
+    }
+    const totalFailures = Math.max(
+      machineStats?.failureCount ?? 0,
+      hostReputation?.failureCount ?? 0,
+    );
+    const totalSuccesses = Math.max(
+      machineStats?.successCount ?? 0,
+      hostReputation?.successCount ?? 0,
+    );
+    const failureRate = totalFailures / Math.max(1, totalFailures + totalSuccesses);
+    return 1 + 0.5 * failureRate;
+  }
+
+  if (machineStats && machineStats.failureCount > 0) {
+    const failureRate =
+      machineStats.failureCount /
+      Math.max(1, machineStats.failureCount + machineStats.successCount);
+    return 1 + 0.25 * failureRate;
+  }
+
+  if (machineStats && machineStats.successCount >= 2) {
+    return 0.95;
+  }
+
+  return 1.0;
+};
 
 /**
  * Scores a Vast.ai offer using a physics-based startup time model (image pull + layer extraction
  * + 49 GB model download/load for full) and total effective session cost over `expectedSessionHours`,
- * combined with wait-time valuation, reliability, datacenter, EU region preference, and cache affinity.
+ * blended with observed per-machine/host telemetry, reliability, datacenter, EU region preference,
+ * and confirmed cache affinity.
  */
 export const scoreVastOffer = (
   offer: VastOfferInfo,
@@ -219,8 +282,12 @@ export const scoreVastOffer = (
     options.expectedSessionHours ?? DEFAULT_EXPECTED_SESSION_HOURS,
   );
   const preferredRegions = options.preferredRegions ?? DEFAULT_EU_COUNTRY_SET;
+  const machineStats = options.machineStats;
+  const hostReputation = options.hostReputation;
+  const nowMs = options.nowMs ?? Date.now();
   const cached =
-    offer.machine_id != null && (options.cachedMachineIds?.has(offer.machine_id) ?? false);
+    Boolean(machineStats?.imageCached) ||
+    (offer.machine_id != null && (options.cachedMachineIds?.has(offer.machine_id) ?? false));
 
   const inetDownMbps = positiveOrFallback(offer.inet_down, enableVideo ? 800 : 400);
   const diskBwMBps = positiveOrFallback(offer.disk_bw, 500);
@@ -246,7 +313,11 @@ export const scoreVastOffer = (
     const wireS = (imageGb * 8000) / effImageDownMbps;
     const effExtractMBps = clamp(diskBwMBps * 0.4 * cpuExtractFactor, 40, 1200);
     const extractS = (imageGb * IMAGE_EXTRACT_MULTIPLIER * 1000) / effExtractMBps;
-    imagePullS = Math.max(wireS, extractS) + 0.25 * Math.min(wireS, extractS) + 8;
+    const syntheticImagePullS = Math.max(wireS, extractS) + 0.25 * Math.min(wireS, extractS) + 8;
+    imagePullS =
+      machineStats?.avgImagePullS != null
+        ? 0.75 * machineStats.avgImagePullS + 0.25 * syntheticImagePullS
+        : syntheticImagePullS;
   }
 
   let modelDownloadS = 0;
@@ -259,6 +330,9 @@ export const scoreVastOffer = (
     const modelLoadMBps = clamp(Math.min(diskBwMBps * 0.85, pcieBwGbps * 500), 300, 5000);
     const modelLoadS = (FULL_MODEL_DOWNLOAD_GB * 1000) / modelLoadMBps;
     paidWarmupS = modelDownloadS + modelLoadS + 25;
+  }
+  if (machineStats?.avgWarmupS != null) {
+    paidWarmupS = 0.75 * machineStats.avgWarmupS + 0.25 * paidWarmupS;
   }
 
   const estimatedStartupS = imagePullS + paidWarmupS;
@@ -287,7 +361,7 @@ export const scoreVastOffer = (
   const waitPenaltyUsd = (estimatedStartupS / 60) * waitUsdPerMin;
   const cacheAffinityCreditUsd = cached ? (enableVideo ? 0.12 : 0.03) : 0;
 
-  // Reliability, duration, datacenter peering, and region multipliers.
+  // Reliability, duration, datacenter peering, region, and closed-loop telemetry multipliers.
   const reliability =
     offer.reliability != null && Number.isFinite(offer.reliability) ? offer.reliability : 0.97;
   const reliabilityMult = 1 + Math.max(0, 0.995 - reliability) * 4;
@@ -298,6 +372,7 @@ export const scoreVastOffer = (
       ? 1.05
       : 1.0;
   const hostTierMult = offer.hosting_type === 1 ? 0.96 : offer.static_ip ? 0.98 : 1.0;
+  const telemetryMult = computeTelemetryMultiplier(machineStats, hostReputation, nowMs);
 
   const countryCode = extractVastCountryCode(offer.geolocation);
   const inPreferredRegion =
@@ -317,6 +392,7 @@ export const scoreVastOffer = (
       reliabilityMult *
       durationMult *
       hostTierMult *
+      telemetryMult *
       regionMult,
   );
   const pivotUsd = enableVideo ? 1.5 : 0.25;
@@ -331,6 +407,7 @@ export const scoreVastOffer = (
     modelDownloadS,
     cached,
     inPreferredRegion,
+    telemetryMult,
   };
 };
 
@@ -511,7 +588,31 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
       );
     });
 
-    const cachedMachineIds = cachedMachinesByImage.get(request.hardware.image);
+    const telemetrySnapshot = config.telemetry
+      ? yield* config.telemetry
+          .getSnapshot("vastai", request.hardware.image)
+          .pipe(
+            Effect.catch((err) =>
+              Effect.logWarning(
+                `Vast.ai telemetry snapshot lookup failed; continuing with static scoring: ${err.message}`,
+              ).pipe(Effect.as(EMPTY_MACHINE_TELEMETRY_SNAPSHOT)),
+            ),
+          )
+      : EMPTY_MACHINE_TELEMETRY_SNAPSHOT;
+
+    let cachedMachineIds: ReadonlySet<number> | undefined;
+    if (config.telemetry) {
+      const confirmed = new Set<number>();
+      for (const rawId of telemetrySnapshot.cachedMachineIds) {
+        const parsed = Number(rawId);
+        if (Number.isInteger(parsed)) confirmed.add(parsed);
+      }
+      if (confirmed.size > 0) cachedMachineIds = confirmed;
+    } else {
+      cachedMachineIds = cachedMachinesByImage.get(request.hardware.image);
+    }
+
+    const nowMs = yield* Clock.currentTimeMillis;
     const envMap: Record<string, string> = { "-p 8000:8000": "1", ...request.env };
     const triedOfferIds = new Set<number>();
     const failedMachineIds = new Set<number>();
@@ -557,6 +658,15 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
             cachedMachineIds,
             expectedSessionHours,
             preferredRegions: preferredRegionSet,
+            machineStats:
+              offer.machine_id != null
+                ? telemetrySnapshot.byMachineId.get(String(offer.machine_id))
+                : undefined,
+            hostReputation:
+              offer.host_id != null
+                ? telemetrySnapshot.byHostId.get(String(offer.host_id))
+                : undefined,
+            nowMs,
           }),
         }))
         .sort((a, b) => {
@@ -614,17 +724,20 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
           decodeVastCreate,
         );
 
-        if (offer.machine_id != null) {
+        if (!config.telemetry && offer.machine_id != null) {
           recordCachedMachine(request.hardware.image, offer.machine_id);
         }
 
         yield* Effect.logDebug(
-          `Selected Vast.ai offer ${offer.id} (${offer.gpu_name ?? "unknown"}, geo=${offer.geolocation ?? "unknown"}, machine=${offer.machine_id ?? "unknown"}, cached=${score.cached}, estStartup=${Math.round(score.estimatedStartupS)}s [pull=${Math.round(score.imagePullS)}s, model=${Math.round(score.modelDownloadS)}s], est${expectedSessionHours}h=$${score.estimatedSessionCostUsd.toFixed(3)}, score=${score.total.toFixed(3)})`,
+          `Selected Vast.ai offer ${offer.id} (${offer.gpu_name ?? "unknown"}, geo=${offer.geolocation ?? "unknown"}, machine=${offer.machine_id ?? "unknown"}, host=${offer.host_id ?? "unknown"}, cached=${score.cached}, telMult=${score.telemetryMult.toFixed(2)}, estStartup=${Math.round(score.estimatedStartupS)}s [pull=${Math.round(score.imagePullS)}s, model=${Math.round(score.modelDownloadS)}s], est${expectedSessionHours}h=$${score.estimatedSessionCostUsd.toFixed(3)}, score=${score.total.toFixed(3)})`,
         );
 
         return {
           provider: "vastai",
           providerInstanceId: String(created.new_contract),
+          providerMachineId: offer.machine_id != null ? String(offer.machine_id) : null,
+          providerHostId: offer.host_id != null ? String(offer.host_id) : null,
+          providerGeolocation: offer.geolocation ?? null,
           gpuType: offer.gpu_name ?? "vastai-gpu",
           hourlyRateUsd: offer.dph_total ?? null,
           httpUrl: null,

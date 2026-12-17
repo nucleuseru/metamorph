@@ -4,6 +4,7 @@ import { Config, Effect, Layer, Option, Redacted } from "effect";
 import {
   EngineClient,
   EngineOrchestrator,
+  MachineTelemetryStore,
   OrchestratorConfig,
   OrchestratorEventBus,
   ProviderRegistry,
@@ -47,6 +48,8 @@ const AppProviderRegistryLayer = Layer.effect(
       Config.withDefault("vastai"),
     );
     const storage = yield* ObjectStorage;
+    const telemetryOpt = yield* Effect.serviceOption(MachineTelemetryStore);
+    const telemetry = Option.getOrUndefined(telemetryOpt);
     const resolveCacheUrl: CacheUrlResolver = (key, contentType) =>
       Effect.gen(function* () {
         const present = yield* storage.exists(key);
@@ -125,6 +128,7 @@ const AppProviderRegistryLayer = Layer.effect(
             expectedSessionHours: Option.getOrUndefined(vastExpectedSessionHoursOpt),
             preferredRegions: parseRegionList(vastPreferredRegionsOpt),
             resolveCacheUrl,
+            telemetry,
           });
           providers.push(provider);
           seen.add("vastai");

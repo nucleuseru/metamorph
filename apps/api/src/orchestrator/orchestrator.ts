@@ -7,7 +7,7 @@ import {
   type SessionEvent,
   type VideoOrientation,
 } from "@metamorph/shared";
-import { Clock, Context, Duration, Effect, Layer, Schedule } from "effect";
+import { Clock, Context, Duration, Effect, Layer, Option, Schedule } from "effect";
 import { Mac, SecureRandom } from "effect/crypto";
 import { Hex } from "effect/encoding";
 
@@ -26,6 +26,7 @@ import { OrchestratorEventBus } from "./events.ts";
 import { ProviderRegistry } from "./provider.ts";
 import { buildEngineEnv, resolveHardwareProfile } from "./sizing.ts";
 import { InstanceStore, type EngineInstanceRecord } from "./store.ts";
+import { MachineTelemetryStore, noopMachineTelemetryStore } from "./telemetry.ts";
 import { parseEngineLogBatch, parseWebhookEvent, verifyWebhookSignature } from "./webhooks.ts";
 
 export interface ProvisionSessionInput {
@@ -139,6 +140,80 @@ export class EngineOrchestrator extends Context.Service<
       const eventBus = yield* OrchestratorEventBus;
       const mac = yield* Mac.Mac;
       const serviceScope = yield* Effect.scope;
+      const telemetryOpt = yield* Effect.serviceOption(MachineTelemetryStore);
+      const telemetry = Option.getOrElse(telemetryOpt, () => noopMachineTelemetryStore);
+
+      const recordPullTelemetry = (record: EngineInstanceRecord, runningAtMs: number) => {
+        if (!record.providerMachineId) return Effect.void;
+        const imagePullS = Math.max(0, (runningAtMs - record.createdAt.getTime()) / 1000);
+        return telemetry
+          .recordImagePullCompleted({
+            provider: record.provider,
+            machineId: record.providerMachineId,
+            hostId: record.providerHostId,
+            image: record.image,
+            imagePullS,
+            at: new Date(runningAtMs),
+          })
+          .pipe(
+            Effect.catch((err) =>
+              Effect.logWarning(
+                `Failed to record image pull telemetry for machine '${record.providerMachineId}': ${err.message}`,
+              ),
+            ),
+          );
+      };
+
+      const recordReadyTelemetry = (
+        record: EngineInstanceRecord,
+        readyAtMs: number,
+        runningAt: Date | null,
+      ) => {
+        if (!record.providerMachineId) return Effect.void;
+        const baselineMs = runningAt ? runningAt.getTime() : record.createdAt.getTime();
+        const warmupS = Math.max(0, (readyAtMs - baselineMs) / 1000);
+        return telemetry
+          .recordStartupReady({
+            provider: record.provider,
+            machineId: record.providerMachineId,
+            hostId: record.providerHostId,
+            image: record.image,
+            warmupS,
+            at: new Date(readyAtMs),
+          })
+          .pipe(
+            Effect.catch((err) =>
+              Effect.logWarning(
+                `Failed to record startup ready telemetry for machine '${record.providerMachineId}': ${err.message}`,
+              ),
+            ),
+          );
+      };
+
+      const recordFailureTelemetry = (
+        record: EngineInstanceRecord,
+        reason: string,
+        nowMs: number,
+      ) => {
+        if (!record.providerMachineId) return Effect.void;
+        return telemetry
+          .recordStartupFailure({
+            provider: record.provider,
+            machineId: record.providerMachineId,
+            hostId: record.providerHostId,
+            image: record.image,
+            reason,
+            beforeRunning: record.runningAt === null,
+            at: new Date(nowMs),
+          })
+          .pipe(
+            Effect.catch((err) =>
+              Effect.logWarning(
+                `Failed to record startup failure telemetry for machine '${record.providerMachineId}': ${err.message}`,
+              ),
+            ),
+          );
+      };
 
       const effectiveStartupTimeoutS = (modalities: ReadonlyArray<Modality>): number =>
         modalities.includes("video")
@@ -168,6 +243,9 @@ export class EngineOrchestrator extends Context.Service<
         yield* terminateProviderSafely(record.provider, record.providerInstanceId);
         const nowMillis = yield* Clock.currentTimeMillis;
         const endedAt = new Date(nowMillis);
+        if (status === "failed" && record.readyAt === null) {
+          yield* recordFailureTelemetry(record, reason, nowMillis);
+        }
         const usage = computeUsageCost(record, endedAt);
         const updated = yield* store.update(record.id, {
           status,
@@ -219,6 +297,7 @@ export class EngineOrchestrator extends Context.Service<
           let nextStatus: OrchestratedSessionStatus = record.status;
           let nextHttpUrl = record.httpUrl;
           let nextTls = record.tlsSupported;
+          let runningAt = record.runningAt;
           let readyAt = record.readyAt;
           let changed = false;
 
@@ -247,11 +326,15 @@ export class EngineOrchestrator extends Context.Service<
               }
               if (
                 (ps.httpUrl !== null && ps.httpUrl !== record.httpUrl) ||
-                (ps.status === "running" && record.status === "provisioning")
+                (ps.status === "running" &&
+                  (record.status === "provisioning" || runningAt === null))
               ) {
                 nextStatus = ps.status === "running" ? "warming" : record.status;
                 nextHttpUrl = ps.httpUrl ?? record.httpUrl;
                 nextTls = ps.tlsSupported;
+                if (ps.status === "running" && runningAt === null) {
+                  runningAt = new Date(nowMs);
+                }
                 changed = true;
               }
             }
@@ -299,12 +382,20 @@ export class EngineOrchestrator extends Context.Service<
               status: nextStatus,
               httpUrl: nextHttpUrl,
               tlsSupported: nextTls,
+              runningAt,
               readyAt,
             })
             .pipe(Effect.orElseSucceed(() => null));
 
           if (!updated) {
             return { record, aborted: false, promotedReady: false } as const;
+          }
+
+          if (fresh.runningAt === null && updated.runningAt !== null) {
+            yield* recordPullTelemetry(updated, updated.runningAt.getTime());
+          }
+          if (fresh.readyAt === null && updated.readyAt !== null) {
+            yield* recordReadyTelemetry(updated, updated.readyAt.getTime(), updated.runningAt);
           }
 
           yield* publishUpdatedState(updated, nowMs);
@@ -452,6 +543,8 @@ export class EngineOrchestrator extends Context.Service<
             quality: input.quality,
             provider: provisioned.provider,
             providerInstanceId: provisioned.providerInstanceId,
+            providerMachineId: provisioned.providerMachineId ?? null,
+            providerHostId: provisioned.providerHostId ?? null,
             gpuType: provisioned.gpuType,
             image: hardware.image,
             httpUrl: provisioned.httpUrl,
@@ -627,6 +720,9 @@ export class EngineOrchestrator extends Context.Service<
             readyAt: record.readyAt ?? now,
           });
           const res = updated ?? record;
+          if (record.readyAt === null && res.readyAt !== null) {
+            yield* recordReadyTelemetry(res, res.readyAt.getTime(), res.runningAt);
+          }
           yield* publishUpdatedState(res, nowMs);
           return res;
         }

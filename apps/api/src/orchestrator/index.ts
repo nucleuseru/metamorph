@@ -7,5 +7,6 @@ export * from "./providers/vastai.ts";
 export * from "./engine-client.ts";
 export * from "./webhooks.ts";
 export * from "./store.ts";
+export * from "./telemetry.ts";
 export * from "./events.ts";
 export * from "./orchestrator.ts";
