@@ -6,7 +6,12 @@ import { HttpClient, HttpClientResponse } from "effect/http";
 
 import { defaultOrchestratorConfig } from "../../src/orchestrator/config.ts";
 import { makeProviderRegistry } from "../../src/orchestrator/provider.ts";
-import { makeVastAiProvider, scoreVastOffer } from "../../src/orchestrator/providers/vastai.ts";
+import {
+  DEFAULT_EU_COUNTRY_CODES,
+  extractVastCountryCode,
+  makeVastAiProvider,
+  scoreVastOffer,
+} from "../../src/orchestrator/providers/vastai.ts";
 import { resolveHardwareProfile } from "../../src/orchestrator/sizing.ts";
 
 const makeEffectMockHttpClient = (
@@ -188,9 +193,12 @@ describe("GPU providers & failover", () => {
         });
 
         assert.equal(bundleCalls, 2);
+        assert.equal(searchBodies[0]?.["limit"], 256);
         assert.equal(searchBodies[0]?.["gpu_name"], undefined);
-        assert.deepEqual(searchBodies[0]?.["gpu_ram"], { gte: 8000, lte: 24000 });
-        assert.deepEqual(searchBodies[1]?.["gpu_ram"], { gte: 8000, lte: 24000 });
+        assert.deepEqual(searchBodies[0]?.["gpu_ram"], { gte: 4000, lte: 24000 });
+        assert.deepEqual(searchBodies[1]?.["gpu_ram"], { gte: 4000, lte: 24000 });
+        assert.deepEqual(searchBodies[0]?.["geolocation"], { in: DEFAULT_EU_COUNTRY_CODES });
+        assert.deepEqual(searchBodies[1]?.["geolocation"], { in: DEFAULT_EU_COUNTRY_CODES });
         assert.ok(
           (getGteThreshold(searchBodies[1], "inet_down") ?? Infinity) <
             (getGteThreshold(searchBodies[0], "inet_down") ?? 0),
@@ -198,6 +206,10 @@ describe("GPU providers & failover", () => {
         assert.ok(
           (getGteThreshold(searchBodies[1], "inet_up") ?? Infinity) <
             (getGteThreshold(searchBodies[0], "inet_up") ?? 0),
+        );
+        assert.ok(
+          (getGteThreshold(searchBodies[1], "disk_bw") ?? Infinity) <
+            (getGteThreshold(searchBodies[0], "disk_bw") ?? 0),
         );
         assert.equal(
           getGteThreshold(searchBodies[1], "cpu_ram"),
@@ -212,7 +224,7 @@ describe("GPU providers & failover", () => {
     );
   });
 
-  test("Vast.ai falls through to relaxed tiers preserving cpu_ram when strict offers fail with 409", async () => {
+  test("Vast.ai falls through EU and global relaxed tiers preserving cpu_ram before base fallback", async () => {
     const searchBodies: Array<Record<string, unknown>> = [];
     let bundleCalls = 0;
     const clientLayer = makeEffectMockHttpClient(({ method, url, bodyText }) => {
@@ -229,7 +241,7 @@ describe("GPU providers & failover", () => {
             { status: 200, headers: { "content-type": "application/json" } },
           );
         }
-        if (bundleCalls === 2) {
+        if (bundleCalls <= 4) {
           return new Response(JSON.stringify({ offers: [] }), {
             status: 200,
             headers: { "content-type": "application/json" },
@@ -281,22 +293,30 @@ describe("GPU providers & failover", () => {
           env: {},
         });
 
-        assert.equal(bundleCalls, 3);
+        // Tiers: 1=strict EU, 2=relaxed BW EU, 3=strict global, 4=relaxed BW global, 5=base global
+        assert.equal(bundleCalls, 5);
+        assert.deepEqual(searchBodies[0]?.["geolocation"], { in: DEFAULT_EU_COUNTRY_CODES });
+        assert.deepEqual(searchBodies[1]?.["geolocation"], { in: DEFAULT_EU_COUNTRY_CODES });
+        assert.equal("geolocation" in (searchBodies[2] ?? {}), false);
         assert.ok(
           (getGteThreshold(searchBodies[1], "inet_down") ?? Infinity) <
             (getGteThreshold(searchBodies[0], "inet_down") ?? 0),
         );
         assert.ok(
-          (getGteThreshold(searchBodies[1], "inet_up") ?? Infinity) <
-            (getGteThreshold(searchBodies[0], "inet_up") ?? 0),
+          (getGteThreshold(searchBodies[1], "disk_bw") ?? Infinity) <
+            (getGteThreshold(searchBodies[0], "disk_bw") ?? 0),
         );
         assert.equal(
-          getGteThreshold(searchBodies[1], "cpu_ram"),
+          getGteThreshold(searchBodies[2], "inet_down"),
+          getGteThreshold(searchBodies[0], "inet_down"),
+        );
+        assert.equal(
+          getGteThreshold(searchBodies[3], "cpu_ram"),
           getGteThreshold(searchBodies[0], "cpu_ram"),
         );
-        assert.equal("cpu_ram" in (searchBodies[2] ?? {}), false);
+        assert.equal("cpu_ram" in (searchBodies[4] ?? {}), false);
         assert.equal(
-          getGteThreshold(searchBodies[2], "compute_cap"),
+          getGteThreshold(searchBodies[4], "compute_cap"),
           getGteThreshold(searchBodies[0], "compute_cap"),
         );
         assert.equal(provisioned.providerInstanceId, "99933");
@@ -874,5 +894,152 @@ describe("GPU providers & failover", () => {
     assert.equal(overpricedIdenticalCached.cached, true);
     assert.ok(goodUncached.total > overpricedSlowCached.total);
     assert.ok(goodUncached.total > overpricedIdenticalCached.total);
+  });
+
+  test("scoreVastOffer prefers fast EU NVMe voice hosts over slightly cheaper slow SATA non-EU hosts", () => {
+    const voiceHw = resolveHardwareProfile({
+      modalities: ["voice"],
+      quality: "standard",
+      config: defaultOrchestratorConfig,
+    });
+    const req = {
+      instanceId: "inst-voice-score",
+      userId: "user-1",
+      modalities: ["voice"] as const,
+      quality: "standard" as const,
+      hardware: voiceHw,
+      env: {},
+    };
+
+    const slowSataNonEu = scoreVastOffer(
+      {
+        id: 1,
+        machine_id: 156872,
+        gpu_name: "RTX 3070",
+        gpu_ram: 8192,
+        dph_total: 0.083,
+        inet_down: 584,
+        inet_up: 620,
+        disk_bw: 257,
+        cpu_cores_effective: 12,
+        cpu_ghz: 2.2,
+        reliability: 0.9954,
+        duration: 7_600_000,
+        geolocation: "Hanoi, VN",
+      },
+      req,
+    );
+
+    const fastNvmeEu = scoreVastOffer(
+      {
+        id: 2,
+        machine_id: 99901,
+        gpu_name: "RTX 4060",
+        gpu_ram: 8192,
+        dph_total: 0.11,
+        inet_down: 2000,
+        inet_up: 500,
+        disk_bw: 2500,
+        cpu_cores_effective: 8,
+        cpu_ghz: 3.4,
+        reliability: 0.996,
+        duration: 86400,
+        hosting_type: 1,
+        geolocation: "Frankfurt, DE",
+      },
+      req,
+    );
+
+    assert.equal(slowSataNonEu.inPreferredRegion, false);
+    assert.equal(fastNvmeEu.inPreferredRegion, true);
+    assert.ok(fastNvmeEu.imagePullS < slowSataNonEu.imagePullS / 2);
+    assert.ok(fastNvmeEu.total > slowSataNonEu.total);
+  });
+
+  test("scoreVastOffer penalizes 49GB ingress-cost traps and disk bottlenecks on RTX 5090 full offers", () => {
+    const videoHw = resolveHardwareProfile({
+      modalities: ["voice", "video"],
+      quality: "standard",
+      config: defaultOrchestratorConfig,
+    });
+    const req = {
+      instanceId: "inst-full-score",
+      userId: "user-1",
+      modalities: ["voice", "video"] as const,
+      quality: "standard" as const,
+      hardware: videoHw,
+      env: {},
+    };
+
+    const ingressTrap = scoreVastOffer(
+      {
+        id: 1,
+        gpu_name: "RTX 5090",
+        gpu_ram: 32607,
+        dph_total: 0.5,
+        inet_down: 2000,
+        inet_up: 500,
+        inet_down_cost: 0.02,
+        disk_bw: 2500,
+        pcie_bw: 24,
+        reliability: 0.995,
+        duration: 86400,
+        geolocation: "Frankfurt, DE",
+      },
+      req,
+    );
+
+    const cleanFastEu = scoreVastOffer(
+      {
+        id: 2,
+        gpu_name: "RTX 5090",
+        gpu_ram: 32607,
+        dph_total: 0.75,
+        inet_down: 2000,
+        inet_up: 500,
+        inet_down_cost: 0,
+        disk_bw: 2500,
+        pcie_bw: 24,
+        reliability: 0.995,
+        duration: 86400,
+        geolocation: "Frankfurt, DE",
+      },
+      req,
+    );
+
+    const diskBottlenecked = scoreVastOffer(
+      {
+        id: 3,
+        gpu_name: "RTX 5090",
+        gpu_ram: 32607,
+        dph_total: 0.75,
+        inet_down: 3000,
+        inet_up: 500,
+        inet_down_cost: 0,
+        disk_bw: 200,
+        pcie_bw: 12,
+        reliability: 0.995,
+        duration: 86400,
+        geolocation: "Frankfurt, DE",
+      },
+      req,
+    );
+
+    // 53.7 GB * $0.02/GB = $1.074 upfront pushes 1h effective cost well above the $0.75/hr host
+    assert.ok(ingressTrap.estimatedSessionCostUsd > cleanFastEu.estimatedSessionCostUsd + 0.5);
+    assert.ok(cleanFastEu.total > ingressTrap.total);
+
+    // Slow disk bottlenecks 49 GB write + load even with higher inet_down
+    assert.ok(diskBottlenecked.estimatedStartupS > cleanFastEu.estimatedStartupS * 1.5);
+    assert.ok(cleanFastEu.total > diskBottlenecked.total);
+  });
+
+  test("extractVastCountryCode parses ISO-2 country codes from Vast.ai geolocation strings", () => {
+    assert.equal(extractVastCountryCode("Frankfurt, DE"), "DE");
+    assert.equal(extractVastCountryCode("Hanoi, VN"), "VN");
+    assert.equal(extractVastCountryCode("nl"), "NL");
+    assert.equal(extractVastCountryCode(" "), null);
+    assert.equal(extractVastCountryCode(null), null);
+    assert.equal(extractVastCountryCode(undefined), null);
   });
 });

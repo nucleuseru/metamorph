@@ -53,7 +53,7 @@ export function resolveHardwareProfile(input: ResolveHardwareInput): HardwareSpe
 
   if (!enableVideo) {
     imageTarget = "voice";
-    minVramGb = 8;
+    minVramGb = 4;
     maxVramGb = input.gpuTypeOverride ? undefined : 24;
     minComputeCap = 800;
     diskGb = 15;
@@ -61,7 +61,7 @@ export function resolveHardwareProfile(input: ResolveHardwareInput): HardwareSpe
     imageTarget = "full";
     minVramGb = 32;
     minComputeCap = 890;
-    diskGb = 60;
+    diskGb = 70;
     gpuName = "RTX 5090";
   }
 

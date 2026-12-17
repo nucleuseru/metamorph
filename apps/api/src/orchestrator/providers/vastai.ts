@@ -14,21 +14,62 @@ import {
   type ProvisionedInstance,
 } from "../provider.ts";
 
+export const DEFAULT_EU_COUNTRY_CODES: ReadonlyArray<string> = [
+  "DE",
+  "NL",
+  "FR",
+  "FI",
+  "SE",
+  "PL",
+  "GB",
+  "NO",
+  "CH",
+  "AT",
+  "BE",
+  "CZ",
+  "DK",
+  "ES",
+  "IE",
+  "IT",
+  "PT",
+  "RO",
+  "HU",
+  "BG",
+  "SK",
+  "SI",
+  "HR",
+  "EE",
+  "LV",
+  "LT",
+  "LU",
+  "GR",
+  "CY",
+  "MT",
+  "IS",
+];
+
+const DEFAULT_EU_COUNTRY_SET: ReadonlySet<string> = new Set(DEFAULT_EU_COUNTRY_CODES);
+
 export interface VastAiConfig {
   readonly apiKey: string;
   readonly baseUrl?: string | undefined;
   readonly maxPricePerHrUsd?: number | undefined;
   readonly minInetDownMbps?: number | undefined;
   readonly minInetUpMbps?: number | undefined;
+  readonly minDiskBwMBps?: number | undefined;
+  readonly maxInetDownCostPerGb?: number | undefined;
   readonly minPcieBwGbps?: number | undefined;
   readonly minCpuRamGb?: number | undefined;
   readonly minComputeCap?: number | undefined;
+  readonly expectedSessionHours?: number | undefined;
+  readonly preferredRegions?: ReadonlyArray<string> | undefined;
   readonly resolveCacheUrl?: CacheUrlResolver | undefined;
 }
 
 const VastOffer = Schema.Struct({
   id: Schema.Int,
   machine_id: Schema.optionalKey(Schema.NullOr(Schema.Int)),
+  host_id: Schema.optionalKey(Schema.NullOr(Schema.Int)),
   gpu_name: Schema.optionalKey(Schema.String),
   gpu_ram: Schema.optionalKey(Schema.Finite),
   dph_total: Schema.optionalKey(Schema.Finite),
@@ -37,6 +78,7 @@ const VastOffer = Schema.Struct({
   pcie_bw: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
   cpu_ram: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
   cpu_cores_effective: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  cpu_ghz: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
   disk_bw: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
   inet_down: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
   inet_up: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
@@ -46,6 +88,8 @@ const VastOffer = Schema.Struct({
   reliability: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
   duration: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
   static_ip: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
+  hosting_type: Schema.optionalKey(Schema.NullOr(Schema.Int)),
+  geolocation: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
 
 export type VastOfferInfo = typeof VastOffer.Type;
@@ -118,82 +162,190 @@ const extractInstanceIdFromLabel = (label: string | null | undefined): string | 
 
 const MAX_CACHED_MACHINES_PER_IMAGE = 32;
 
-const clamp01 = (value: number): number => Math.max(0, Math.min(1, value));
+const VOICE_IMAGE_GB = 3.5;
+const FULL_IMAGE_GB = 3.7;
+const FULL_MODEL_DOWNLOAD_GB = 49.0;
+const FULL_COMPILE_CACHE_GB = 1.0;
+const IMAGE_EXTRACT_MULTIPLIER = 2.2;
+const VOICE_EGRESS_GB_PER_HR = 0.05;
+const FULL_EGRESS_GB_PER_HR = 3.6;
+const DEFAULT_EXPECTED_SESSION_HOURS = 1.0;
 
-const logNorm = (value: number | null | undefined, target: number, fallback = 0.35): number =>
-  value != null && Number.isFinite(value) && value > 0
-    ? clamp01(Math.log1p(value) / Math.log1p(target))
-    : fallback;
+const clamp = (value: number, min: number, max: number): number =>
+  Math.max(min, Math.min(max, value));
 
-const costCurve = (effectiveDphUsd: number, pivotUsd: number): number =>
-  1 / (1 + Math.max(0, effectiveDphUsd) / pivotUsd);
+const positiveOrFallback = (value: number | null | undefined, fallback: number): number =>
+  value != null && Number.isFinite(value) && value > 0 ? value : fallback;
+
+/** Extracts a 2-letter uppercase ISO country code from Vast.ai `geolocation` strings (e.g. `"Frankfurt, DE"` -> `"DE"`). */
+export const extractVastCountryCode = (geolocation: string | null | undefined): string | null => {
+  if (!geolocation) return null;
+  const trimmed = geolocation.trim();
+  if (trimmed === "") return null;
+  const match = /(?:^|[,\s])([A-Za-z]{2})$/.exec(trimmed);
+  return match?.[1] ? match[1].toUpperCase() : null;
+};
 
 export interface ScoreVastOfferOptions {
   readonly cachedMachineIds?: ReadonlySet<number> | undefined;
+  readonly expectedSessionHours?: number | undefined;
+  readonly preferredRegions?: ReadonlySet<string> | undefined;
+}
+
+export interface VastOfferScore {
+  readonly total: number;
+  readonly effectiveDphUsd: number;
+  readonly estimatedSessionCostUsd: number;
+  readonly estimatedStartupS: number;
+  readonly imagePullS: number;
+  readonly modelDownloadS: number;
+  readonly cached: boolean;
+  readonly inPreferredRegion: boolean;
 }
 
 /**
- * Scores a Vast.ai offer using modality-weighted effective cost (without max-price caps),
- * I/O, compute, reliability, and an affinity bonus for machines with a cached Docker image.
+ * Scores a Vast.ai offer using a physics-based startup time model (image pull + layer extraction
+ * + 49 GB model download/load for full) and total effective session cost over `expectedSessionHours`,
+ * combined with wait-time valuation, reliability, datacenter, EU region preference, and cache affinity.
  */
 export const scoreVastOffer = (
   offer: VastOfferInfo,
   request: ProvisionRequest,
   options: ScoreVastOfferOptions = {},
-): { readonly total: number; readonly effectiveDphUsd: number; readonly cached: boolean } => {
-  const storagePerHr = ((offer.storage_cost ?? 0) * request.hardware.diskGb) / 730;
-  const netPerHr =
-    (offer.inet_down_cost ?? 0) * (request.hardware.enableVideo ? 25 : 3) +
-    (offer.inet_up_cost ?? 0) * (request.hardware.enableVideo ? 1.0 : 0.12);
-  const effectiveDphUsd = (offer.dph_total ?? 2.0) + storagePerHr + netPerHr;
+): VastOfferScore => {
+  const enableVideo = request.hardware.enableVideo;
+  const sessionHours = Math.max(
+    0.1,
+    options.expectedSessionHours ?? DEFAULT_EXPECTED_SESSION_HOURS,
+  );
+  const preferredRegions = options.preferredRegions ?? DEFAULT_EU_COUNTRY_SET;
   const cached =
     offer.machine_id != null && (options.cachedMachineIds?.has(offer.machine_id) ?? false);
 
-  const relNorm =
-    offer.reliability != null && Number.isFinite(offer.reliability)
-      ? clamp01((offer.reliability - 0.9) / 0.1)
-      : 0.5;
-  const reliability =
-    0.6 * relNorm + 0.25 * logNorm(offer.duration, 14400, 0.4) + 0.15 * (offer.static_ip ? 1 : 0.5);
+  const inetDownMbps = positiveOrFallback(offer.inet_down, enableVideo ? 800 : 400);
+  const diskBwMBps = positiveOrFallback(offer.disk_bw, 500);
+  const pcieBwGbps = positiveOrFallback(offer.pcie_bw, 12);
+  const coresFactor =
+    offer.cpu_cores_effective != null &&
+    Number.isFinite(offer.cpu_cores_effective) &&
+    offer.cpu_cores_effective > 0
+      ? clamp(offer.cpu_cores_effective / 8, 0.55, 1.15)
+      : 0.85;
+  const ghzFactor =
+    offer.cpu_ghz != null && Number.isFinite(offer.cpu_ghz) && offer.cpu_ghz > 0
+      ? clamp(offer.cpu_ghz / 3.0, 0.75, 1.15)
+      : 1.0;
+  const cpuExtractFactor = coresFactor * ghzFactor;
 
-  if (request.hardware.enableVideo) {
-    const cost = costCurve(effectiveDphUsd, 0.75);
-    const network =
-      0.72 * (0.65 * logNorm(offer.inet_down, 2500) + 0.35 * logNorm(offer.disk_bw, 3000)) +
-      0.28 * logNorm(offer.inet_up, 500);
-    const compute = clamp01(
-      0.5 * logNorm(offer.dlperf, 150) +
-        0.3 * logNorm(offer.gpu_mem_bw, 1800) +
-        0.2 *
-          (0.5 * logNorm(offer.pcie_bw, 32) +
-            0.35 * logNorm(offer.cpu_ram, 96 * 1024) +
-            0.15 * logNorm(offer.cpu_cores_effective, 16)),
-    );
-    const baseScore = clamp01(0.3 * cost + 0.34 * network + 0.22 * compute + 0.14 * reliability);
-    return {
-      total: baseScore + (cached ? 0.05 : 0),
-      effectiveDphUsd,
-      cached,
-    };
+  const imageGb = enableVideo ? FULL_IMAGE_GB : VOICE_IMAGE_GB;
+  let imagePullS: number;
+  if (cached) {
+    imagePullS = 5;
+  } else {
+    const effImageDownMbps = Math.min(inetDownMbps * 0.65, 2000);
+    const wireS = (imageGb * 8000) / effImageDownMbps;
+    const effExtractMBps = clamp(diskBwMBps * 0.4 * cpuExtractFactor, 40, 1200);
+    const extractS = (imageGb * IMAGE_EXTRACT_MULTIPLIER * 1000) / effExtractMBps;
+    imagePullS = Math.max(wireS, extractS) + 0.25 * Math.min(wireS, extractS) + 8;
   }
 
-  const cost = costCurve(effectiveDphUsd, 0.15);
-  const network = 0.5 * logNorm(offer.inet_down, 300) + 0.5 * logNorm(offer.inet_up, 100);
-  const compute =
-    0.5 * logNorm(offer.dlperf, 25) +
-    0.3 * logNorm(offer.cpu_cores_effective, 6) +
-    0.2 * logNorm(offer.cpu_ram, 16 * 1024);
-  const baseScore = clamp01(0.45 * cost + 0.25 * reliability + 0.15 * network + 0.15 * compute);
+  let modelDownloadS = 0;
+  let paidWarmupS = 10;
+  if (enableVideo) {
+    const effModelNetMBps = Math.min((inetDownMbps * 0.65) / 8, 600);
+    const effModelDiskMBps = Math.max(80, diskBwMBps * 0.7);
+    const modelBottleneckMBps = Math.min(effModelNetMBps, effModelDiskMBps);
+    modelDownloadS = (FULL_MODEL_DOWNLOAD_GB * 1000) / modelBottleneckMBps;
+    const modelLoadMBps = clamp(Math.min(diskBwMBps * 0.85, pcieBwGbps * 500), 300, 5000);
+    const modelLoadS = (FULL_MODEL_DOWNLOAD_GB * 1000) / modelLoadMBps;
+    paidWarmupS = modelDownloadS + modelLoadS + 25;
+  }
+
+  const estimatedStartupS = imagePullS + paidWarmupS;
+
+  // Vast.ai bills storage-only while `Loading...` (image pull) and full GPU rent while `running`
+  // (model download, warmup, and active session).
+  const baseDph = Math.max(0, offer.dph_total ?? (enableVideo ? 2.0 : 0.5));
+  const computeCostUsd = baseDph * (sessionHours + paidWarmupS / 3600);
+  const storageCostUsd =
+    ((Math.max(0, offer.storage_cost ?? 0) * request.hardware.diskGb) / 730) *
+    (sessionHours + estimatedStartupS / 3600);
+  const downGb = enableVideo
+    ? (cached ? 0 : FULL_IMAGE_GB) + FULL_MODEL_DOWNLOAD_GB + FULL_COMPILE_CACHE_GB
+    : cached
+      ? 0.1
+      : VOICE_IMAGE_GB;
+  const upGb = (enableVideo ? FULL_EGRESS_GB_PER_HR : VOICE_EGRESS_GB_PER_HR) * sessionHours;
+  const networkCostUsd =
+    Math.max(0, offer.inet_down_cost ?? 0) * downGb + Math.max(0, offer.inet_up_cost ?? 0) * upGb;
+
+  const estimatedSessionCostUsd = computeCostUsd + storageCostUsd + networkCostUsd;
+  const effectiveDphUsd = estimatedSessionCostUsd / sessionHours;
+
+  // Monetize user startup wait time ($/min) and proven cached-host affinity.
+  const waitUsdPerMin = enableVideo ? 0.1 : 0.04;
+  const waitPenaltyUsd = (estimatedStartupS / 60) * waitUsdPerMin;
+  const cacheAffinityCreditUsd = cached ? (enableVideo ? 0.12 : 0.03) : 0;
+
+  // Reliability, duration, datacenter peering, and region multipliers.
+  const reliability =
+    offer.reliability != null && Number.isFinite(offer.reliability) ? offer.reliability : 0.97;
+  const reliabilityMult = 1 + Math.max(0, 0.995 - reliability) * 4;
+  const durationMult =
+    offer.duration != null &&
+    Number.isFinite(offer.duration) &&
+    offer.duration < sessionHours * 7200
+      ? 1.05
+      : 1.0;
+  const hostTierMult = offer.hosting_type === 1 ? 0.96 : offer.static_ip ? 0.98 : 1.0;
+
+  const countryCode = extractVastCountryCode(offer.geolocation);
+  const inPreferredRegion =
+    preferredRegions.size > 0 && countryCode !== null && preferredRegions.has(countryCode);
+  let regionMult = 1.0;
+  if (preferredRegions.size > 0) {
+    if (countryCode === null) {
+      regionMult = 1.04;
+    } else if (!inPreferredRegion) {
+      regionMult = 1.22;
+    }
+  }
+
+  const adjustedObjectiveUsd = Math.max(
+    0.001,
+    (estimatedSessionCostUsd + waitPenaltyUsd - cacheAffinityCreditUsd) *
+      reliabilityMult *
+      durationMult *
+      hostTierMult *
+      regionMult,
+  );
+  const pivotUsd = enableVideo ? 1.5 : 0.25;
+  const total = 1 / (1 + adjustedObjectiveUsd / pivotUsd);
+
   return {
-    total: baseScore + (cached ? 0.08 : 0),
+    total,
     effectiveDphUsd,
+    estimatedSessionCostUsd,
+    estimatedStartupS,
+    imagePullS,
+    modelDownloadS,
     cached,
+    inPreferredRegion,
   };
 };
 
 /** Builds a Vast.ai REST v0 `GpuProvider` using the provided Effect `HttpClient`. */
 export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (config: VastAiConfig) {
   const baseUrl = (config.baseUrl ?? "https://console.vast.ai/api/v0").replace(/\/+$/, "");
+  const expectedSessionHours = Math.max(
+    0.1,
+    config.expectedSessionHours ?? DEFAULT_EXPECTED_SESSION_HOURS,
+  );
+  const preferredRegionList = (config.preferredRegions ?? DEFAULT_EU_COUNTRY_CODES)
+    .map((code) => code.trim().toUpperCase())
+    .filter((code) => code.length === 2);
+  const preferredRegionSet = new Set(preferredRegionList);
+
   const baseClient = yield* HttpClient.HttpClient;
   const client = baseClient.pipe(
     HttpClient.mapRequest((req) =>
@@ -225,8 +377,11 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
   const provision: GpuProvider["provision"] = Effect.fn("VastAiProvider.provision")(function* (
     request: ProvisionRequest,
   ) {
+    const enableVideo = request.hardware.enableVideo;
+    const minDurationS = Math.max(3600, Math.round(expectedSessionHours * 3600));
+
     const baseSearchQuery: Record<string, unknown> = {
-      limit: 64,
+      limit: 256,
       type: "on-demand",
       order: [["dph_total", "asc"]],
       rentable: { eq: true },
@@ -237,7 +392,7 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
       direct_port_count: { gte: 1 },
       disk_space: { gte: request.hardware.diskGb },
       reliability: { gte: 0.95 },
-      duration: { gte: 3600 },
+      duration: { gte: minDurationS },
       verified: { eq: true },
     };
     const minComputeCap = config.minComputeCap ?? request.hardware.minComputeCap;
@@ -251,35 +406,52 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
       baseSearchQuery["dph_total"] = { lte: config.maxPricePerHrUsd };
     }
 
-    const minInetDownMbps = config.minInetDownMbps ?? (request.hardware.enableVideo ? 1000 : 300);
-    const defaultFloorDown = request.hardware.enableVideo ? 500 : 100;
+    const minInetDownMbps = config.minInetDownMbps ?? (enableVideo ? 2000 : 1000);
+    const defaultFloorDown = enableVideo ? 500 : 200;
     const floorInetDownMbps = minInetDownMbps > 0 ? Math.min(minInetDownMbps, defaultFloorDown) : 0;
-    const minInetUpMbps = config.minInetUpMbps ?? (request.hardware.enableVideo ? 300 : 100);
-    const defaultFloorUp = request.hardware.enableVideo ? 100 : 50;
+
+    const minInetUpMbps = config.minInetUpMbps ?? (enableVideo ? 150 : 50);
+    const defaultFloorUp = enableVideo ? 100 : 25;
     const floorInetUpMbps = minInetUpMbps > 0 ? Math.min(minInetUpMbps, defaultFloorUp) : 0;
+
+    const minDiskBwMBps = config.minDiskBwMBps ?? (enableVideo ? 1500 : 1000);
+    const defaultFloorDiskBw = enableVideo ? 500 : 400;
+    const floorDiskBwMBps = minDiskBwMBps > 0 ? Math.min(minDiskBwMBps, defaultFloorDiskBw) : 0;
+
+    const maxInetDownCostPerGb = config.maxInetDownCostPerGb ?? (enableVideo ? 0.005 : 0.01);
+
     if (floorInetDownMbps > 0) baseSearchQuery["inet_down"] = { gte: floorInetDownMbps };
     if (floorInetUpMbps > 0) baseSearchQuery["inet_up"] = { gte: floorInetUpMbps };
+    if (floorDiskBwMBps > 0) baseSearchQuery["disk_bw"] = { gte: floorDiskBwMBps };
 
     const strictQuery: Record<string, unknown> = { ...baseSearchQuery };
     const relaxedBwQuery: Record<string, unknown> = { ...baseSearchQuery };
-    const minPcieBwGbps = config.minPcieBwGbps ?? (request.hardware.enableVideo ? 12 : undefined);
-    const minCpuRamGb = config.minCpuRamGb ?? (request.hardware.enableVideo ? 48 : 16);
+    const minPcieBwGbps = config.minPcieBwGbps ?? (enableVideo ? 16 : undefined);
+    const minCpuRamGb = config.minCpuRamGb ?? (enableVideo ? 48 : 16);
     const maxVramGb = request.hardware.maxVramGb;
 
-    let hasBwFilters = false;
+    let hasStrictIoFilters = false;
     let hasCpuRamFilter = false;
     let hasMaxVramFilter = false;
     if (minInetDownMbps > floorInetDownMbps) {
       strictQuery["inet_down"] = { gte: minInetDownMbps };
-      hasBwFilters = true;
+      hasStrictIoFilters = true;
     }
     if (minInetUpMbps > floorInetUpMbps) {
       strictQuery["inet_up"] = { gte: minInetUpMbps };
-      hasBwFilters = true;
+      hasStrictIoFilters = true;
+    }
+    if (minDiskBwMBps > floorDiskBwMBps) {
+      strictQuery["disk_bw"] = { gte: minDiskBwMBps };
+      hasStrictIoFilters = true;
+    }
+    if (maxInetDownCostPerGb !== undefined && maxInetDownCostPerGb >= 0) {
+      strictQuery["inet_down_cost"] = { lte: maxInetDownCostPerGb };
+      hasStrictIoFilters = true;
     }
     if (minPcieBwGbps !== undefined && minPcieBwGbps > 0) {
       strictQuery["pcie_bw"] = { gte: minPcieBwGbps };
-      hasBwFilters = true;
+      hasStrictIoFilters = true;
     }
     if (minCpuRamGb > 0) {
       strictQuery["cpu_ram"] = { gte: minCpuRamGb * 1024 };
@@ -296,9 +468,32 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
       hasMaxVramFilter = true;
     }
 
-    const searchTiers: Array<Record<string, unknown>> = [strictQuery];
-    if (hasBwFilters && (hasCpuRamFilter || hasMaxVramFilter)) searchTiers.push(relaxedBwQuery);
-    if (hasBwFilters || hasCpuRamFilter || hasMaxVramFilter) searchTiers.push(baseSearchQuery);
+    // Build deduplicated search tiers: preferred EU region (strict -> relaxed I/O) first,
+    // then global fallback (strict -> relaxed I/O -> base floors).
+    const searchTiers: Array<Record<string, unknown>> = [];
+    const seenTierKeys = new Set<string>();
+    const addTier = (query: Record<string, unknown>): void => {
+      const key = JSON.stringify(query);
+      if (!seenTierKeys.has(key)) {
+        seenTierKeys.add(key);
+        searchTiers.push(query);
+      }
+    };
+
+    if (preferredRegionList.length > 0) {
+      const regionFilter = { in: preferredRegionList };
+      addTier({ ...strictQuery, geolocation: regionFilter });
+      if (hasStrictIoFilters) {
+        addTier({ ...relaxedBwQuery, geolocation: regionFilter });
+      }
+    }
+    addTier(strictQuery);
+    if (hasStrictIoFilters && (hasCpuRamFilter || hasMaxVramFilter)) {
+      addTier(relaxedBwQuery);
+    }
+    if (hasStrictIoFilters || hasCpuRamFilter || hasMaxVramFilter) {
+      addTier(baseSearchQuery);
+    }
 
     const searchBundles = Effect.fn("VastAiProvider.searchBundles")(function* (
       query: Record<string, unknown>,
@@ -356,7 +551,14 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
             !triedOfferIds.has(offer.id) &&
             (offer.machine_id == null || !failedMachineIds.has(offer.machine_id)),
         )
-        .map((offer) => ({ offer, score: scoreVastOffer(offer, request, { cachedMachineIds }) }))
+        .map((offer) => ({
+          offer,
+          score: scoreVastOffer(offer, request, {
+            cachedMachineIds,
+            expectedSessionHours,
+            preferredRegions: preferredRegionSet,
+          }),
+        }))
         .sort((a, b) => {
           if (Math.abs(b.score.total - a.score.total) > 1e-6) {
             return b.score.total - a.score.total;
@@ -372,11 +574,7 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
         triedOfferIds.add(offer.id);
 
         const offerEnv = { ...envMap };
-        if (
-          request.hardware.enableVideo &&
-          config.resolveCacheUrl &&
-          !offerEnv["ENGINE_VIDEO_COMPILE_CACHE_URL"]
-        ) {
+        if (enableVideo && config.resolveCacheUrl && !offerEnv["ENGINE_VIDEO_COMPILE_CACHE_URL"]) {
           const gpuSlug = normalizeGpuCacheSlug(offer.gpu_name ?? "unknown");
           const compileRes = yield* config.resolveCacheUrl(
             `engine-cache/compile/${gpuSlug}.tar.zst`,
@@ -421,7 +619,7 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
         }
 
         yield* Effect.logDebug(
-          `Selected Vast.ai offer ${offer.id} (${offer.gpu_name ?? "unknown"}, machine=${offer.machine_id ?? "unknown"}, cached=${score.cached}, $${score.effectiveDphUsd.toFixed(3)}/hr eff, score=${score.total.toFixed(3)})`,
+          `Selected Vast.ai offer ${offer.id} (${offer.gpu_name ?? "unknown"}, geo=${offer.geolocation ?? "unknown"}, machine=${offer.machine_id ?? "unknown"}, cached=${score.cached}, estStartup=${Math.round(score.estimatedStartupS)}s [pull=${Math.round(score.imagePullS)}s, model=${Math.round(score.modelDownloadS)}s], est${expectedSessionHours}h=$${score.estimatedSessionCostUsd.toFixed(3)}, score=${score.total.toFixed(3)})`,
         );
 
         return {

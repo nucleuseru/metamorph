@@ -16,8 +16,9 @@ describe("Hardware sizing and engine env generation", () => {
     assert.equal(voiceStd.enableVoice, true);
     assert.equal(voiceStd.enableVideo, false);
     assert.equal(voiceStd.gpuName, undefined);
-    assert.equal(voiceStd.minVramGb, 8);
+    assert.equal(voiceStd.minVramGb, 4);
     assert.equal(voiceStd.maxVramGb, 24);
+    assert.equal(voiceStd.minComputeCap, 800);
 
     const videoStd = resolveHardwareProfile({
       modalities: ["video"],
@@ -29,6 +30,7 @@ describe("Hardware sizing and engine env generation", () => {
     assert.equal(videoStd.gpuName, "RTX 5090");
     assert.equal(videoStd.minVramGb, 32);
     assert.equal(videoStd.maxVramGb, undefined);
+    assert.equal(videoStd.diskGb, 70);
     assert.equal(videoStd.enableVoice, false);
     assert.equal(videoStd.enableVideo, true);
     assert.ok(videoStd.minVramGb > voiceStd.minVramGb);

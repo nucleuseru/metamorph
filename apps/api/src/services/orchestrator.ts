@@ -27,6 +27,18 @@ const cleanOption = (opt: Option.Option<string>): string | undefined => {
   return trimmed === "" ? undefined : trimmed;
 };
 
+const parseRegionList = (opt: Option.Option<string>): ReadonlyArray<string> | undefined => {
+  const raw = cleanOption(opt);
+  if (raw === undefined) return undefined;
+  const lower = raw.toLowerCase();
+  if (lower === "none" || lower === "all" || lower === "*") return [];
+  const parsed = raw
+    .split(",")
+    .map((s) => s.trim().toUpperCase())
+    .filter((s) => s.length === 2);
+  return parsed.length > 0 ? parsed : undefined;
+};
+
 /** Builds the ordered `ProviderRegistry` from environment configuration. */
 const AppProviderRegistryLayer = Layer.effect(
   ProviderRegistry,
@@ -65,9 +77,17 @@ const AppProviderRegistryLayer = Layer.effect(
     const vastMaxPriceOpt = yield* Config.option(Config.Number("VASTAI_MAX_PRICE_PER_HR"));
     const vastMinInetDownOpt = yield* Config.option(Config.Number("VASTAI_MIN_INET_DOWN_MBPS"));
     const vastMinInetUpOpt = yield* Config.option(Config.Number("VASTAI_MIN_INET_UP_MBPS"));
+    const vastMinDiskBwOpt = yield* Config.option(Config.Number("VASTAI_MIN_DISK_BW_MBPS"));
+    const vastMaxInetDownCostOpt = yield* Config.option(
+      Config.Number("VASTAI_MAX_INET_DOWN_COST_PER_GB"),
+    );
     const vastMinPcieBwOpt = yield* Config.option(Config.Number("VASTAI_MIN_PCIE_BW_GBPS"));
     const vastMinCpuRamOpt = yield* Config.option(Config.Number("VASTAI_MIN_CPU_RAM_GB"));
     const vastMinComputeCapOpt = yield* Config.option(Config.Number("VASTAI_MIN_COMPUTE_CAP"));
+    const vastExpectedSessionHoursOpt = yield* Config.option(
+      Config.Number("VASTAI_EXPECTED_SESSION_HOURS"),
+    );
+    const vastPreferredRegionsOpt = yield* Config.option(Config.String("VASTAI_PREFERRED_REGIONS"));
 
     const localUvBinOpt = yield* Config.option(Config.String("LOCAL_ENGINE_UV_BIN"));
     const localCwdOpt = yield* Config.option(Config.String("LOCAL_ENGINE_CWD"));
@@ -97,9 +117,13 @@ const AppProviderRegistryLayer = Layer.effect(
             maxPricePerHrUsd: Option.getOrUndefined(vastMaxPriceOpt),
             minInetDownMbps: Option.getOrUndefined(vastMinInetDownOpt),
             minInetUpMbps: Option.getOrUndefined(vastMinInetUpOpt),
+            minDiskBwMBps: Option.getOrUndefined(vastMinDiskBwOpt),
+            maxInetDownCostPerGb: Option.getOrUndefined(vastMaxInetDownCostOpt),
             minPcieBwGbps: Option.getOrUndefined(vastMinPcieBwOpt),
             minCpuRamGb: Option.getOrUndefined(vastMinCpuRamOpt),
             minComputeCap: Option.getOrUndefined(vastMinComputeCapOpt),
+            expectedSessionHours: Option.getOrUndefined(vastExpectedSessionHoursOpt),
+            preferredRegions: parseRegionList(vastPreferredRegionsOpt),
             resolveCacheUrl,
           });
           providers.push(provider);
