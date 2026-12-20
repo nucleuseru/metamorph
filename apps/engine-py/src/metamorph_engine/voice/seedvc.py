@@ -991,7 +991,11 @@ class SeedVCVoicePipeline(VoicePipeline):
                 torchaudio_mod=torchaudio,
                 torch_f=torch_f,
                 input_sr=sr,
-                enable_cuda_graph=(device.type == "cuda"),
+                # LavaSR's enhance() is not CUDA-graph safe. A failed capture aborts in
+                # capture_end() before the RNG epilogue runs, which leaves the default CUDA
+                # generator stuck in "capturing" mode. After that, every later normal_()/randn
+                # call (CFM noise, HiFT SineGen) fails. Keep LavaSR eager.
+                enable_cuda_graph=False,
             )
 
         self._loaded = _LoadedSeedVC(
