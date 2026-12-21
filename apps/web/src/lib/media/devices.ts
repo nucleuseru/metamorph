@@ -148,9 +148,18 @@ export class LiveOutputRecorder {
 
     const combined = new MediaStream(tracks);
     const candidates = this.isVideo
-      ? ["video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm"]
-      : ["audio/webm;codecs=opus", "audio/webm"];
-    const mimeType = candidates.find((t) => MediaRecorder.isTypeSupported(t));
+      ? [
+          "video/webm;codecs=vp9,opus",
+          "video/webm;codecs=vp8,opus",
+          "video/webm",
+          "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+          "video/mp4",
+        ]
+      : ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"];
+    const mimeType =
+      typeof MediaRecorder !== "undefined" && typeof MediaRecorder.isTypeSupported === "function"
+        ? candidates.find((t) => MediaRecorder.isTypeSupported(t))
+        : undefined;
 
     this.chunks = [];
     const recorderOptions: MediaRecorderOptions = {
@@ -189,9 +198,10 @@ export class LiveOutputRecorder {
 
     this.cleanup();
     const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const ext = blob.type.toLowerCase().includes("mp4") ? "mp4" : "webm";
     return {
       blob,
-      filename: `metamorph-session-${timestamp}.webm`,
+      filename: `metamorph-session-${timestamp}.${ext}`,
     };
   }
 
@@ -210,4 +220,45 @@ export class LiveOutputRecorder {
     this.recorder = null;
     this.chunks = [];
   }
+}
+
+export function downloadBlob(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
+/**
+ * Uses the native Web Share sheet when file sharing is supported (e.g. mobile
+ * Safari/Chrome to save directly to Camera Roll or share), falling back to a
+ * standard browser download.
+ */
+export async function shareOrDownloadMedia(
+  blob: Blob,
+  filename: string,
+  title = "Metamorph capture",
+): Promise<"shared" | "downloaded" | "cancelled"> {
+  if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
+    try {
+      const file = new File([blob], filename, {
+        type: blob.type || "application/octet-stream",
+      });
+      if (typeof navigator.canShare !== "function" || navigator.canShare({ files: [file] })) {
+        await navigator.share({ title, files: [file] });
+        return "shared";
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return "cancelled";
+      }
+      // Fall through to direct download when native share is unavailable or rejected
+    }
+  }
+  downloadBlob(blob, filename);
+  return "downloaded";
 }

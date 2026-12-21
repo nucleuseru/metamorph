@@ -102,3 +102,70 @@
     @apply bg-background text-foreground;
   }
 }
+
+/* Mobile camera studio carousel and native modal sheet utilities */
+.no-scrollbar {
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.mobile-lens-track {
+  scroll-snap-type: x mandatory;
+  overscroll-behavior-x: contain;
+  touch-action: manipulation;
+  padding-inline: calc(50% - 30px);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .mobile-lens-track,
+  .mobile-preset-track {
+    scroll-behavior: smooth;
+  }
+}
+
+.mobile-preset-track {
+  overscroll-behavior-x: contain;
+  touch-action: manipulation;
+}
+
+dialog.mobile-studio-dialog {
+  padding: 0;
+  border: none;
+  background: transparent;
+  width: min(420px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  margin: auto;
+  color: var(--foreground);
+}
+
+dialog.mobile-studio-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+dialog.mobile-studio-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.mobile-studio-dialog::backdrop {
+  background: rgba(5, 6, 8, 0.72);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+@keyframes mobile-shutter-flash {
+  0% {
+    opacity: 0.85;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.animate-shutter-flash {
+  animation: mobile-shutter-flash 260ms ease-out forwards;
+}
