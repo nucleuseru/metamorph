@@ -538,6 +538,12 @@ export function StudioView() {
     }
   }, [activeSessionId, activeSession?.status, connectEngine]);
 
+  // Keep the remote <video> element attached even if it mounts after connect() (e.g. mode sync on reconnect)
+  // or becomes visible when streamPhase transitions to "streaming".
+  useEffect(() => {
+    engineClientRef.current?.setRemoteVideoElement(hasVideo ? remoteVideoRef.current : null);
+  }, [hasVideo, streamPhase, activeSessionId]);
+
   async function handleStartSession() {
     if (!canGoLive) return;
     setErrorBanner(null);

@@ -697,4 +697,105 @@ describe("RealtimeSessionClient (native WebRTC + DataChannel)", () => {
 
     client.stop();
   });
+
+  test("uses a dedicated video-only stream on <video> and attaches late-mounted elements via setRemoteVideoElement", async () => {
+    const peers: FakePeerConnection[] = [];
+
+    const makeVideoEl = () => {
+      let playCalls = 0;
+      const el = {
+        muted: false,
+        srcObject: null as FakeMediaStream | null,
+        play: async () => {
+          playCalls += 1;
+        },
+        getPlayCalls: () => playCalls,
+      };
+      return el;
+    };
+
+    const fakeAudioEl = {
+      autoplay: false,
+      muted: false,
+      srcObject: null as FakeMediaStream | null,
+      play: async () => {},
+    };
+
+    const client = new RealtimeSessionClient(
+      makeSession(["voice", "video"]),
+      {},
+      {
+        createPeerConnection: (cfg) => {
+          const pc = new FakePeerConnection(cfg);
+          peers.push(pc);
+          return pc as unknown as RTCPeerConnection;
+        },
+        createMediaStream: (tracks) =>
+          new FakeMediaStream((tracks as unknown as FakeTrack[]) ?? []) as unknown as MediaStream,
+        getUserMedia: async (constraints) =>
+          new FakeMediaStream([
+            new FakeTrack(constraints.video ? "video" : "audio", "local-1"),
+          ]) as unknown as MediaStream,
+        createAudioElement: () => fakeAudioEl as unknown as HTMLAudioElement,
+        createAudioContext: () => null,
+        sendOffer: async () => ({
+          peer_id: "peer-late",
+          sdp: "v=0\r\n",
+          type: "answer",
+          voice_active: true,
+          video_active: true,
+          video_config: null,
+          audio_config: null,
+          assets: {
+            has_prompt: true,
+            has_ref_image: true,
+            has_ref_audio: true,
+            voice_ready: true,
+            video_ready: true,
+          },
+        }),
+        sendIce: async () => ({ ok: true }),
+        closePeer: async () => ({ ok: true }),
+      },
+    );
+
+    // Connect BEFORE any remote <video> element exists (e.g. reconnecting from voice mode)
+    await client.connect({ remoteVideoEl: null, monitorMuted: true });
+    const pc = peers[0]!;
+    pc.emitRemoteTrack("video", "rem-video-late");
+    pc.emitRemoteTrack("audio", "rem-audio-late");
+
+    // Mount the first <video> element after tracks have already arrived
+    const videoEl1 = makeVideoEl();
+    client.setRemoteVideoElement(videoEl1 as unknown as HTMLVideoElement);
+    assert.ok(videoEl1.srcObject);
+    assert.equal(videoEl1.muted, true);
+    assert.equal(videoEl1.getPlayCalls(), 1);
+    assert.equal(videoEl1.srcObject.getTracks().length, 1);
+    assert.equal(videoEl1.srcObject.getVideoTracks()[0]?.id, "rem-video-late");
+    assert.equal(videoEl1.srcObject.getAudioTracks().length, 0);
+
+    // Combined output stream still holds both tracks for recording/export
+    assert.equal(client.getOutputStream()?.getTracks().length, 2);
+
+    // Subsequent audio track updates must not mutate the video element's stream
+    pc.emitRemoteTrack("audio", "rem-audio-2");
+    assert.equal(videoEl1.srcObject.getTracks().length, 1);
+    assert.equal(videoEl1.srcObject.getAudioTracks().length, 0);
+
+    // Re-mounting onto a new <video> element detaches the previous element and attaches the new one
+    const videoEl2 = makeVideoEl();
+    client.setRemoteVideoElement(videoEl2 as unknown as HTMLVideoElement);
+    assert.equal(videoEl1.srcObject, null);
+    assert.ok(videoEl2.srcObject);
+    assert.equal(videoEl2.srcObject.getVideoTracks()[0]?.id, "rem-video-late");
+    assert.equal(videoEl2.getPlayCalls(), 1);
+
+    // Stopping clears remoteVideoStream so future element attachments do not bind stale streams
+    client.stop();
+    assert.equal(videoEl2.srcObject, null);
+    const videoEl3 = makeVideoEl();
+    client.setRemoteVideoElement(videoEl3 as unknown as HTMLVideoElement);
+    assert.equal(videoEl3.srcObject, null);
+  });
 });
