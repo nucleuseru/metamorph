@@ -110,6 +110,7 @@ def test_joyai_runtime_hooks_and_patch_assets_present(monkeypatch: pytest.Monkey
         "_patch_dit_hot_loops",
         "_patch_graph_runner",
         "_patch_pipeline_latent_stats",
+        "_patch_vae_rng_guard",
         "_patch_load_dit",
         "_patch_streaming_session",
     ):
@@ -130,6 +131,7 @@ def test_joyai_runtime_hooks_and_patch_assets_present(monkeypatch: pytest.Monkey
         "_patch_dit_hot_loops",
         "_patch_graph_runner",
         "_patch_pipeline_latent_stats",
+        "_patch_vae_rng_guard",
         "_patch_load_dit",
         "_patch_streaming_session",
     ]

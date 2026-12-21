@@ -11,6 +11,12 @@ from collections import OrderedDict
 from collections.abc import Callable, Generator
 from typing import Any
 
+from metamorph_engine.cuda_guard import (
+    cuda_graph_capture_guard,
+    cuda_rng_guard,
+    no_inference_mode,
+)
+
 logger = logging.getLogger("metamorph_engine.voice.accel")
 
 
@@ -162,16 +168,17 @@ def patch_hift_generator(
                 theta_mat = (2.0 * math.pi) * torch_mod.remainder(
                     torch_mod.cumsum(f_mat, dim=-1), 1.0
                 )
-                phase_vec = torch_mod.empty(
-                    (f0_f.size(0), harmonic_num + 1, 1),
-                    device=f0_f.device,
-                    dtype=torch_mod.float32,
-                ).uniform_(-math.pi, math.pi)
-                phase_vec[:, 0, :] = 0.0
-                sine_waves = sine_amp * torch_mod.sin(theta_mat + phase_vec)
-                uv = (f0_f > voiced_threshold).to(torch_mod.float32)
-                noise_amp = uv * noise_std + (1.0 - uv) * (sine_amp / 3.0)
-                noise = noise_amp * torch_mod.randn_like(sine_waves)
+                with cuda_rng_guard():
+                    phase_vec = torch_mod.empty(
+                        (f0_f.size(0), harmonic_num + 1, 1),
+                        device=f0_f.device,
+                        dtype=torch_mod.float32,
+                    ).uniform_(-math.pi, math.pi)
+                    phase_vec[:, 0, :] = 0.0
+                    sine_waves = sine_amp * torch_mod.sin(theta_mat + phase_vec)
+                    uv = (f0_f > voiced_threshold).to(torch_mod.float32)
+                    noise_amp = uv * noise_std + (1.0 - uv) * (sine_amp / 3.0)
+                    noise = noise_amp * torch_mod.randn_like(sine_waves)
                 return sine_waves * uv + noise, uv, noise
 
         sin_gen.forward = _gpu_sinegen_forward
@@ -761,7 +768,7 @@ class _BaseCudaGraphCache:
             else contextlib.nullcontext()
         )
         try:
-            with stream_ctx:
+            with cuda_graph_capture_guard(), no_inference_mode(torch_mod), stream_ctx:
                 if (
                     capture_stream is not None
                     and caller_stream is not None
@@ -774,11 +781,14 @@ class _BaseCudaGraphCache:
                 torch_mod.cuda.synchronize(self._device)
                 graph = torch_mod.cuda.CUDAGraph()
                 out: Any
-                graph_ctx = (
-                    torch_mod.cuda.graph(graph, stream=capture_stream)
-                    if capture_stream is not None
-                    else torch_mod.cuda.graph(graph)
-                )
+                graph_kwargs: dict[str, Any] = {"capture_error_mode": "thread_local"}
+                if capture_stream is not None:
+                    graph_kwargs["stream"] = capture_stream
+                try:
+                    graph_ctx = torch_mod.cuda.graph(graph, **graph_kwargs)
+                except TypeError:
+                    graph_kwargs.pop("capture_error_mode", None)
+                    graph_ctx = torch_mod.cuda.graph(graph, **graph_kwargs)
                 with graph_ctx:
                     out = fn()
                 torch_mod.cuda.synchronize(self._device)
@@ -813,7 +823,7 @@ class XlsrGraphCache(_BaseCudaGraphCache):
 
         entry = self._entries.get(key)
         if entry is None:
-            with self._replay_stream_ctx(stream):
+            with no_inference_mode(self._torch), self._replay_stream_ctx(stream):
                 in_wav = self._torch.empty_like(waves_16k)
                 in_wav.copy_(waves_16k)
             captured = self._capture_with_stream(
@@ -870,7 +880,8 @@ class CfmGraphCache(_BaseCudaGraphCache):
         with torch_mod.autocast(device_type=self._device.type, dtype=self._dtype):
             if getattr(cfm, "_metamorph_patched_cfm", False) and hasattr(cfm, "solve_euler"):
                 bsz, total_t = cat_cond.size(0), cat_cond.size(1)
-                z = torch_mod.randn([bsz, cfm.in_channels, total_t], device=cat_cond.device)
+                with cuda_rng_guard():
+                    z = torch_mod.randn([bsz, cfm.in_channels, total_t], device=cat_cond.device)
                 t_span = torch_mod.linspace(0, 1, diffusion_steps + 1, device=cat_cond.device)
                 vc_target = solve_euler_fast(
                     cfm,
@@ -885,15 +896,16 @@ class CfmGraphCache(_BaseCudaGraphCache):
                 )
             else:
                 x_lens = torch_mod.LongTensor([cat_cond.size(1)]).to(mel2.device)
-                vc_target = cfm.inference(
-                    cat_cond,
-                    x_lens,
-                    mel2,
-                    style2,
-                    None,
-                    n_timesteps=diffusion_steps,
-                    inference_cfg_rate=cfg_rate,
-                )
+                with cuda_rng_guard():
+                    vc_target = cfm.inference(
+                        cat_cond,
+                        x_lens,
+                        mel2,
+                        style2,
+                        None,
+                        n_timesteps=diffusion_steps,
+                        inference_cfg_rate=cfg_rate,
+                    )
             return vc_target[:, :, mel2.size(-1) :]
 
     def run(
@@ -946,7 +958,7 @@ class CfmGraphCache(_BaseCudaGraphCache):
             torch_mod = self._torch
             prompt_len = int(mel2.size(-1))
             total_t = int(cat_cond.size(1))
-            with self._replay_stream_ctx(stream):
+            with no_inference_mode(torch_mod), self._replay_stream_ctx(stream):
                 in_mu = torch_mod.empty_like(cat_cond)
                 in_prompt = torch_mod.empty_like(mel2)
                 in_style = torch_mod.empty_like(style2)
@@ -956,7 +968,8 @@ class CfmGraphCache(_BaseCudaGraphCache):
                 in_mu.copy_(cat_cond)
                 in_prompt.copy_(mel2)
                 in_style.copy_(style2)
-                in_noise.normal_()
+                with cuda_rng_guard():
+                    in_noise.normal_()
 
             def _run_step_graph() -> Any:
                 with torch_mod.autocast(device_type="cuda", dtype=self._dtype):
@@ -993,7 +1006,8 @@ class CfmGraphCache(_BaseCudaGraphCache):
             in_mu.copy_(cat_cond)
             in_prompt.copy_(mel2)
             in_style.copy_(style2)
-            in_noise.normal_()
+            with cuda_rng_guard():
+                in_noise.normal_()
             graph.replay()
             return out_full[:, :, prompt_len:].clone()
 
@@ -1016,15 +1030,17 @@ class HiftGraphCache(_BaseCudaGraphCache):
     def run(self, mel_fp32: Any, *, stream: Any = None) -> Any:
         is_patched_hift = bool(getattr(self._vocoder_fn, "_metamorph_patched_hift", False))
         if not is_patched_hift or not self._cuda_graph_supported():
-            return self._vocoder_fn(mel_fp32).squeeze()
+            with cuda_rng_guard():
+                return self._vocoder_fn(mel_fp32).squeeze()
 
         key = (int(mel_fp32.shape[0]), int(mel_fp32.shape[1]), int(mel_fp32.shape[2]))
         if key in self._failed_keys:
-            return self._vocoder_fn(mel_fp32).squeeze()
+            with cuda_rng_guard():
+                return self._vocoder_fn(mel_fp32).squeeze()
 
         entry = self._entries.get(key)
         if entry is None:
-            with self._replay_stream_ctx(stream):
+            with no_inference_mode(self._torch), self._replay_stream_ctx(stream):
                 in_mel = self._torch.empty_like(mel_fp32)
                 in_mel.copy_(mel_fp32)
             captured = self._capture_with_stream(
@@ -1033,7 +1049,8 @@ class HiftGraphCache(_BaseCudaGraphCache):
                 functools.partial(self._vocoder_fn, in_mel),
             )
             if captured is None:
-                return self._vocoder_fn(mel_fp32).squeeze()
+                with cuda_rng_guard():
+                    return self._vocoder_fn(mel_fp32).squeeze()
             graph, out_wave = captured
             entry = (graph, in_mel, out_wave)
             self._store_entry(key, entry)
@@ -1044,7 +1061,8 @@ class HiftGraphCache(_BaseCudaGraphCache):
         graph, in_mel, out_wave = entry
         with self._replay_stream_ctx(stream):
             in_mel.copy_(mel_fp32)
-            graph.replay()
+            with cuda_rng_guard():
+                graph.replay()
             return out_wave.clone().squeeze()
 
 
@@ -1073,7 +1091,7 @@ class LavaSRGraphCache(_BaseCudaGraphCache):
 
         entry = self._entries.get(key)
         if entry is None:
-            with self._replay_stream_ctx(stream):
+            with no_inference_mode(self._torch), self._replay_stream_ctx(stream):
                 in_wav = self._torch.empty_like(wav_16k)
                 in_wav.copy_(wav_16k)
             captured = self._capture_with_stream(
