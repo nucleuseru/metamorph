@@ -81,6 +81,7 @@ export interface ProvisionRequest {
   readonly quality: QualityTier;
   readonly hardware: HardwareSpec;
   readonly env: Readonly<Record<string, string>>;
+  readonly preferredRegions?: ReadonlyArray<string> | undefined;
 }
 
 export interface ProvisionedInstance {

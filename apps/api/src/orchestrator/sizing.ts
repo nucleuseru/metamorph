@@ -35,13 +35,13 @@ export function resolveHardwareProfile(input: ResolveHardwareInput): HardwareSpe
 
   const isHigh = input.quality === "high";
   const isPortrait = input.orientation === "portrait";
-  const baseW = isHigh ? 1248 : 840;
-  const baseH = isHigh ? 720 : 480;
+  const baseW = isHigh ? 1248 : 768;
+  const baseH = isHigh ? 720 : 432;
   const videoWidth = isPortrait ? baseH : baseW;
   const videoHeight = isPortrait ? baseW : baseH;
   const videoOutputWidth = isPortrait ? 720 : 1280;
   const videoOutputHeight = isPortrait ? 1280 : 720;
-  const videoFps = 24;
+  const videoFps = 30;
 
   let minVramGb = 32;
   let maxVramGb: number | undefined;

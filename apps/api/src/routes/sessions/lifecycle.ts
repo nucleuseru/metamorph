@@ -11,6 +11,11 @@ import {
   ServiceUnavailable,
 } from "../../api/index.ts";
 import type { SessionsGroup } from "../../api/sessions.ts";
+import {
+  expandPreferredRegions,
+  getClientCountryFromRequest,
+  normalizeRegionList,
+} from "../../lib/geo.ts";
 import { CurrentSession } from "../../middleware/auth.ts";
 import {
   EngineOrchestrator,
@@ -37,6 +42,7 @@ export const makeSessionLifecycleHandlers = (
       .handle("create", ({ payload }) =>
         Effect.gen(function* () {
           const { user } = yield* CurrentSession;
+          const clientCountry = yield* getClientCountryFromRequest;
 
           if (
             (payload.providerOverride !== undefined || payload.gpuTypeOverride !== undefined) &&
@@ -86,6 +92,13 @@ export const makeSessionLifecycleHandlers = (
           const initialPrompt = hasVideo ? (payload.prompt ?? personaRecord?.prompt ?? null) : null;
 
           const quality = payload.quality ?? "standard";
+          const explicitRegions = normalizeRegionList(payload.preferredRegions);
+          const preferredRegions =
+            explicitRegions.length > 0
+              ? explicitRegions
+              : clientCountry
+                ? expandPreferredRegions(clientCountry)
+                : undefined;
 
           const record = yield* orchestrator
             .provisionSession({
@@ -101,6 +114,7 @@ export const makeSessionLifecycleHandlers = (
               refAudioAssetId,
               providerOverride: payload.providerOverride,
               gpuTypeOverride: payload.gpuTypeOverride,
+              ...(preferredRegions && preferredRegions.length > 0 ? { preferredRegions } : {}),
             })
             .pipe(
               Effect.catchTags({

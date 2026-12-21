@@ -4,6 +4,7 @@ import type { HttpApiBuilder } from "effect/http-api";
 
 import { BadRequest, Conflict } from "../../api/index.ts";
 import type { SessionsGroup } from "../../api/sessions.ts";
+import { getClientCountryFromRequest } from "../../lib/geo.ts";
 import { CurrentSession } from "../../middleware/auth.ts";
 import { EngineClient } from "../../orchestrator/index.ts";
 import { TurnService } from "../../services/turn.ts";
@@ -39,6 +40,7 @@ export const makeSessionWebRtcHandlers = <R>(
       .handle("webrtcOffer", ({ params, payload }) =>
         Effect.gen(function* () {
           const { user } = yield* CurrentSession;
+          const clientCountry = yield* getClientCountryFromRequest;
           const ready = yield* getControllableSession(params.id, user.id);
 
           if (!payload.sdp.trim()) {
@@ -51,7 +53,7 @@ export const makeSessionWebRtcHandlers = <R>(
 
           const [{ token }, engineIce] = yield* Effect.all([
             mintPeerToken(user.id, ready),
-            turnService.mintIceServers({ sessionId: ready.id, role: "engine" }),
+            turnService.mintIceServers({ sessionId: ready.id, role: "engine", clientCountry }),
           ]);
 
           return yield* engineClient
@@ -78,6 +80,7 @@ export const makeSessionWebRtcHandlers = <R>(
       .handle("webrtcIceRestart", ({ params, payload }) =>
         Effect.gen(function* () {
           const { user } = yield* CurrentSession;
+          const clientCountry = yield* getClientCountryFromRequest;
           const ready = yield* getControllableSession(params.id, user.id);
 
           if (!payload.sdp.trim()) {
@@ -86,7 +89,7 @@ export const makeSessionWebRtcHandlers = <R>(
 
           const [{ token }, engineIce] = yield* Effect.all([
             mintPeerToken(user.id, ready),
-            turnService.mintIceServers({ sessionId: ready.id, role: "engine" }),
+            turnService.mintIceServers({ sessionId: ready.id, role: "engine", clientCountry }),
           ]);
 
           return yield* engineClient
@@ -113,6 +116,7 @@ export const makeSessionWebRtcHandlers = <R>(
       .handle("webrtcIceServers", ({ params }) =>
         Effect.gen(function* () {
           const { user } = yield* CurrentSession;
+          const clientCountry = yield* getClientCountryFromRequest;
           const found = yield* getOwnedSession(params.id, user.id);
           if (TERMINAL_SESSION_STATUSES.has(found.status) || found.status === "stopping") {
             return yield* new Conflict({
@@ -122,6 +126,7 @@ export const makeSessionWebRtcHandlers = <R>(
           const minted = yield* turnService.mintIceServers({
             sessionId: found.id,
             role: "client",
+            clientCountry,
           });
           return {
             iceServers: [...minted.iceServers],

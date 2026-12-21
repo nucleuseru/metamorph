@@ -512,8 +512,20 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
       hasMaxVramFilter = true;
     }
 
-    // Build deduplicated search tiers: optional preferred-region tiers (when configured) first,
-    // then global search (strict -> relaxed I/O -> base floors).
+    // Build deduplicated search tiers: per-request or static preferred-region tiers first
+    // (when provided), then global search fallback (strict -> relaxed I/O -> base floors).
+    const requestPreferredRegionList = (request.preferredRegions ?? [])
+      .map((code) => code.trim().toUpperCase())
+      .filter((code) => /^[A-Z]{2}$/.test(code) && code !== "XX" && code !== "T1" && code !== "ZZ");
+    const effectivePreferredRegionList =
+      requestPreferredRegionList.length > 0
+        ? [...new Set(requestPreferredRegionList)]
+        : preferredRegionList;
+    const effectivePreferredRegionSet =
+      requestPreferredRegionList.length > 0
+        ? new Set(effectivePreferredRegionList)
+        : preferredRegionSet;
+
     const searchTiers: Array<Record<string, unknown>> = [];
     const seenTierKeys = new Set<string>();
     const addTier = (query: Record<string, unknown>): void => {
@@ -524,8 +536,8 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
       }
     };
 
-    if (preferredRegionList.length > 0) {
-      const regionFilter = { in: preferredRegionList };
+    if (effectivePreferredRegionList.length > 0) {
+      const regionFilter = { in: effectivePreferredRegionList };
       addTier({ ...strictQuery, geolocation: regionFilter });
       if (hasStrictIoFilters) {
         addTier({ ...relaxedBwQuery, geolocation: regionFilter });
@@ -624,7 +636,7 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
           score: scoreVastOffer(offer, request, {
             cachedMachineIds,
             expectedSessionHours,
-            preferredRegions: preferredRegionSet,
+            preferredRegions: effectivePreferredRegionSet,
             machineStats:
               offer.machine_id != null
                 ? telemetrySnapshot.byMachineId.get(String(offer.machine_id))

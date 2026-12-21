@@ -164,6 +164,7 @@ export interface CreateSessionInput {
   readonly audio?: AudioStartConfig;
   readonly providerOverride?: ProviderName;
   readonly gpuTypeOverride?: string;
+  readonly preferredRegions?: ReadonlyArray<string>;
 }
 
 export interface HotSwapConfigInput {

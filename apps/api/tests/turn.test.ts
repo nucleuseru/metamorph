@@ -112,4 +112,41 @@ describe("TurnService (RFC 8489 coturn HMAC-SHA1 credentials)", () => {
     assert.equal(res.iceServers.length, 2);
     assert.match(res.iceServers[1]?.username ?? "", /^\d+:sess-env:engine$/);
   });
+
+  test("selects nearest regional TURN host from COTURN_REGIONAL_HOSTS and falls back to COTURN_HOST", async () => {
+    const envLayer = TurnService.layer.pipe(
+      Layer.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({
+            COTURN_HOST: "turn-default.metamorph.example",
+            COTURN_REGIONAL_HOSTS:
+              "eu=turn-eu.metamorph.example,na=turn-us.metamorph.example,apac=turn-ap.metamorph.example",
+            COTURN_PORT: "3478",
+            COTURN_SECRET: "regional-secret",
+          }),
+        ),
+      ),
+    );
+
+    const [euIce, ngIce, usIce, sgIce, fallbackIce] = await Effect.runPromise(
+      Effect.gen(function* () {
+        const turn = yield* TurnService;
+        return [
+          yield* turn.mintIceServers({ sessionId: "s1", role: "client", clientCountry: "DE" }),
+          yield* turn.mintIceServers({ sessionId: "s2", role: "engine", clientCountry: "NG" }),
+          yield* turn.mintIceServers({ sessionId: "s3", role: "client", clientCountry: "US" }),
+          yield* turn.mintIceServers({ sessionId: "s4", role: "client", clientCountry: "JP" }),
+          yield* turn.mintIceServers({ sessionId: "s5", role: "client" }),
+        ] as const;
+      }).pipe(Effect.provide(envLayer)),
+    );
+
+    assert.ok(euIce.iceServers[1]?.urls.some((u) => u.includes("turn-eu.metamorph.example")));
+    assert.ok(ngIce.iceServers[1]?.urls.some((u) => u.includes("turn-eu.metamorph.example")));
+    assert.ok(usIce.iceServers[1]?.urls.some((u) => u.includes("turn-us.metamorph.example")));
+    assert.ok(sgIce.iceServers[1]?.urls.some((u) => u.includes("turn-ap.metamorph.example")));
+    assert.ok(
+      fallbackIce.iceServers[1]?.urls.some((u) => u.includes("turn-default.metamorph.example")),
+    );
+  });
 });
