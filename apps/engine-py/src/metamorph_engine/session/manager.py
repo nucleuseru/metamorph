@@ -253,6 +253,7 @@ class EngineSessionManager:
             output_sample_rate=self._default_voice_output_sr(),
             diffusion_steps=self._settings.voice_diffusion_steps,
             cfg_rate=self._settings.voice_cfg_rate,
+            block_time_s=self._settings.voice_block_time_s,
             vad_threshold=self._settings.voice_vad_threshold,
         )
         merged: dict[str, Any] = dict(self._staged_audio_updates)

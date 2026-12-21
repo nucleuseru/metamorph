@@ -10,6 +10,7 @@ import importlib.util
 import json
 import logging
 import os
+import queue
 import struct
 import threading
 import time
@@ -899,7 +900,20 @@ def _patch_graph_runner(torch_mod: Any) -> None:
         ts_vals = [float(t) for t in timesteps]
         dt_vals = [float(sigmas[i + 1] - sigmas[i]) for i in range(len(ts_vals))]
 
-        def run_full() -> Any:
+        class _CompositeCudaGraph:
+            """Backwards-compatible `full_graph` proxy replaying denoise then KV store/commit."""
+
+            __slots__ = ("_denoise", "_store_commit")
+
+            def __init__(self, denoise_graph: Any, store_commit_graph: Any) -> None:
+                self._denoise = denoise_graph
+                self._store_commit = store_commit_graph
+
+            def replay(self) -> None:
+                self._denoise.replay()
+                self._store_commit.replay()
+
+        def run_denoise_phase() -> Any:
             lat32 = self.in_noise.to(torch_mod.float32)
             tf._graph_kv_assembler = self._pool_assembler
             tf._graph_kv_writer = None
@@ -917,7 +931,11 @@ def _patch_graph_runner(torch_mod: Any) -> None:
                     lat32 = lat32 + pred.to(torch_mod.float32) * dt
             finally:
                 tf._metamorph_precomputed_txt = None
+                tf._graph_kv_assembler = None
             self.in_store_latent.copy_(lat32.to(self.dtype))
+            return lat32
+
+        def run_store_commit_phase() -> None:
             tf._graph_kv_assembler = None
             tf._graph_kv_writer = self._stage_writer
             try:
@@ -925,16 +943,28 @@ def _patch_graph_runner(torch_mod: Any) -> None:
             finally:
                 tf._graph_kv_writer = None
             run_commit()
-            return lat32
 
         try:
             with cuda_graph_capture_guard(), no_inference_mode(torch_mod):
-                run_full()
+                run_denoise_phase()
+                run_store_commit_phase()
                 torch_mod.cuda.synchronize(self.device)
-                g = torch_mod.cuda.CUDAGraph()
-                with torch_mod.cuda.graph(g, pool=mem_pool, capture_error_mode="thread_local"):
-                    self.out_latents = run_full()
-                self.full_graph = g
+
+                g_denoise = torch_mod.cuda.CUDAGraph()
+                with torch_mod.cuda.graph(
+                    g_denoise, pool=mem_pool, capture_error_mode="thread_local"
+                ):
+                    self.out_latents = run_denoise_phase()
+
+                g_store = torch_mod.cuda.CUDAGraph()
+                with torch_mod.cuda.graph(
+                    g_store, pool=mem_pool, capture_error_mode="thread_local"
+                ):
+                    run_store_commit_phase()
+
+                self.denoise_graph = g_denoise
+                self.store_commit_graph = g_store
+                self.full_graph = _CompositeCudaGraph(g_denoise, g_store)
                 torch_mod.cuda.synchronize(self.device)
         finally:
             tf._graph_kv_assembler = None
@@ -1088,6 +1118,87 @@ def _patch_streaming_session(
         runner.set_positions(chunk_idx)
         return runner
 
+    def _pack_h264_decoded(self: Any, decoded_pixels: Any) -> list[Any]:
+        post_device = self.postprocess_device
+        dev_type = getattr(torch_mod.device(post_device), "type", "cpu")
+        x = decoded_pixels.to(device=post_device)
+        upscaler = getattr(sess_cls, "_metamorph_upscaler", None)
+        if dev_type == "cuda":
+            upscaler_dtype = getattr(upscaler, "dtype", None) if upscaler is not None else None
+            if upscaler_dtype is not None:
+                target_dtype = upscaler_dtype
+            elif x.dtype in (torch_mod.float16, getattr(torch_mod, "bfloat16", torch_mod.float16)):
+                target_dtype = x.dtype
+            else:
+                target_dtype = torch_mod.float16
+            if x.dtype != target_dtype:
+                x = x.to(target_dtype)
+        elif x.dtype != torch_mod.float32:
+            x = x.to(torch_mod.float32)
+
+        rgb_01 = x[0].mul(0.5).add_(0.5).clamp_(0.0, 1.0).permute(1, 0, 2, 3)
+        if upscaler is not None:
+            rgb_01 = upscaler.upscale(rgb_01)
+        rgb_f = rgb_01.mul_(255.0).clamp_(0.0, 255.0)
+        t_frames, _, height, width = rgb_f.shape
+        rgb_calc = rgb_f if dev_type == "cuda" else rgb_f.float()
+        r, g, b = rgb_calc[:, 0], rgb_calc[:, 1], rgb_calc[:, 2]
+        y_plane = (
+            (0.256788 * r + 0.504129 * g + 0.097906 * b + 16.0)
+            .round()
+            .clamp(16, 235)
+            .to(torch_mod.uint8)
+        )
+        if dev_type == "cuda":
+            try:
+                rgb_half = f_mod.avg_pool2d(rgb_calc, kernel_size=2, stride=2)
+            except (TypeError, RuntimeError):
+                rgb_half = f_mod.avg_pool2d(rgb_calc.float(), kernel_size=2, stride=2)
+        else:
+            rgb_half = f_mod.avg_pool2d(rgb_calc.float(), kernel_size=2, stride=2)
+        r2, g2, b2 = rgb_half[:, 0], rgb_half[:, 1], rgb_half[:, 2]
+        u_plane = (
+            (-0.148223 * r2 - 0.290993 * g2 + 0.439216 * b2 + 128.0)
+            .round()
+            .clamp(16, 240)
+            .to(torch_mod.uint8)
+        )
+        v_plane = (
+            (0.439216 * r2 - 0.367788 * g2 - 0.071427 * b2 + 128.0)
+            .round()
+            .clamp(16, 240)
+            .to(torch_mod.uint8)
+        )
+
+        y_flat = y_plane.reshape(t_frames, height * width)
+        u_flat = u_plane.reshape(t_frames, (height // 2) * (width // 2))
+        v_flat = v_plane.reshape(t_frames, (height // 2) * (width // 2))
+        i420_gpu = torch_mod.cat([y_flat, u_flat, v_flat], dim=1).reshape(
+            t_frames, height + height // 2, width
+        )
+        i420_cpu: np.ndarray
+        if dev_type == "cuda":
+            pin_shape = tuple(i420_gpu.shape)
+            pin_cache = getattr(self, "_metamorph_egress_pinned", None)
+            if pin_cache is None:
+                pin_cache = {}
+                self._metamorph_egress_pinned = pin_cache
+            pinned = pin_cache.get(pin_shape)
+            if pinned is None:
+                with contextlib.suppress(RuntimeError, TypeError):
+                    pinned = torch_mod.empty(pin_shape, dtype=torch_mod.uint8, pin_memory=True)
+                    pin_cache[pin_shape] = pinned
+            if pinned is not None:
+                pinned.copy_(i420_gpu)
+                i420_cpu = pinned.numpy().copy()
+            else:
+                i420_cpu = i420_gpu.cpu().numpy()
+        else:
+            i420_cpu = i420_gpu.cpu().numpy()
+        return [
+            _CpuI420Chunk(planes=i420_cpu[t], width=width, height=height) for t in range(t_frames)
+        ]
+
     def _pack_decoded_pixels(
         self: Any,
         decoded_pixels: Any,
@@ -1099,6 +1210,9 @@ def _patch_streaming_session(
             torch_mod.no_grad() if hasattr(torch_mod, "no_grad") else contextlib.nullcontext()
         )
         with no_grad_ctx:
+            if not self.runtime.lossless_output and self.settings.output_codec == "h264":
+                return _pack_h264_decoded(self, decoded_pixels)
+
             post_device = self.postprocess_device
             dev_type = getattr(torch_mod.device(post_device), "type", "cpu")
             x = decoded_pixels.to(device=post_device)
@@ -1112,50 +1226,6 @@ def _patch_streaming_session(
                 rgb_f = x[0].mul(127.5).add_(127.5).clamp_(0.0, 255.0).permute(1, 0, 2, 3)
                 frames_hwc = rgb_f.round().to(torch_mod.uint8).permute(0, 2, 3, 1).contiguous()
                 return list(frames_hwc.cpu().numpy())
-
-            if self.settings.output_codec == "h264":
-                rgb_01 = x[0].mul(0.5).add_(0.5).clamp_(0.0, 1.0).permute(1, 0, 2, 3)
-                upscaler = getattr(sess_cls, "_metamorph_upscaler", None)
-                if upscaler is not None:
-                    rgb_01 = upscaler.upscale(rgb_01)
-                rgb_f = rgb_01.mul_(255.0).clamp_(0.0, 255.0)
-                t_frames, _, height, width = rgb_f.shape
-                rgb_calc = rgb_f if dev_type == "cuda" else rgb_f.float()
-                r, g, b = rgb_calc[:, 0], rgb_calc[:, 1], rgb_calc[:, 2]
-                y_plane = (
-                    (0.256788 * r + 0.504129 * g + 0.097906 * b + 16.0)
-                    .round()
-                    .clamp(16, 235)
-                    .to(torch_mod.uint8)
-                )
-                rgb_half = f_mod.avg_pool2d(rgb_calc.float(), kernel_size=2, stride=2)
-                r2, g2, b2 = rgb_half[:, 0], rgb_half[:, 1], rgb_half[:, 2]
-                u_plane = (
-                    (-0.148223 * r2 - 0.290993 * g2 + 0.439216 * b2 + 128.0)
-                    .round()
-                    .clamp(16, 240)
-                    .to(torch_mod.uint8)
-                )
-                v_plane = (
-                    (0.439216 * r2 - 0.367788 * g2 - 0.071427 * b2 + 128.0)
-                    .round()
-                    .clamp(16, 240)
-                    .to(torch_mod.uint8)
-                )
-
-                y_flat = y_plane.reshape(t_frames, height * width)
-                u_flat = u_plane.reshape(t_frames, (height // 2) * (width // 2))
-                v_flat = v_plane.reshape(t_frames, (height // 2) * (width // 2))
-                i420_cpu = (
-                    torch_mod.cat([y_flat, u_flat, v_flat], dim=1)
-                    .reshape(t_frames, height + height // 2, width)
-                    .cpu()
-                    .numpy()
-                )
-                return [
-                    _CpuI420Chunk(planes=i420_cpu[t], width=width, height=height)
-                    for t in range(t_frames)
-                ]
 
             rgb_f = x[0].mul(127.5).add_(127.5).clamp_(0.0, 255.0).permute(1, 0, 2, 3)
             quality = max(1, min(100, int(self.runtime.output_quality)))
@@ -1197,6 +1267,444 @@ def _patch_streaming_session(
                     time.perf_counter() - started
                 )
             return jpegs
+
+    def _get_critical_event(self: Any, job: Any) -> threading.Event:
+        events = getattr(self, "_metamorph_critical_events", None)
+        if events is None:
+            events = {}
+            self._metamorph_critical_events = events
+        key = id(job)
+        ev = events.get(key)
+        if ev is None:
+            ev = threading.Event()
+            events[key] = ev
+            while len(events) > 64:
+                oldest_key = next(iter(events))
+                if oldest_key == key:
+                    break
+                old_ev = events.pop(oldest_key, None)
+                if old_ev is not None:
+                    old_ev.set()
+        return ev
+
+    def _release_critical_event(self: Any, job: Any) -> None:
+        events = getattr(self, "_metamorph_critical_events", None)
+        if events is None:
+            return
+        ev = events.get(id(job))
+        if ev is not None:
+            ev.set()
+
+    def _cleanup_critical_event(self: Any, job: Any) -> None:
+        _release_critical_event(self, job)
+
+    orig_denoise_chunk_graph = getattr(sess_cls, "_denoise_chunk_graph", None)
+    orig_request_stop = getattr(sess_cls, "request_stop", None)
+
+    def _denoise_chunk_graph_deferred(
+        self: Any,
+        runner: Any,
+        ref_chunk_latent: Any,
+        current_chunk_latents: Any,
+        *,
+        profile: dict[str, Any],
+        history_chunk_ids: list[int],
+        active_chunk_id: int,
+    ) -> Any:
+        denoise_g = getattr(runner, "denoise_graph", None)
+        store_g = getattr(runner, "store_commit_graph", None)
+        if not getattr(self, "_metamorph_defer_store_commit", False) or (
+            denoise_g is None or store_g is None
+        ):
+            if orig_denoise_chunk_graph is not None:
+                return orig_denoise_chunk_graph(
+                    self,
+                    runner,
+                    ref_chunk_latent,
+                    current_chunk_latents,
+                    profile=profile,
+                    history_chunk_ids=history_chunk_ids,
+                    active_chunk_id=active_chunk_id,
+                )
+            raise RuntimeError("Missing upstream _denoise_chunk_graph implementation.")
+
+        no_grad_ctx = (
+            torch_mod.no_grad() if hasattr(torch_mod, "no_grad") else contextlib.nullcontext()
+        )
+        with no_grad_ctx:
+            profile["graph_path"] = 1
+            runner.in_ref_latent.copy_(ref_chunk_latent.to(self.target_dtype))
+            started = self._timer_start(self.device)
+            runner.in_noise.copy_(current_chunk_latents.to(self.target_dtype))
+            denoise_g.replay()
+            self._timer_record(profile, "dit_forward_cond_s", started)
+            out_latents = runner.out_latents.clone()
+
+            keep_before_store = {
+                self.pipeline._kv_cache_memory_id("clean", cid) for cid in history_chunk_ids
+            }
+            if self.ref_image_kv_prefilled:
+                keep_before_store.add(self.pipeline._kv_cache_memory_id("ref_image"))
+            active_mem_id = self.pipeline._kv_cache_memory_id("clean", active_chunk_id)
+
+            def _commit_store() -> None:
+                with no_grad_ctx:
+                    st = self._timer_start(self.device)
+                    store_g.replay()
+                    self.pipeline.transformer.evict_kv_cache_chunks(keep_before_store)
+                    scope_store = self.pipeline.transformer._inference_kv_cache["cond"]
+                    runner.publish_to_cache(scope_store, active_mem_id)
+                    runner.last_graph_chunk = active_chunk_id
+                    self._timer_record(profile, "kv_store_forward_s", st)
+
+            self._metamorph_pending_store_commit = _commit_store
+            return out_latents
+
+    def _dit_worker_deferred(self: Any) -> None:
+        assert self._dit_queue is not None
+        assert self._decode_queue is not None
+        while True:
+            self._set_debug_state("dit-denoise", "wait_dit_queue")
+            q_started = time.perf_counter()
+            encoded = self._queue_get(self._dit_queue)
+            if encoded is None:
+                self._set_debug_state("dit-denoise", "stop")
+                return
+            self._record_queue_wait(encoded.job.profile, "q_wait_dit_s", q_started)
+            critical_ev = _get_critical_event(self, encoded.job)
+            try:
+                with self.runtime.dit_lock:
+                    self._set_debug_state("dit-denoise", "denoise", encoded.job.chunk_idx)
+                    dit_stream_ctx = (
+                        torch_mod.cuda.stream(self._dit_stream)
+                        if self._dit_stream is not None
+                        else contextlib.nullcontext()
+                    )
+                    self._metamorph_pending_store_commit = None
+                    self._metamorph_defer_store_commit = True
+                    try:
+                        with dit_stream_ctx:
+                            stream_mod._consume_on_current_stream(
+                                encoded.ready_event, encoded.ref_chunk_latent
+                            )
+                            current_chunk_latents = self._denoise_chunk(
+                                encoded.ref_chunk_latent,
+                                profile=encoded.job.profile,
+                                chunk_idx=encoded.job.chunk_idx,
+                                frozen_anchor_id=encoded.job.frozen_anchor_id,
+                            )
+                            self.runtime._log_dit_precision()
+                            pending_commit = self._metamorph_pending_store_commit
+                            self._metamorph_pending_store_commit = None
+                            if pending_commit is None:
+                                self._evict_after_store(
+                                    encoded.job.chunk_idx,
+                                    frozen_anchor_id=encoded.job.frozen_anchor_id,
+                                )
+                            dit_ready = stream_mod._record_ready_event()
+                    finally:
+                        self._metamorph_defer_store_commit = False
+
+                    self._set_debug_state("dit-denoise", "put_decode_queue", encoded.job.chunk_idx)
+                    self._queue_put(
+                        self._decode_queue,
+                        stream_mod._DenoisedChunk(
+                            job=encoded.job,
+                            current_chunk_latents=current_chunk_latents,
+                            ready_event=dit_ready,
+                        ),
+                    )
+                    self._inc_debug_counter("denoised_chunks")
+
+                    if pending_commit is not None:
+                        # Yield GPU SMs to VAE decode + frame-0 SPAN when no next chunk is waiting
+                        if self._dit_queue.empty() and not getattr(self, "_stop_requested", False):
+                            critical_ev.wait(timeout=0.08)
+                        with dit_stream_ctx:
+                            pending_commit()
+                            self._evict_after_store(
+                                encoded.job.chunk_idx,
+                                frozen_anchor_id=encoded.job.frozen_anchor_id,
+                            )
+            except BaseException as exc:
+                _release_critical_event(self, encoded.job)
+                self._set_debug_state("dit-denoise", "error", encoded.job.chunk_idx)
+                self._set_worker_error(exc)
+                return
+
+    def _decode_worker_prioritized(self: Any) -> None:
+        assert self._decode_queue is not None
+        assert self._pseudo_queue is not None
+        assert self._postprocess_queue is not None
+        while True:
+            self._set_debug_state("vae-decode", "wait_decode_queue")
+            q_started = time.perf_counter()
+            denoised = self._queue_get(self._decode_queue)
+            if denoised is None:
+                self._set_debug_state("vae-decode", "stop")
+                return
+            self._record_queue_wait(denoised.job.profile, "q_wait_decode_s", q_started)
+            try:
+                self._set_debug_state("vae-decode", "decode_pixels", denoised.job.chunk_idx)
+                dec_stream_ctx = (
+                    torch_mod.cuda.stream(self._decode_stream)
+                    if self._decode_stream is not None
+                    else contextlib.nullcontext()
+                )
+                with dec_stream_ctx:
+                    stream_mod._consume_on_current_stream(
+                        denoised.ready_event, denoised.current_chunk_latents
+                    )
+                    decoded_pixels = self._decode_chunk_pixels(
+                        denoised.current_chunk_latents,
+                        profile=denoised.job.profile,
+                        chunk_idx=denoised.job.chunk_idx,
+                    )
+                    dec_ready = stream_mod._record_ready_event()
+
+                # Dispatch postprocess FIRST so frame 0 starts SPAN/I420 before pseudo-encode.
+                self._set_debug_state("vae-decode", "put_postprocess_queue", denoised.job.chunk_idx)
+                self._queue_put(
+                    self._postprocess_queue,
+                    stream_mod._DecodedPixelsChunk(
+                        job=denoised.job,
+                        decoded_pixels=decoded_pixels,
+                        ready_event=dec_ready,
+                    ),
+                )
+                self._set_debug_state("vae-decode", "put_pseudo_queue", denoised.job.chunk_idx)
+                self._queue_put(
+                    self._pseudo_queue,
+                    stream_mod._DecodedPixelsChunk(
+                        job=denoised.job,
+                        decoded_pixels=decoded_pixels,
+                        ready_event=dec_ready,
+                    ),
+                )
+                self._inc_debug_counter("decoded_pixel_chunks")
+            except BaseException as exc:
+                _release_critical_event(self, denoised.job)
+                self._set_debug_state("vae-decode", "error", denoised.job.chunk_idx)
+                self._set_worker_error(exc)
+                return
+
+    def _pseudo_worker_deferred(self: Any) -> None:
+        assert self._pseudo_queue is not None
+        while True:
+            self._set_debug_state("pseudo-encode", "wait_pseudo_queue")
+            q_started = time.perf_counter()
+            decoded = self._queue_get(self._pseudo_queue)
+            if decoded is None:
+                self._set_debug_state("pseudo-encode", "stop")
+                return
+            self._record_queue_wait(decoded.job.profile, "q_wait_pseudo_s", q_started)
+            try:
+                critical_ev = _get_critical_event(self, decoded.job)
+                if self._pseudo_queue.empty() and not getattr(self, "_stop_requested", False):
+                    critical_ev.wait(timeout=0.06)
+                self._set_debug_state("pseudo-encode", "pseudo_encode", decoded.job.chunk_idx)
+                ps_stream_ctx = (
+                    torch_mod.cuda.stream(self._pseudo_stream)
+                    if self._pseudo_stream is not None
+                    else contextlib.nullcontext()
+                )
+                with ps_stream_ctx:
+                    stream_mod._consume_on_current_stream(
+                        decoded.ready_event, decoded.decoded_pixels
+                    )
+                    self._encode_next_decode_pseudo_latent(
+                        decoded.decoded_pixels,
+                        profile=decoded.job.profile,
+                        chunk_idx=decoded.job.chunk_idx,
+                    )
+                self._inc_debug_counter("pseudo_encoded_chunks")
+            except BaseException as exc:
+                self._set_debug_state("pseudo-encode", "error", decoded.job.chunk_idx)
+                self._set_worker_error(exc)
+                return
+
+    def _postprocess_worker_streaming(self: Any) -> None:
+        assert self._postprocess_queue is not None
+        assert self._result_queue is not None
+        no_grad_ctx = (
+            torch_mod.no_grad() if hasattr(torch_mod, "no_grad") else contextlib.nullcontext()
+        )
+        while True:
+            self._set_debug_state("postprocess", "wait_postprocess_queue")
+            q_started = time.perf_counter()
+            decoded = self._queue_get(self._postprocess_queue)
+            if decoded is None:
+                self._set_debug_state("postprocess", "stop")
+                return
+            self._record_queue_wait(decoded.job.profile, "q_wait_postprocess_s", q_started)
+            try:
+                self._set_debug_state("postprocess", "pack_frames", decoded.job.chunk_idx)
+                pp_stream_ctx = (
+                    torch_mod.cuda.stream(self._post_stream)
+                    if self._post_stream is not None
+                    else contextlib.nullcontext()
+                )
+                is_h264_split = (
+                    self.settings.output_codec == "h264"
+                    and not self.runtime.lossless_output
+                    and hasattr(decoded.decoded_pixels, "shape")
+                    and len(decoded.decoded_pixels.shape) == 5
+                    and int(decoded.decoded_pixels.shape[2]) > 1
+                )
+                if is_h264_split:
+                    t_total = int(decoded.decoded_pixels.shape[2])
+                    valid_n = (
+                        min(t_total, int(decoded.job.valid_count))
+                        if decoded.job.valid_count is not None
+                        else t_total
+                    )
+                    aligned_metas = self._align_source_metas(decoded.job.source_metas, t_total)
+                    if valid_n <= 1:
+                        with pp_stream_ctx, no_grad_ctx:
+                            stream_mod._consume_on_current_stream(
+                                decoded.ready_event, decoded.decoded_pixels
+                            )
+                            packed_one = _pack_h264_decoded(
+                                self, decoded.decoded_pixels[:, :, : max(1, valid_n)]
+                            )
+                        _release_critical_event(self, decoded.job)
+                        self._finish_chunk_profile(decoded.job.profile, decoded.job.total_started)
+                        self._log_chunk_profile(
+                            decoded.job.profile, len(decoded.job.source_frames), len(packed_one)
+                        )
+                        self._set_debug_state(
+                            "postprocess", "put_result_queue", decoded.job.chunk_idx
+                        )
+                        self._queue_put(
+                            self._result_queue,
+                            stream_mod.StreamingChunkResult(
+                                jpegs=packed_one,
+                                profile=decoded.job.profile,
+                                source_metas=aligned_metas[: len(packed_one)],
+                                elapsed=float(decoded.job.profile.get("total_server_chunk_s", 0.0)),
+                                valid_count=len(packed_one),
+                            ),
+                        )
+                        self._inc_debug_counter("postprocessed_chunks")
+                    else:
+                        # Frame-0-first streaming: pack and emit frame 0 immediately (~89% lower
+                        # TTFF), release deferred DiT store/pseudo-encode, then pack frames 1..N-1.
+                        with pp_stream_ctx, no_grad_ctx:
+                            stream_mod._consume_on_current_stream(
+                                decoded.ready_event, decoded.decoded_pixels
+                            )
+                            first_packed = _pack_h264_decoded(
+                                self, decoded.decoded_pixels[:, :, 0:1]
+                            )
+                        partial_res = stream_mod.StreamingChunkResult(
+                            jpegs=first_packed,
+                            profile=decoded.job.profile,
+                            source_metas=aligned_metas[:1],
+                            elapsed=0.0,
+                            valid_count=len(first_packed),
+                        )
+                        partial_res._metamorph_partial = True
+                        partial_res._metamorph_continuation = False
+                        self._queue_put(self._result_queue, partial_res)
+                        _release_critical_event(self, decoded.job)
+
+                        with pp_stream_ctx, no_grad_ctx:
+                            rest_packed = _pack_h264_decoded(
+                                self, decoded.decoded_pixels[:, :, 1:valid_n]
+                            )
+                        self._finish_chunk_profile(decoded.job.profile, decoded.job.total_started)
+                        self._log_chunk_profile(
+                            decoded.job.profile,
+                            len(decoded.job.source_frames),
+                            len(first_packed) + len(rest_packed),
+                        )
+                        final_res = stream_mod.StreamingChunkResult(
+                            jpegs=rest_packed,
+                            profile=decoded.job.profile,
+                            source_metas=aligned_metas[1:valid_n],
+                            elapsed=float(decoded.job.profile.get("total_server_chunk_s", 0.0)),
+                            valid_count=len(rest_packed),
+                        )
+                        final_res._metamorph_partial = False
+                        final_res._metamorph_continuation = True
+                        self._set_debug_state(
+                            "postprocess", "put_result_queue", decoded.job.chunk_idx
+                        )
+                        self._queue_put(self._result_queue, final_res)
+                        self._inc_debug_counter("postprocessed_chunks")
+                else:
+                    with pp_stream_ctx:
+                        stream_mod._consume_on_current_stream(
+                            decoded.ready_event, decoded.decoded_pixels
+                        )
+                        packed = self._pack_decoded_pixels(
+                            decoded.decoded_pixels,
+                            profile=decoded.job.profile,
+                            chunk_idx=decoded.job.chunk_idx,
+                        )
+                    _release_critical_event(self, decoded.job)
+                    n_out = len(packed)
+                    self._finish_chunk_profile(decoded.job.profile, decoded.job.total_started)
+                    self._log_chunk_profile(
+                        decoded.job.profile, len(decoded.job.source_frames), n_out
+                    )
+                    self._set_debug_state("postprocess", "put_result_queue", decoded.job.chunk_idx)
+                    self._queue_put(
+                        self._result_queue,
+                        stream_mod.StreamingChunkResult(
+                            jpegs=packed,
+                            profile=decoded.job.profile,
+                            source_metas=self._align_source_metas(decoded.job.source_metas, n_out),
+                            elapsed=float(decoded.job.profile.get("total_server_chunk_s", 0.0)),
+                            valid_count=decoded.job.valid_count,
+                        ),
+                    )
+                    self._inc_debug_counter("postprocessed_chunks")
+            except BaseException as exc:
+                self._set_debug_state("postprocess", "error", decoded.job.chunk_idx)
+                self._set_worker_error(exc)
+                return
+            finally:
+                _cleanup_critical_event(self, decoded.job)
+
+    def _drain_async_results_partial_aware(self: Any) -> list[Any]:
+        if self._result_queue is None:
+            return []
+        results: list[Any] = []
+        completed = 0
+        while True:
+            try:
+                res = self._result_queue.get_nowait()
+                results.append(res)
+                if not getattr(res, "_metamorph_partial", False):
+                    completed += 1
+            except queue.Empty:
+                break
+        if completed:
+            self._inc_debug_counter("returned_results", completed)
+        return results
+
+    def _wait_async_result_partial_aware(self: Any, timeout: float = 0.05) -> Any | None:
+        self._raise_worker_error_if_needed()
+        if self._result_queue is None:
+            time.sleep(timeout)
+            return None
+        try:
+            res = self._result_queue.get(timeout=timeout)
+            if not getattr(res, "_metamorph_partial", False):
+                self._inc_debug_counter("returned_results")
+            return res
+        except queue.Empty:
+            self._raise_worker_error_if_needed()
+            return None
+
+    def _request_stop_wake(self: Any) -> None:
+        events = getattr(self, "_metamorph_critical_events", None)
+        if events is not None:
+            for ev in list(events.values()):
+                ev.set()
+        if orig_request_stop is not None:
+            orig_request_stop(self)
 
     def _resize_frame(self: Any, frame: Any) -> Any:
         target_w, target_h = self.settings.width, self.settings.height
@@ -1419,6 +1927,22 @@ def _patch_streaming_session(
 
     sess_cls._graph_runner_for_chunk = _graph_runner_for_chunk
     sess_cls._pack_decoded_pixels = _pack_decoded_pixels
+    if orig_denoise_chunk_graph is not None:
+        sess_cls._denoise_chunk_graph = _denoise_chunk_graph_deferred
+    if hasattr(sess_cls, "_dit_worker"):
+        sess_cls._dit_worker = _dit_worker_deferred
+    if hasattr(sess_cls, "_decode_worker"):
+        sess_cls._decode_worker = _decode_worker_prioritized
+    if hasattr(sess_cls, "_pseudo_worker"):
+        sess_cls._pseudo_worker = _pseudo_worker_deferred
+    if hasattr(sess_cls, "_postprocess_worker"):
+        sess_cls._postprocess_worker = _postprocess_worker_streaming
+    if hasattr(sess_cls, "_drain_async_results"):
+        sess_cls._drain_async_results = _drain_async_results_partial_aware
+    if hasattr(sess_cls, "wait_async_result"):
+        sess_cls.wait_async_result = _wait_async_result_partial_aware
+    if orig_request_stop is not None:
+        sess_cls.request_stop = _request_stop_wake
     sess_cls._resize_frame = _resize_frame
     sess_cls._frames_to_tensor = _frames_to_tensor
     sess_cls._chunk_last_frame_gray = staticmethod(_chunk_last_frame_gray)

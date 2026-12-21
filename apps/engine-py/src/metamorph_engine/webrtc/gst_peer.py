@@ -27,6 +27,7 @@ from metamorph_engine.webrtc.abr import (
     parse_webrtc_stats_entries,
 )
 from metamorph_engine.webrtc.codecs import (
+    apply_opus_ptime_to_sdp,
     create_h264_decoder,
     create_video_encoder,
     embed_ice_candidates_in_sdp,
@@ -417,7 +418,8 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         set_if_property(opusenc, "bitrate", self._settings.webrtc_audio_bitrate)
         set_if_property(opusenc, "inband-fec", True)
         set_if_property(opusenc, "packet-loss-percentage", self._settings.webrtc_opus_fec_loss_pct)
-        set_enum_property_any(opusenc, "frame-size", ("20", 20))
+        frame_ms = int(self._settings.webrtc_opus_frame_size_ms)
+        set_enum_property_any(opusenc, "frame-size", (str(frame_ms), frame_ms))
         set_enum_property_any(opusenc, "audio-type", ("generic", 2049))
         set_enum_property_any(opusenc, "bandwidth", ("fullband", 1105))
         self._audio_encoder = opusenc
@@ -953,7 +955,12 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         base_sdp = local_desc.sdp.as_text() if local_desc is not None else answer_desc.sdp.as_text()
         with self._ice_candidates_lock:
             candidates = list(self._gathered_candidates)
-        return embed_ice_candidates_in_sdp(base_sdp, candidates)
+        answer_sdp = embed_ice_candidates_in_sdp(base_sdp, candidates)
+        if self._enable_audio:
+            answer_sdp = apply_opus_ptime_to_sdp(
+                answer_sdp, int(self._settings.webrtc_opus_frame_size_ms)
+            )
+        return answer_sdp
 
     async def add_ice_candidate(self, sdp_mline_index: int, candidate: str) -> None:
         if self._closed or self._webrtc is None or not candidate.strip():
@@ -1213,7 +1220,12 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         with self._ice_candidates_lock:
             candidates = list(self._gathered_candidates)
         self.request_keyframe()
-        return embed_ice_candidates_in_sdp(base_sdp, candidates)
+        answer_sdp = embed_ice_candidates_in_sdp(base_sdp, candidates)
+        if self._enable_audio:
+            answer_sdp = apply_opus_ptime_to_sdp(
+                answer_sdp, int(self._settings.webrtc_opus_frame_size_ms)
+            )
+        return answer_sdp
 
     async def close(self) -> None:
         if self._closed:

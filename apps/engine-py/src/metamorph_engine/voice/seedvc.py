@@ -48,13 +48,13 @@ from metamorph_engine.voice.enhancer import LavaSREnhancer
 
 logger = logging.getLogger("metamorph_engine.voice.seedvc")
 
-VOICE_BLOCK_TIME_S = 0.4
+VOICE_BLOCK_TIME_S = 0.2
 VOICE_CROSSFADE_S = 0.04
-VOICE_EXTRA_CONTEXT_LEFT_S = 5.0
+VOICE_EXTRA_CONTEXT_LEFT_S = 3.0
 VOICE_EXTRA_DIT_CONTEXT_LEFT_S = 1.0
 VOICE_EXTRA_CONTEXT_RIGHT_S = 0.02
 VOICE_WARMUP_DIFFUSION_STEPS = 2
-VOICE_MAX_PROMPT_LENGTH_S = 10.0
+VOICE_MAX_PROMPT_LENGTH_S = 5.0
 VOICE_DTYPE = "auto"
 VOICE_VAD_HANGOVER_S = 0.30
 VOICE_VAD_RELEASE_MARGIN = 0.15
@@ -362,6 +362,7 @@ class SeedVCVoiceSession(VoiceSession):
         self._out_seq = 0
         self._pending_in = np.zeros(0, dtype=np.float32)
         self._pending_start_pts_us: int | None = None
+        self._vad_fed_samples = 0
         self._rms_in_ema: float | None = None
         self._rms_out_ema: float | None = None
         self._infer_count = 0
@@ -412,9 +413,12 @@ class SeedVCVoiceSession(VoiceSession):
         self._crossfade_frame = self._crossfade_frames_50hz * self._zc
         self._sola_buffer_frame = self._sola_buffer_frames_50hz * self._zc
         self._sola_search_frame = self._zc
-        self._extra_frame = (
-            max(1, round(VOICE_EXTRA_CONTEXT_LEFT_S * self._sr / self._zc)) * self._zc
+        extra_left_s = float(
+            getattr(
+                self._pipeline.settings, "voice_extra_context_left_s", VOICE_EXTRA_CONTEXT_LEFT_S
+            )
         )
+        self._extra_frame = max(1, round(extra_left_s * self._sr / self._zc)) * self._zc
         self._extra_dit_frame = (
             max(1, round(VOICE_EXTRA_DIT_CONTEXT_LEFT_S * self._sr / self._zc)) * self._zc
         )
@@ -460,6 +464,7 @@ class SeedVCVoiceSession(VoiceSession):
             1, 1, self._out_sola_buffer_frame, device=device, dtype=torch.float32
         )
         self._sola_is_silent = True
+        self._vad_fed_samples = 0
         self._rms_in_ema = None
         self._rms_out_ema = None
         self._infer_count = 0
@@ -514,13 +519,34 @@ class SeedVCVoiceSession(VoiceSession):
             out = self._loaded.F.pad(out, (0, needed - int(out.shape[0])))
         return out
 
+    def _can_feed_vad(self) -> bool:
+        vad = getattr(self, "_vad", None)
+        cfg = getattr(self, "_config", None)
+        pipeline = getattr(self, "_pipeline", None)
+        return (
+            vad is not None
+            and cfg is not None
+            and pipeline is not None
+            and cfg.vad_threshold > 0.0
+            and not cfg.passthrough
+            and pipeline.has_reference_audio
+        )
+
+    def _feed_vad_samples(self, samples_sr: np.ndarray) -> None:
+        if samples_sr.size == 0:
+            return
+        chunk_16k = resample_audio_hq(samples_sr, self._sr, 16000)
+        self._vad.feed_16k(chunk_16k)
+
     def push_audio(self, chunk: AudioChunkIn) -> list[AudioChunkOut]:
         samples = self._resample_incoming(chunk.samples, chunk.sample_rate)
         if samples.size == 0:
             return []
+        vad_fed = getattr(self, "_vad_fed_samples", 0)
         if self._pending_in.size == 0 or self._pending_start_pts_us is None:
             self._pending_in = samples
             self._pending_start_pts_us = chunk.pts_us
+            vad_fed = 0
         else:
             expected_pts_us = self._pending_start_pts_us + round(
                 self._pending_in.shape[0] * 1_000_000 / float(self._sr)
@@ -530,6 +556,10 @@ class SeedVCVoiceSession(VoiceSession):
                 # partial prefix and resync timeline to live capture PTS so lag never drifts.
                 self._pending_in = samples
                 self._pending_start_pts_us = chunk.pts_us
+                vad_fed = 0
+                vad = getattr(self, "_vad", None)
+                if vad is not None:
+                    vad.reset()
             else:
                 self._pending_in = np.concatenate([self._pending_in, samples])
 
@@ -549,8 +579,24 @@ class SeedVCVoiceSession(VoiceSession):
             else:
                 self._pending_start_pts_us = None
 
+            if self._can_feed_vad():
+                already_fed = min(vad_fed, self._block_frame)
+                if already_fed < self._block_frame:
+                    self._feed_vad_samples(block[already_fed:])
+                vad_fed = max(0, vad_fed - self._block_frame)
+            else:
+                vad_fed = 0
+            self._vad_fed_samples = vad_fed
+
             out_chunk = self._process_block(block, block_pts_us)
             outputs.append(out_chunk)
+
+        # Feed partial tail incrementally on CPU while waiting for the rest of the block
+        # so Silero VAD completes ahead of block emission with zero GPU->CPU sync stall.
+        if self._pending_in.shape[0] > vad_fed and self._can_feed_vad():
+            self._feed_vad_samples(self._pending_in[vad_fed:])
+            vad_fed = self._pending_in.shape[0]
+        self._vad_fed_samples = vad_fed
         return outputs
 
     def _process_block(self, block: np.ndarray, block_pts_us: int) -> AudioChunkOut:
@@ -595,8 +641,9 @@ class SeedVCVoiceSession(VoiceSession):
                     if self._config.passthrough:
                         flags |= FrameFlags.PASSTHROUGH
                 else:
-                    new_16k = self._input_wav_res[-block_16k:].detach().cpu().numpy()
-                    if not self._vad.is_speech_16k(new_16k):
+                    if self._config.vad_threshold > 0.0 and self._vad.fed_samples == 0:
+                        self._feed_vad_samples(block)
+                    if not self._vad.evaluate(block_s=self._config.block_time_s):
                         infer_wav = None
                         flags |= FrameFlags.SILENCE
                     else:
@@ -718,6 +765,11 @@ class SeedVCVoiceSession(VoiceSession):
             max_ms = self._infer_ms_max
             budget_ms = self._config.block_time_s * 1000.0
             log_fn = logger.warning if max_ms > budget_ms else logger.info
+            pipeline = getattr(self, "_pipeline", None)
+            settings = getattr(pipeline, "settings", None)
+            prompt_max_s = float(
+                getattr(settings, "voice_max_prompt_length_s", VOICE_MAX_PROMPT_LENGTH_S)
+            )
             log_fn(
                 "Voice block latency: avg=%.1fms max=%.1fms budget=%.0fms "
                 "(steps=%d, prompt_max=%.1fs)",
@@ -725,7 +777,7 @@ class SeedVCVoiceSession(VoiceSession):
                 max_ms,
                 budget_ms,
                 self._config.diffusion_steps,
-                VOICE_MAX_PROMPT_LENGTH_S,
+                prompt_max_s,
             )
             self._infer_count = 0
             self._infer_ms_sum = 0.0
@@ -746,6 +798,7 @@ class SeedVCVoiceSession(VoiceSession):
 
     def close(self) -> None:
         self._pending_in = np.zeros(0, dtype=np.float32)
+        self._vad_fed_samples = 0
         self._vad.reset()
         if self._vocal_chain is not None:
             self._vocal_chain.reset()
@@ -1027,18 +1080,19 @@ class SeedVCVoicePipeline(VoicePipeline):
             t_ref = np.arange(sr, dtype=np.float32) / float(sr)
             dummy_ref = (0.05 * np.sin(2.0 * np.pi * 220.0 * t_ref)).astype(np.float32)
             self.set_reference_audio(dummy_ref, sr)
+            block_time_s = float(getattr(self.settings, "voice_block_time_s", VOICE_BLOCK_TIME_S))
             sess = self.create_session(
                 AudioSessionConfig(
                     input_sample_rate=sr,
                     output_sample_rate=self._loaded.out_sr,
                     diffusion_steps=warmup_steps,
                     cfg_rate=self.settings.voice_cfg_rate,
-                    block_time_s=VOICE_BLOCK_TIME_S,
+                    block_time_s=block_time_s,
                     vad_threshold=0.0,
                 )
             )
             zc = sr // 50
-            blk_len = max(1, round(VOICE_BLOCK_TIME_S * sr / zc)) * zc
+            blk_len = max(1, round(block_time_s * sr / zc)) * zc
             t_blk = np.arange(blk_len, dtype=np.float32) / float(sr)
             dummy_blk = (0.05 * np.sin(2.0 * np.pi * 220.0 * t_blk)).astype(np.float32)
             sess.push_audio(
@@ -1062,7 +1116,9 @@ class SeedVCVoicePipeline(VoicePipeline):
         torch = loaded.torch
         torchaudio = loaded.torchaudio
         sr = loaded.sr
-        max_prompt_s = VOICE_MAX_PROMPT_LENGTH_S
+        max_prompt_s = float(
+            getattr(self.settings, "voice_max_prompt_length_s", VOICE_MAX_PROMPT_LENGTH_S)
+        )
         cleaned_ref = prepare_reference_audio(
             audio_f32,
             sample_rate,

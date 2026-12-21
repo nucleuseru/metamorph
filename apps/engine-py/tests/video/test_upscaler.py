@@ -544,3 +544,82 @@ def test_span_upscaler_falls_back_to_bicubic_on_failed_probe(
     assert torch_mod._no_grad_state["entries"] == 1
     assert torch_mod._interpolate_calls[-1]["mode"] == "bicubic"
     assert torch_mod._interpolate_calls[-1]["size"] == (720, 1280)
+
+
+def test_span_upscaler_rejects_emulated_bf16_and_uses_nhwc_channels_last(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Turing (emulated BF16 only) selects fp16; Ampere+ selects bf16; CUDA uses channels_last."""
+    from metamorph_engine.video.upscaler import _cuda_native_bf16_supported
+
+    # 1) PyTorch 2.x is_bf16_supported(including_emulation=False) returns False on Turing (sm_75)
+    turing_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(
+            is_available=lambda: True,
+            is_bf16_supported=lambda *, including_emulation=True: including_emulation,
+            get_device_capability=lambda: (7, 5),
+        )
+    )
+    assert _cuda_native_bf16_supported(turing_torch) is False
+
+    # 2) Ampere+ (sm_80) returns True even with including_emulation=False
+    ampere_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(
+            is_available=lambda: True,
+            is_bf16_supported=lambda *, including_emulation=True: True,
+            get_device_capability=lambda: (8, 9),
+        )
+    )
+    assert _cuda_native_bf16_supported(ampere_torch) is True
+
+    # 3) Verify SpanVideoUpscaler falls back to float16 on Turing and applies channels_last
+    ckpt = tmp_path / "span_turing.safetensors"
+    ckpt.write_bytes(b"fake")
+    torch_mod = _make_fake_torch(cuda_available=True, bf16_supported=False)
+    torch_mod.channels_last = "CHANNELS_LAST_SENTINEL"
+    torch_mod.cuda.is_bf16_supported = lambda *, including_emulation=True: including_emulation
+    torch_mod.cuda.get_device_capability = lambda: (7, 5)
+
+    seen_memory_formats: list[object] = []
+    orig_mod_to = _FakeModule.to
+    orig_tensor_to = _FakeTensor.to
+
+    def _recording_mod_to(
+        self: _FakeModule,
+        device: Any = None,
+        dtype: Any = None,
+        memory_format: Any = None,
+    ) -> _FakeModule:
+        if memory_format is not None:
+            seen_memory_formats.append(("module", memory_format))
+        return orig_mod_to(self, device=device, dtype=dtype)
+
+    def _recording_tensor_to(
+        self: _FakeTensor,
+        device: Any = None,
+        dtype: Any = None,
+        memory_format: Any = None,
+    ) -> _FakeTensor:
+        if memory_format is not None:
+            seen_memory_formats.append(("tensor", memory_format))
+        return orig_tensor_to(self, device=device, dtype=dtype)
+
+    monkeypatch.setattr(_FakeModule, "to", _recording_mod_to)
+    monkeypatch.setattr(_FakeTensor, "to", _recording_tensor_to)
+
+    sd = _make_identity_span_state_dict(feature_channels=4, upscale=2)
+    _install_fake_modules(monkeypatch, torch_mod, sd)
+
+    upscaler = SpanVideoUpscaler(
+        model_path=ckpt,
+        target_width=1280,
+        target_height=720,
+        device="cuda",
+    )
+    assert upscaler.dtype == "float16"
+    assert ("module", "CHANNELS_LAST_SENTINEL") in seen_memory_formats
+
+    x_in = _FakeTensor(np.full((1, 3, 432, 768), 0.5), dtype="float16", device="cuda")
+    out = upscaler.upscale(x_in)
+    assert out.shape == (1, 3, 720, 1280)
+    assert ("tensor", "CHANNELS_LAST_SENTINEL") in seen_memory_formats

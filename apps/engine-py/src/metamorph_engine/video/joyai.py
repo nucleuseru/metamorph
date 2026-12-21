@@ -42,7 +42,7 @@ VIDEO_WARMUP_BOTH_ORIENTATIONS = False
 VIDEO_SKIP_REF_IMAGE_COMPILE = True
 VIDEO_SPLIT_VAE_INSTANCES = True
 VIDEO_SESSION_CLOSE_TIMEOUT_S = 5.0
-VIDEO_MAX_INFLIGHT_CHUNKS = 4
+VIDEO_MAX_INFLIGHT_CHUNKS = 2
 
 
 @contextlib.contextmanager
@@ -466,6 +466,8 @@ class JoyAIVideoSession(VideoSession):
 
         emitted = 0
         total_items = len(items)
+        is_partial = bool(getattr(result, "_metamorph_partial", False))
+        is_continuation = bool(getattr(result, "_metamorph_continuation", False))
         for idx, item in enumerate(items):
             chunk = self._to_i420_chunk(item)
             if chunk is None:
@@ -473,7 +475,11 @@ class JoyAIVideoSession(VideoSession):
             meta = metas[min(idx, len(metas) - 1)]
             pts_us = int(meta.get("pts_us", round(float(meta.get("t_capture_ms", 0.0)) * 1000.0)))
             self._out_seq += 1
-            flags = FrameFlags.END_OF_CHUNK if idx == total_items - 1 else FrameFlags.NONE
+            flags = FrameFlags.NONE
+            if idx == 0 and not is_continuation:
+                flags |= FrameFlags.START_OF_CHUNK
+            if idx == total_items - 1 and not is_partial:
+                flags |= FrameFlags.END_OF_CHUNK
             on_frame(
                 VideoFrameOut(
                     i420=chunk.planes,
@@ -594,6 +600,7 @@ class JoyAIVideoPipeline(VideoPipeline):
 
     def __init__(self, settings: EngineSettings) -> None:
         self.settings = settings
+        self.chunk_frames = 8
         self.infer_lock = threading.Lock()
         self._modules: _JoyAIModules | None = None
         self._upscaler: SpanVideoUpscaler | None = None

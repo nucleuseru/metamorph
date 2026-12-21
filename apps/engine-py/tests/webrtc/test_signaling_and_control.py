@@ -251,3 +251,49 @@ def test_assert_gstreamer_available_reports_missing_elements_and_version() -> No
         assert is_gstreamer_available() is False
         with pytest.raises(ImportError, match="Namespace GLib not available"):
             assert_gstreamer_available()
+
+
+def test_apply_opus_ptime_to_sdp_configures_low_latency_framing() -> None:
+    from metamorph_engine.webrtc.codecs import apply_opus_ptime_to_sdp
+
+    sdp = (
+        "v=0\r\n"
+        "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+        "a=rtpmap:111 opus/48000/2\r\n"
+        "a=fmtp:111 minptime=20;stereo=1\r\n"
+        "a=ptime:20\r\n"
+        "a=maxptime:40\r\n"
+        "m=video 9 UDP/TLS/RTP/SAVPF 102\r\n"
+        "a=rtpmap:102 H264/90000\r\n"
+    )
+    updated = apply_opus_ptime_to_sdp(sdp, ptime_ms=10)
+    assert "a=fmtp:111 minptime=10;stereo=1;useinbandfec=1\r\n" in updated
+    assert "a=ptime:10\r\n" in updated
+    assert "a=maxptime:20\r\n" in updated
+    assert "a=ptime:20" not in updated
+    assert "a=maxptime:40" not in updated
+
+    no_fmtp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n"
+    added = apply_opus_ptime_to_sdp(no_fmtp, ptime_ms=10)
+    assert "a=fmtp:111 minptime=10;useinbandfec=1\r\n" in added
+    assert "a=ptime:10\r\n" in added
+
+    video_only = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\n"
+    assert apply_opus_ptime_to_sdp(video_only, ptime_ms=10) == video_only
+
+
+def test_low_latency_engine_settings_defaults() -> None:
+    from metamorph_engine.config import EngineSettings
+
+    settings = EngineSettings(_env_file=None)  # type: ignore[call-arg]
+    assert settings.video_width == 768
+    assert settings.video_height == 432
+    assert settings.video_fps == 30
+    assert settings.voice_diffusion_steps == 15
+    assert settings.voice_block_time_s == pytest.approx(0.2)
+    assert settings.voice_max_prompt_length_s == pytest.approx(5.0)
+    assert settings.voice_extra_context_left_s == pytest.approx(3.0)
+    assert settings.webrtc_jitter_buffer_ms == 40
+    assert settings.webrtc_opus_frame_size_ms == 10
+    assert settings.webrtc_ice_gather_timeout_s == pytest.approx(1.5)
+    assert settings.av_sync_safety_margin_ms == pytest.approx(20.0)

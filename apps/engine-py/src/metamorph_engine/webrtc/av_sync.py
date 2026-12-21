@@ -57,9 +57,11 @@ class EngineAVSyncAligner:
         on_audio_ready: AUDIO_PUSH_CB | None = None,
         video_enabled: bool = False,
         audio_enabled: bool = False,
-        video_fps: int = 24,
+        video_fps: int = 30,
+        video_chunk_frames: int = 8,
+        audio_slice_ms: int = 10,
         enabled: bool = True,
-        safety_margin_ms: float = 40.0,
+        safety_margin_ms: float = 20.0,
         max_hold_ms: float = 1_500.0,
         jitter_multiplier: float = 2.0,
         slew_up_ms_per_s: float = 300.0,
@@ -75,6 +77,8 @@ class EngineAVSyncAligner:
         self._video_paused = False
         self._audio_paused = False
         self._video_fps = max(1, video_fps)
+        self._video_chunk_frames = max(1, video_chunk_frames)
+        self._audio_slice_ms = max(5, min(60, int(audio_slice_ms)))
         self._enabled = enabled
         self._safety_margin_ms = max(0.0, safety_margin_ms)
         self._max_hold_ms = max(0.0, max_hold_ms)
@@ -94,8 +98,8 @@ class EngineAVSyncAligner:
         self._video_hold_ms = 0.0
         self._audio_hold_ms = 0.0
 
-        self._video_q: deque[_HeldVideo] = deque(maxlen=48)
-        self._audio_q: deque[_HeldAudio] = deque(maxlen=150)
+        self._video_q: deque[_HeldVideo] = deque(maxlen=64)
+        self._audio_q: deque[_HeldAudio] = deque(maxlen=300)
         self._wake_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._closed = False
@@ -176,8 +180,20 @@ class EngineAVSyncAligner:
             self._target_delay_ms = max(raw_target, self._target_delay_ms - down_rate * dt_s)
         return self._target_delay_ms
 
-    def _ensure_origin(self, pts_us: int, now_s: float, track_latency_ms: float) -> float:
-        est_origin = now_s - (track_latency_ms / 1000.0) - (pts_us / 1_000_000.0)
+    def _ensure_origin(
+        self,
+        pts_us: int,
+        now_s: float,
+        tracker: TrackLatencyTracker,
+    ) -> float:
+        # Prefer the ingress-anchored clock offset from TrackLatencyTracker so intra-chunk
+        # burst completions (frames 1..7 of an 8-frame chunk) cannot slew the origin backward.
+        tracker_origin = tracker.clock_offset_s
+        est_origin = (
+            tracker_origin
+            if tracker_origin is not None
+            else (now_s - (tracker.latency_ms / 1000.0) - (pts_us / 1_000_000.0))
+        )
         if self._clock_origin_s is None:
             self._clock_origin_s = est_origin
         else:
@@ -196,7 +212,7 @@ class EngineAVSyncAligner:
             return
         now = self._clock() if now_s is None else now_s
         target_ms = self._update_target_delay(now)
-        origin_s = self._ensure_origin(frame.pts_us, now, self._video_tracker.latency_ms)
+        origin_s = self._ensure_origin(frame.pts_us, now, self._video_tracker)
 
         frame_dur_s = 1.0 / float(self._video_fps)
         duration_ns = round(frame_dur_s * 1_000_000_000)
@@ -207,9 +223,14 @@ class EngineAVSyncAligner:
             release_at_s = max(now, desired_release_s)
             self._video_hold_ms = max(0.0, (release_at_s - now) * 1000.0)
         else:
-            # Smooth 4-frame JoyAI bursts across frame intervals without adding unbounded lag
-            min_spaced = self._last_video_release_s + frame_dur_s * 0.85
-            release_at_s = min(max(now, min_spaced), now + frame_dur_s * 3.0)
+            # Smooth full multi-frame JoyAI bursts (typically 8 frames) evenly across frame
+            # intervals so tail frames never clump and inflate the browser video jitter buffer.
+            max_video_lead_s = max(
+                frame_dur_s * 3.0,
+                (self._video_chunk_frames - 1) * frame_dur_s * 0.95,
+            )
+            min_spaced = self._last_video_release_s + frame_dur_s * 0.95
+            release_at_s = min(max(now, min_spaced), now + max_video_lead_s)
             self._video_hold_ms = 0.0
 
         self._last_video_release_s = release_at_s
@@ -229,7 +250,7 @@ class EngineAVSyncAligner:
         self._wake_event.set()
 
     def submit_audio(self, chunk: AudioChunkOut, *, now_s: float | None = None) -> None:
-        """Slice a processed audio block into 20ms frames and schedule synchronized egress."""
+        """Slice a processed audio block into Opus-aligned frames and schedule egress."""
         if self._closed or self._on_audio_ready is None:
             return
         samples = np.asarray(chunk.samples, dtype=np.float32).reshape(-1)
@@ -238,13 +259,13 @@ class EngineAVSyncAligner:
 
         now = self._clock() if now_s is None else now_s
         target_ms = self._update_target_delay(now)
-        origin_s = self._ensure_origin(chunk.pts_us, now, self._audio_tracker.latency_ms)
+        origin_s = self._ensure_origin(chunk.pts_us, now, self._audio_tracker)
 
         sr = chunk.sample_rate
-        slice_len = max(1, sr // 50)  # 20ms Opus frame alignment
+        slice_len = max(1, round(sr * self._audio_slice_ms / 1000.0))
         total = samples.shape[0]
         block_dur_s = total / float(sr)
-        max_pace_lead_s = max(0.35, block_dur_s * 1.1)
+        max_pace_lead_s = max(0.25, block_dur_s * 1.05)
         offset = 0
 
         first_hold_recorded = False
@@ -262,17 +283,15 @@ class EngineAVSyncAligner:
                     self._audio_hold_ms = max(0.0, (release_at_s - now) * 1000.0)
                     first_hold_recorded = True
             else:
-                # Pace Seed-VC blocks smoothly at 20ms cadence without bursting the tail
+                # Pace Seed-VC blocks smoothly at 0.95x frame cadence without double-spacing
+                # or bursting the tail into the browser NetEQ jitter buffer.
                 base_start = max(now, self._last_audio_release_s)
-                release_at_s = min(
-                    base_start + (0.0 if offset == 0 else piece_dur_s * 0.9),
-                    now + max_pace_lead_s,
-                )
+                release_at_s = min(base_start, now + max_pace_lead_s)
                 if not first_hold_recorded:
                     self._audio_hold_ms = 0.0
                     first_hold_recorded = True
 
-            self._last_audio_release_s = release_at_s + piece_dur_s * 0.9
+            self._last_audio_release_s = release_at_s + piece_dur_s * 0.95
 
             raw_pts_ns = int(piece_pts_us * 1000 + round(target_ms * 1_000_000))
             pts_ns = max(self._last_audio_pts_ns + 1, max(0, raw_pts_ns))

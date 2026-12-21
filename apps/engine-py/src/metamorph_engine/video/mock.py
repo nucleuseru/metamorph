@@ -62,7 +62,7 @@ class SimulatedVideoSession(VideoSession):
             self._out_seq += 1
             flags = FrameFlags.NONE
             if idx == 0:
-                flags |= FrameFlags.KEYFRAME
+                flags |= FrameFlags.KEYFRAME | FrameFlags.START_OF_CHUNK
             if idx == last_idx:
                 flags |= FrameFlags.END_OF_CHUNK
             out_frames.append(
