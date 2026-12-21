@@ -798,4 +798,231 @@ describe("RealtimeSessionClient (native WebRTC + DataChannel)", () => {
     client.setRemoteVideoElement(videoEl3 as unknown as HTMLVideoElement);
     assert.equal(videoEl3.srcObject, null);
   });
+
+  test("applies low-latency capture constraints, motion contentHint, 10ms Opus SDP, jitterBufferTarget, and jitterBufferDelay stats", async () => {
+    const { buildCameraConstraints, preferLowLatencyOpusInSdp } =
+      await import("../../src/lib/media/session-engine-client.ts");
+
+    // 1) Camera constraints helper: landscape 768x432@30, portrait 432x768@30, custom device
+    const land = buildCameraConstraints({ orientation: "landscape", facingMode: "user" });
+    assert.deepEqual(land.width, { ideal: 768 });
+    assert.deepEqual(land.height, { ideal: 432 });
+    assert.deepEqual(land.frameRate, { ideal: 30, max: 30 });
+    assert.deepEqual(land.facingMode, { ideal: "user" });
+
+    const port = buildCameraConstraints({ orientation: "portrait", deviceId: "cam-9" });
+    assert.deepEqual(port.width, { ideal: 432 });
+    assert.deepEqual(port.height, { ideal: 768 });
+    assert.deepEqual(port.deviceId, { exact: "cam-9" });
+
+    // 2) Opus 10ms SDP munging preserves existing params and removes stale ptime
+    const rawSdp = [
+      "v=0",
+      "o=- 1 1 IN IP4 127.0.0.1",
+      "s=-",
+      "t=0 0",
+      "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+      "a=rtpmap:111 opus/48000/2",
+      "a=fmtp:111 minptime=20;stereo=1",
+      "a=ptime:20",
+      "a=maxptime:40",
+      "m=video 9 UDP/TLS/RTP/SAVPF 102",
+      "a=rtpmap:102 H264/90000",
+      "",
+    ].join("\r\n");
+    const munged = preferLowLatencyOpusInSdp(rawSdp, 10);
+    assert.ok(munged.includes("a=fmtp:111 stereo=1;minptime=10;useinbandfec=1\r\n"));
+    assert.ok(munged.includes("a=ptime:10\r\n"));
+    assert.ok(munged.includes("a=maxptime:20\r\n"));
+    assert.equal(munged.includes("a=ptime:20"), false);
+
+    // 3) Full RealtimeSessionClient wiring: offer SDP, contentHint, jitterBufferTarget, jbDelay telemetry
+    const capturedConstraints: MediaStreamConstraints[] = [];
+    const sentOffers: string[] = [];
+    const createdTracks: Array<FakeTrack & { contentHint?: string }> = [];
+    const intervalCallbacks: Array<{ fn: () => void; ms: number }> = [];
+    const peers: Array<
+      FakePeerConnection & {
+        emitRemoteTrackWithReceiver: (
+          kind: "video" | "audio",
+          id: string,
+          receiver: { jitterBufferTarget: number | null },
+        ) => void;
+      }
+    > = [];
+
+    const session = makeSession(["voice", "video"]);
+    const lowLatencySession: SessionDetail = {
+      ...session,
+      initialConfig: {
+        ...session.initialConfig,
+        video: { width: 768, height: 432, fps: 30 },
+      },
+    };
+
+    const client = new RealtimeSessionClient(
+      lowLatencySession,
+      {},
+      {
+        createPeerConnection: (cfg) => {
+          const pc = new FakePeerConnection(cfg) as FakePeerConnection & {
+            emitRemoteTrackWithReceiver: (
+              kind: "video" | "audio",
+              id: string,
+              receiver: { jitterBufferTarget: number | null },
+            ) => void;
+          };
+          pc.createOffer = async () => ({
+            type: "offer",
+            sdp: rawSdp,
+          });
+          pc.emitRemoteTrackWithReceiver = (kind, id, receiver) => {
+            const track = new FakeTrack(kind, id);
+            (pc.ontrack as ((ev: { track: FakeTrack; receiver: unknown }) => void) | null)?.({
+              track,
+              receiver,
+            });
+          };
+          peers.push(pc);
+          return pc as unknown as RTCPeerConnection;
+        },
+        createMediaStream: (tracks) =>
+          new FakeMediaStream((tracks as unknown as FakeTrack[]) ?? []) as unknown as MediaStream,
+        getUserMedia: async (constraints) => {
+          capturedConstraints.push(constraints);
+          const track = new FakeTrack(constraints.video ? "video" : "audio", "ll-track");
+          createdTracks.push(track);
+          return new FakeMediaStream([track]) as unknown as MediaStream;
+        },
+        createAudioElement: () => null,
+        createAudioContext: () => null,
+        sendOffer: async (_id, body) => {
+          sentOffers.push(body.sdp);
+          return {
+            peer_id: "peer-ll",
+            sdp: "v=0\r\n",
+            type: "answer",
+            voice_active: true,
+            video_active: true,
+            video_config: null,
+            audio_config: null,
+            assets: {
+              has_prompt: true,
+              has_ref_image: true,
+              has_ref_audio: true,
+              voice_ready: true,
+              video_ready: true,
+            },
+          };
+        },
+        sendIce: async () => ({ ok: true }),
+        closePeer: async () => ({ ok: true }),
+        setIntervalFn: (fn, ms) => {
+          intervalCallbacks.push({ fn, ms });
+          return intervalCallbacks.length as unknown as ReturnType<typeof setTimeout>;
+        },
+        clearIntervalFn: () => {},
+      },
+    );
+
+    await client.connect({});
+    const pc = peers[0]!;
+    const dc = pc.dataChannels[0]!;
+
+    // Offer SDP has 10ms Opus framing applied
+    assert.equal(sentOffers.length, 1);
+    assert.ok(sentOffers[0]!.includes("a=ptime:10"));
+    assert.ok(sentOffers[0]!.includes("minptime=10"));
+
+    // Camera capture used 768x432@30 and set contentHint = "motion" & maxFramerate = 30
+    const videoCapture = capturedConstraints.find((c) => Boolean(c.video))
+      ?.video as MediaTrackConstraints;
+    assert.deepEqual(videoCapture.width, { ideal: 768 });
+    assert.deepEqual(videoCapture.height, { ideal: 432 });
+    assert.deepEqual(videoCapture.frameRate, { ideal: 30, max: 30 });
+    const videoTrack = createdTracks.find((t) => t.kind === "video");
+    assert.equal(videoTrack?.contentHint, "motion");
+    const videoSender = pc.senders.find((s) => s.track?.kind === "video");
+    assert.equal(videoSender?.params.encodings[0]?.maxFramerate, 30);
+
+    // Remote tracks configure RTCRtpReceiver.jitterBufferTarget (20ms audio, 30ms video)
+    const audioReceiver = { jitterBufferTarget: null as number | null };
+    const videoReceiver = { jitterBufferTarget: null as number | null };
+    pc.emitRemoteTrackWithReceiver("audio", "rem-a", audioReceiver);
+    pc.emitRemoteTrackWithReceiver("video", "rem-v", videoReceiver);
+    assert.equal(audioReceiver.jitterBufferTarget, 20);
+    assert.equal(videoReceiver.jitterBufferTarget, 30);
+
+    // Stats loop computes delta jitterBufferDelay / jitterBufferEmittedCount for audio & video
+    dc.simulateOpen();
+    const statsPoll = intervalCallbacks.find((c) => c.ms === 1_500);
+    assert.ok(statsPoll);
+    pc.statsReport = new Map([
+      [
+        "a-in",
+        {
+          id: "a-in",
+          type: "inbound-rtp",
+          kind: "audio",
+          packetsReceived: 100,
+          packetsLost: 0,
+          jitterBufferDelay: 1.0,
+          jitterBufferEmittedCount: 50,
+        },
+      ],
+      [
+        "v-in",
+        {
+          id: "v-in",
+          type: "inbound-rtp",
+          kind: "video",
+          packetsReceived: 60,
+          packetsLost: 0,
+          jitterBufferDelay: 0.9,
+          jitterBufferEmittedCount: 30,
+        },
+      ],
+    ]);
+    statsPoll!.fn();
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Next sample: audio delta = 1.0s / 50 = 20ms; video delta = 1.05s / 30 = 35ms
+    pc.statsReport = new Map([
+      [
+        "a-in",
+        {
+          id: "a-in",
+          type: "inbound-rtp",
+          kind: "audio",
+          packetsReceived: 200,
+          packetsLost: 0,
+          jitterBufferDelay: 2.0,
+          jitterBufferEmittedCount: 100,
+        },
+      ],
+      [
+        "v-in",
+        {
+          id: "v-in",
+          type: "inbound-rtp",
+          kind: "video",
+          packetsReceived: 120,
+          packetsLost: 0,
+          jitterBufferDelay: 1.95,
+          jitterBufferEmittedCount: 60,
+        },
+      ],
+    ]);
+    statsPoll!.fn();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const netMsg = dc.sent.filter((m) => m.type === "network_stats").at(-1);
+    assert.ok(netMsg);
+    assert.equal(netMsg.audio_jitter_buffer_ms, 20);
+    assert.equal(netMsg.video_jitter_buffer_ms, 35);
+    assert.deepEqual(client.getJitterBufferStats(), { audioMs: 20, videoMs: 35 });
+
+    client.stop();
+    assert.deepEqual(client.getJitterBufferStats(), { audioMs: null, videoMs: null });
+  });
 });

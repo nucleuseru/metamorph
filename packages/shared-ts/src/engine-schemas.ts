@@ -210,6 +210,8 @@ export const EngineControlClientNetworkStatsMessage = Schema.Struct({
   rtt_ms: Schema.optionalKey(Schema.Finite),
   jitter_ms: Schema.optionalKey(Schema.Finite),
   available_downlink_bps: Schema.optionalKey(Schema.Finite),
+  audio_jitter_buffer_ms: Schema.optionalKey(Schema.Finite),
+  video_jitter_buffer_ms: Schema.optionalKey(Schema.Finite),
 });
 
 export const EngineControlClientPingMessage = Schema.Struct({

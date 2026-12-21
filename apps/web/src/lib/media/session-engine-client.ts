@@ -72,6 +72,134 @@ const ICE_RESTART_DELAY_MS = 1_500;
 const ICE_RESTART_TIMEOUT_MS = 6_000;
 const MAX_ICE_RESTARTS_PER_PEER = 2;
 const NETWORK_STATS_INTERVAL_MS = 1_500;
+const DEFAULT_CAPTURE_WIDTH = 768;
+const DEFAULT_CAPTURE_HEIGHT = 432;
+const DEFAULT_CAPTURE_FPS = 30;
+const DEFAULT_OPUS_PTIME_MS = 10;
+const AUDIO_JITTER_BUFFER_TARGET_MS = 20;
+const VIDEO_JITTER_BUFFER_TARGET_MS = 30;
+
+export interface CameraConstraintOptions {
+  readonly deviceId?: string;
+  readonly facingMode?: "user" | "environment";
+  readonly orientation?: "landscape" | "portrait";
+  readonly width?: number;
+  readonly height?: number;
+  readonly fps?: number;
+}
+
+export function buildCameraConstraints(opts: CameraConstraintOptions = {}): MediaTrackConstraints {
+  const baseW = opts.width ?? DEFAULT_CAPTURE_WIDTH;
+  const baseH = opts.height ?? DEFAULT_CAPTURE_HEIGHT;
+  let width = baseW;
+  let height = baseH;
+  if (opts.orientation === "portrait") {
+    width = Math.min(baseW, baseH);
+    height = Math.max(baseW, baseH);
+  } else if (opts.orientation === "landscape") {
+    width = Math.max(baseW, baseH);
+    height = Math.min(baseW, baseH);
+  }
+  const frameRate = opts.fps ?? DEFAULT_CAPTURE_FPS;
+  return {
+    ...(opts.deviceId
+      ? { deviceId: { exact: opts.deviceId } }
+      : opts.facingMode
+        ? { facingMode: { ideal: opts.facingMode } }
+        : {}),
+    width: { ideal: width },
+    height: { ideal: height },
+    frameRate: { ideal: frameRate, max: Math.max(frameRate, DEFAULT_CAPTURE_FPS) },
+  };
+}
+
+/**
+ * Configure the Opus audio section of an SDP offer/answer for low-latency framing
+ * (`a=ptime:10`, `a=maxptime:20`, and `minptime=10;useinbandfec=1` on Opus fmtp).
+ */
+export function preferLowLatencyOpusInSdp(sdp: string, ptimeMs = DEFAULT_OPUS_PTIME_MS): string {
+  if (!sdp || !sdp.includes("m=audio")) return sdp;
+  const clamped = Math.max(10, Math.min(60, Math.round(ptimeMs)));
+  const maxPtime = Math.max(20, clamped);
+  const lineEnding = sdp.includes("\r\n") ? "\r\n" : "\n";
+  const hadTrailingNewline = sdp.endsWith("\n");
+  const lines = sdp.split(/\r?\n/);
+  if (hadTrailingNewline && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+
+  const audioStart = lines.findIndex((line) => line.startsWith("m=audio "));
+  if (audioStart === -1) return sdp;
+  let audioEnd = lines.length;
+  for (let i = audioStart + 1; i < lines.length; i++) {
+    if (lines[i]!.startsWith("m=")) {
+      audioEnd = i;
+      break;
+    }
+  }
+
+  const audioSection = lines.slice(audioStart, audioEnd);
+  const opusPts = new Set<string>();
+  for (const line of audioSection) {
+    const match = /^a=rtpmap:(\d+)\s+opus\/\d+/i.exec(line);
+    if (match?.[1]) {
+      opusPts.add(match[1]);
+    }
+  }
+  if (opusPts.size === 0) return sdp;
+
+  const updatedFmtpPts = new Set<string>();
+  const rewrittenAudio: string[] = [];
+
+  for (const line of audioSection) {
+    if (line.startsWith("a=ptime:") || line.startsWith("a=maxptime:")) {
+      continue;
+    }
+    const fmtpMatch = /^a=fmtp:(\d+)\s+(.*)$/i.exec(line);
+    if (fmtpMatch?.[1] && opusPts.has(fmtpMatch[1])) {
+      const pt = fmtpMatch[1];
+      updatedFmtpPts.add(pt);
+      const rawParams = fmtpMatch[2] ?? "";
+      const parts = rawParams
+        .split(";")
+        .map((p) => p.trim())
+        .filter((p) => p.length > 0 && !p.toLowerCase().startsWith("minptime="));
+      const hasFec = parts.some((p) => p.toLowerCase().startsWith("useinbandfec="));
+      parts.push(`minptime=${clamped}`);
+      if (!hasFec) {
+        parts.push("useinbandfec=1");
+      }
+      rewrittenAudio.push(`a=fmtp:${pt} ${parts.join(";")}`);
+      continue;
+    }
+    rewrittenAudio.push(line);
+  }
+
+  // Add fmtp lines for any Opus payload type that didn't already have one.
+  const withMissingFmtp: string[] = [];
+  for (const line of rewrittenAudio) {
+    withMissingFmtp.push(line);
+    const rtpmapMatch = /^a=rtpmap:(\d+)\s+opus\/\d+/i.exec(line);
+    if (rtpmapMatch?.[1] && !updatedFmtpPts.has(rtpmapMatch[1])) {
+      withMissingFmtp.push(`a=fmtp:${rtpmapMatch[1]} minptime=${clamped};useinbandfec=1`);
+      updatedFmtpPts.add(rtpmapMatch[1]);
+    }
+  }
+
+  withMissingFmtp.push(`a=ptime:${clamped}`, `a=maxptime:${maxPtime}`);
+
+  const merged = [...lines.slice(0, audioStart), ...withMissingFmtp, ...lines.slice(audioEnd)];
+  return merged.join(lineEnding) + (hadTrailingNewline ? lineEnding : "");
+}
+
+function applyLowLatencyVideoHint(track: MediaStreamTrack): void {
+  if (track.kind !== "video") return;
+  try {
+    track.contentHint = "motion";
+  } catch {
+    // Non-fatal: some browsers/environments expose read-only contentHint
+  }
+}
 
 function toRtcIceServers(servers: ReadonlyArray<IceServerConfig>): RTCIceServer[] {
   return servers.map((s) => ({
@@ -118,14 +246,17 @@ function preferH264OnTransceiver(transceiver: RTCRtpTransceiver): void {
   }
 }
 
-async function applyOutboundVideoConstraints(sender: RTCRtpSender | null): Promise<void> {
+async function applyOutboundVideoConstraints(
+  sender: RTCRtpSender | null,
+  targetFps = DEFAULT_CAPTURE_FPS,
+): Promise<void> {
   if (!sender || typeof sender.getParameters !== "function") return;
   try {
     const params = sender.getParameters();
     const encodings = params.encodings && params.encodings.length > 0 ? params.encodings : [{}];
     const first = encodings[0] ?? {};
     first.maxBitrate = 1_800_000;
-    first.maxFramerate = 24;
+    first.maxFramerate = Math.max(15, Math.round(targetFps));
     params.encodings = [first, ...encodings.slice(1)];
     await sender.setParameters(params);
   } catch {
@@ -200,7 +331,19 @@ export class RealtimeSessionClient {
   private iceRestartFallbackTimer: TimerHandle | null = null;
   private iceRestartInFlight = false;
   private iceRestartCount = 0;
-  private prevRxStats = new Map<string, { readonly received: number; readonly lost: number }>();
+  private prevRxStats = new Map<
+    string,
+    {
+      readonly received: number;
+      readonly lost: number;
+      readonly jbDelayS?: number;
+      readonly jbEmitted?: number;
+    }
+  >();
+  private lastJitterBufferMs: { audio: number | null; video: number | null } = {
+    audio: null,
+    video: null,
+  };
   private connectGen = 0;
 
   constructor(
@@ -402,7 +545,10 @@ export class RealtimeSessionClient {
         } else {
           this.videoSender = pc.addTrack(videoTrack, stream);
         }
-        await applyOutboundVideoConstraints(this.videoSender);
+        await applyOutboundVideoConstraints(
+          this.videoSender,
+          this.getTargetVideoCaptureOptions().fps,
+        );
       }
 
       if (hasVoice) {
@@ -432,7 +578,7 @@ export class RealtimeSessionClient {
 
       pc.ontrack = (event: RTCTrackEvent) => {
         if (this.pc !== pc || this.intentionalStop) return;
-        this.handleRemoteTrack(event.track);
+        this.handleRemoteTrack(event.track, event.receiver);
       };
 
       pc.onicecandidate = (event: RTCPeerConnectionIceEvent) => {
@@ -521,10 +667,16 @@ export class RealtimeSessionClient {
       this.setPhase(opts.isReconnect ? "reconnecting" : "starting");
       const offer = await pc.createOffer();
       if (this.intentionalStop || gen !== this.connectGen) return;
-      await pc.setLocalDescription(offer);
+      const lowLatencyOffer: RTCSessionDescriptionInit =
+        offer.sdp !== undefined ? { ...offer, sdp: preferLowLatencyOpusInSdp(offer.sdp) } : offer;
+      try {
+        await pc.setLocalDescription(lowLatencyOffer);
+      } catch {
+        await pc.setLocalDescription(offer);
+      }
       if (this.intentionalStop || gen !== this.connectGen) return;
 
-      const offerSdp = pc.localDescription?.sdp ?? offer.sdp ?? "";
+      const offerSdp = pc.localDescription?.sdp ?? lowLatencyOffer.sdp ?? "";
       const answer = await this.deps.sendOffer(this.session.id, {
         sdp: offerSdp,
         type: "offer",
@@ -588,10 +740,16 @@ export class RealtimeSessionClient {
 
       const offer = await pc.createOffer({ iceRestart: true });
       if (this.pc !== pc || this.intentionalStop || gen !== this.connectGen) return;
-      await pc.setLocalDescription(offer);
+      const lowLatencyOffer: RTCSessionDescriptionInit =
+        offer.sdp !== undefined ? { ...offer, sdp: preferLowLatencyOpusInSdp(offer.sdp) } : offer;
+      try {
+        await pc.setLocalDescription(lowLatencyOffer);
+      } catch {
+        await pc.setLocalDescription(offer);
+      }
       if (this.pc !== pc || this.intentionalStop || gen !== this.connectGen) return;
 
-      const offerSdp = pc.localDescription?.sdp ?? offer.sdp ?? "";
+      const offerSdp = pc.localDescription?.sdp ?? lowLatencyOffer.sdp ?? "";
       const answer = await this.deps.sendIceRestart(this.session.id, {
         peer_id: activePeerId,
         sdp: offerSdp,
@@ -761,7 +919,38 @@ export class RealtimeSessionClient {
     void this.remoteVideoEl.play?.().catch(() => {});
   }
 
-  private handleRemoteTrack(track: MediaStreamTrack): void {
+  private getTargetVideoCaptureOptions(): { width?: number; height?: number; fps: number } {
+    const videoCfg = {
+      ...this.session.initialConfig.video,
+      ...this.initialOverrides.video,
+    };
+    const width =
+      typeof videoCfg.width === "number" && videoCfg.width > 0 ? videoCfg.width : undefined;
+    const height =
+      typeof videoCfg.height === "number" && videoCfg.height > 0 ? videoCfg.height : undefined;
+    const fps =
+      typeof videoCfg.fps === "number" && videoCfg.fps > 0 ? videoCfg.fps : DEFAULT_CAPTURE_FPS;
+    return {
+      ...(width !== undefined ? { width } : {}),
+      ...(height !== undefined ? { height } : {}),
+      fps,
+    };
+  }
+
+  private handleRemoteTrack(track: MediaStreamTrack, receiver?: RTCRtpReceiver | null): void {
+    if (receiver) {
+      const targetMs =
+        track.kind === "audio" ? AUDIO_JITTER_BUFFER_TARGET_MS : VIDEO_JITTER_BUFFER_TARGET_MS;
+      try {
+        if ("jitterBufferTarget" in receiver) {
+          (receiver as RTCRtpReceiver & { jitterBufferTarget: number | null }).jitterBufferTarget =
+            targetMs;
+        }
+      } catch {
+        // Non-fatal: older browsers may reject or lack jitterBufferTarget
+      }
+    }
+
     if (!this.remoteStream) {
       this.remoteStream = this.deps.createMediaStream();
     }
@@ -811,16 +1000,21 @@ export class RealtimeSessionClient {
         .getVideoTracks()
         .find((t) => t.readyState === "live");
       if (liveTrack) {
+        applyLowLatencyVideoHint(liveTrack);
         return liveTrack;
       }
     }
     const stream = await this.deps.getUserMedia({
-      video: this.cameraDeviceId ? { deviceId: { exact: this.cameraDeviceId } } : true,
+      video: buildCameraConstraints({
+        ...(this.cameraDeviceId ? { deviceId: this.cameraDeviceId } : {}),
+        ...this.getTargetVideoCaptureOptions(),
+      }),
     });
     const track = stream.getVideoTracks()[0];
     if (!track) {
       throw new Error("No video track available from camera.");
     }
+    applyLowLatencyVideoHint(track);
     this.ownedVideoTrack = track;
     return track;
   }
@@ -942,6 +1136,8 @@ export class RealtimeSessionClient {
       let maxJitterMs: number | undefined;
       let rttMs: number | undefined;
       let availableDownlinkBps: number | undefined;
+      let audioJitterBufferMs: number | undefined;
+      let videoJitterBufferMs: number | undefined;
 
       report.forEach((rawStat) => {
         const stat = rawStat as Record<string, unknown>;
@@ -950,6 +1146,17 @@ export class RealtimeSessionClient {
           const id = String(stat["id"] ?? stat["ssrc"] ?? "inbound");
           const received = Number(stat["packetsReceived"] ?? 0);
           const lost = Number(stat["packetsLost"] ?? 0);
+          const mediaKind = String(stat["kind"] ?? stat["mediaType"] ?? "");
+          const rawJbDelayS = stat["jitterBufferDelay"];
+          const rawJbEmitted = stat["jitterBufferEmittedCount"];
+          const jbDelayS = typeof rawJbDelayS === "number" ? rawJbDelayS : Number.NaN;
+          const jbEmitted = typeof rawJbEmitted === "number" ? rawJbEmitted : Number.NaN;
+          const hasJbSample =
+            Number.isFinite(jbDelayS) &&
+            jbDelayS >= 0 &&
+            Number.isFinite(jbEmitted) &&
+            jbEmitted >= 0;
+
           const prev = this.prevRxStats.get(id);
           if (prev) {
             const dRecv = Math.max(0, received - prev.received);
@@ -959,8 +1166,26 @@ export class RealtimeSessionClient {
               const frac = Math.min(1, dLost / total);
               maxLoss = maxLoss === undefined ? frac : Math.max(maxLoss, frac);
             }
+            if (hasJbSample && prev.jbDelayS !== undefined && prev.jbEmitted !== undefined) {
+              const dDelay = jbDelayS - prev.jbDelayS;
+              const dEmitted = jbEmitted - prev.jbEmitted;
+              if (dDelay >= 0 && dEmitted > 0) {
+                const avgMs = (dDelay / dEmitted) * 1000;
+                if (mediaKind === "audio") {
+                  audioJitterBufferMs = avgMs;
+                  this.lastJitterBufferMs.audio = Number(avgMs.toFixed(1));
+                } else if (mediaKind === "video") {
+                  videoJitterBufferMs = avgMs;
+                  this.lastJitterBufferMs.video = Number(avgMs.toFixed(1));
+                }
+              }
+            }
           }
-          this.prevRxStats.set(id, { received, lost });
+          this.prevRxStats.set(id, {
+            received,
+            lost,
+            ...(hasJbSample ? { jbDelayS, jbEmitted } : {}),
+          });
 
           const jitterS = Number(stat["jitter"]);
           if (Number.isFinite(jitterS) && jitterS >= 0) {
@@ -986,7 +1211,9 @@ export class RealtimeSessionClient {
         maxLoss !== undefined ||
         rttMs !== undefined ||
         maxJitterMs !== undefined ||
-        availableDownlinkBps !== undefined
+        availableDownlinkBps !== undefined ||
+        audioJitterBufferMs !== undefined ||
+        videoJitterBufferMs !== undefined
       ) {
         this.sendControl({
           type: "network_stats",
@@ -995,6 +1222,12 @@ export class RealtimeSessionClient {
           ...(maxJitterMs !== undefined ? { jitter_ms: Number(maxJitterMs.toFixed(1)) } : {}),
           ...(availableDownlinkBps !== undefined
             ? { available_downlink_bps: Math.round(availableDownlinkBps) }
+            : {}),
+          ...(audioJitterBufferMs !== undefined
+            ? { audio_jitter_buffer_ms: Number(audioJitterBufferMs.toFixed(1)) }
+            : {}),
+          ...(videoJitterBufferMs !== undefined
+            ? { video_jitter_buffer_ms: Number(videoJitterBufferMs.toFixed(1)) }
             : {}),
         });
       }
@@ -1112,6 +1345,7 @@ export class RealtimeSessionClient {
     if (!this.videoSender || !stream) return;
     const track = stream.getVideoTracks().find((t) => t.readyState === "live");
     if (!track) return;
+    applyLowLatencyVideoHint(track);
     track.enabled = !this.camPaused;
     if (this.ownedVideoTrack && this.ownedVideoTrack !== track) {
       this.ownedVideoTrack.stop();
@@ -1124,10 +1358,14 @@ export class RealtimeSessionClient {
     this.cameraDeviceId = deviceId;
     if (!this.videoSender) return;
     const stream = await this.deps.getUserMedia({
-      video: deviceId ? { deviceId: { exact: deviceId } } : true,
+      video: buildCameraConstraints({
+        ...(deviceId ? { deviceId } : {}),
+        ...this.getTargetVideoCaptureOptions(),
+      }),
     });
     const track = stream.getVideoTracks()[0];
     if (!track) return;
+    applyLowLatencyVideoHint(track);
     track.enabled = !this.camPaused;
     if (this.ownedVideoTrack && this.ownedVideoTrack !== track) {
       this.ownedVideoTrack.stop();
@@ -1168,6 +1406,13 @@ export class RealtimeSessionClient {
 
   getRttMs(): number | null {
     return this.lastRttMs;
+  }
+
+  getJitterBufferStats(): { readonly audioMs: number | null; readonly videoMs: number | null } {
+    return {
+      audioMs: this.lastJitterBufferMs.audio,
+      videoMs: this.lastJitterBufferMs.video,
+    };
   }
 
   getConnectionMode(): "webrtc" {
@@ -1272,6 +1517,7 @@ export class RealtimeSessionClient {
     this.iceRestartInFlight = false;
     this.iceRestartCount = 0;
     this.prevRxStats.clear();
+    this.lastJitterBufferMs = { audio: null, video: null };
 
     if (opts.notifyEngine && activePeerId) {
       void this.deps
