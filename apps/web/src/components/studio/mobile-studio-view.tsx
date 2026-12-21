@@ -47,7 +47,6 @@ import {
   STUDIO_MODES,
   STYLE_SUGGESTIONS,
   characterSupportsMode,
-  formatModeLabel,
   isCharacterCompatibleWithMode,
   type StudioMode,
 } from "@/lib/creator-copy";
@@ -265,7 +264,7 @@ export function MobileStudioView({
   const menuTitleId = useId();
   const reviewTitleId = useId();
 
-  const [presetsVisible, setPresetsVisible] = useState(true);
+  const [presetsVisible, setPresetsVisible] = useState(false);
   const [pipVisible, setPipVisible] = useState(true);
   const [modeSheetOpen, setModeSheetOpen] = useState(false);
   const [menuSheetOpen, setMenuSheetOpen] = useState(false);
@@ -538,7 +537,7 @@ export function MobileStudioView({
               !isStreaming
                 ? "h-full w-full"
                 : pipVisible
-                  ? "pointer-events-none absolute top-[calc(env(safe-area-inset-top)+4.5rem)] left-3.5 z-20 aspect-[9/16] w-20 rounded-2xl border border-white/25 shadow-xl"
+                  ? "pointer-events-none absolute top-[calc(env(safe-area-inset-top)+3.75rem)] left-3.5 z-20 aspect-[9/16] w-[72px] rounded-2xl border border-white/25 shadow-xl"
                   : "pointer-events-none absolute size-px opacity-0",
               camPaused && (!isStreaming || pipVisible) && "opacity-30 grayscale",
             )}
@@ -553,7 +552,7 @@ export function MobileStudioView({
                 showToast("Raw PiP hidden");
               }}
               aria-label="Hide raw camera preview"
-              className="absolute top-[calc(env(safe-area-inset-top)+4.5rem)] left-3.5 z-20 aspect-[9/16] w-20 rounded-2xl"
+              className="absolute top-[calc(env(safe-area-inset-top)+3.75rem)] left-3.5 z-20 aspect-[9/16] w-[72px] rounded-2xl"
             >
               <span className="absolute bottom-1.5 left-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-semibold tracking-wide text-white uppercase">
                 Raw
@@ -563,7 +562,7 @@ export function MobileStudioView({
         </div>
       ) : (
         /* VOICE-ONLY AUDIO-REACTIVE CANVAS */
-        <div className="relative flex h-full w-full flex-col items-center justify-center bg-gradient-to-b from-[#16181f] via-[#11131a] to-background px-6 pb-36">
+        <div className="relative flex h-full w-full flex-col items-center justify-center bg-gradient-to-b from-[#16181f] via-[#11131a] to-background px-6 pb-24">
           <div className="relative flex items-center justify-center">
             <div
               aria-hidden="true"
@@ -618,11 +617,11 @@ export function MobileStudioView({
       {/* TOP & BOTTOM GRADIENT SCRIMS */}
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-x-0 top-0 z-10 h-32 bg-gradient-to-b from-black/75 via-black/35 to-transparent"
+        className="pointer-events-none absolute inset-x-0 top-0 z-10 h-24 bg-gradient-to-b from-black/70 via-black/30 to-transparent"
       />
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-72 bg-gradient-to-t from-black/90 via-black/55 to-transparent"
+        className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-48 bg-gradient-to-t from-black/85 via-black/45 to-transparent"
       />
 
       {/* SNAPSHOT FLASH OVERLAY */}
@@ -636,7 +635,7 @@ export function MobileStudioView({
 
       {/* WARM-UP / PROVISIONING OVERLAY */}
       {isWarming && activeSession ? (
-        <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center bg-black/50 px-8 pb-24 text-center backdrop-blur-md">
+        <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center bg-black/50 px-8 pb-20 text-center backdrop-blur-md">
           <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-white/15 bg-black/60 px-3 py-1 text-xs font-semibold text-accent-foreground">
             <Spinner className="size-3.5" />
             <span>{statusBadge?.label ?? "Starting..."}</span>
@@ -647,10 +646,10 @@ export function MobileStudioView({
       ) : null}
 
       {/* TOP FLOATING BAR */}
-      <div className="absolute inset-x-0 top-0 z-30 flex items-center justify-between gap-2 px-3.5 pt-[max(0.75rem,env(safe-area-inset-top))]">
+      <div className="absolute inset-x-0 top-0 z-30 flex items-center justify-between gap-2 px-3 pt-[max(0.625rem,env(safe-area-inset-top))]">
         {/* Left: Status Pill + End Session Button */}
         <div className="flex items-center gap-1.5">
-          <div className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-black/60 px-3 text-xs font-semibold text-white backdrop-blur-md">
+          <div className="inline-flex h-8 items-center gap-1.5 rounded-full border border-white/15 bg-black/55 px-2.5 text-xs font-semibold text-white backdrop-blur-md">
             {isRecordingOutput ? (
               <>
                 <span className="size-2 animate-pulse rounded-full bg-destructive" />
@@ -681,7 +680,7 @@ export function MobileStudioView({
               disabled={isStopping}
               onClick={onStopSession}
               aria-label="End live session"
-              className="inline-flex h-9 items-center rounded-full bg-destructive/90 px-3 text-xs font-semibold text-destructive-foreground shadow-sm transition-transform active:scale-95 disabled:opacity-50"
+              className="inline-flex h-8 items-center rounded-full bg-destructive/90 px-2.5 text-xs font-semibold text-destructive-foreground shadow-sm transition-transform active:scale-95 disabled:opacity-50"
             >
               {isStopping ? "..." : "End"}
             </button>
@@ -695,12 +694,12 @@ export function MobileStudioView({
           aria-haspopup="dialog"
           aria-label="Change transform mode"
           className={cn(
-            "inline-flex h-9 items-center gap-1 rounded-full border border-white/15 bg-black/60 px-3 text-xs font-semibold text-white backdrop-blur-md transition-transform active:scale-95",
+            "inline-flex h-8 items-center gap-1 rounded-full border border-white/15 bg-black/55 px-2.5 text-xs font-semibold text-white backdrop-blur-md transition-transform active:scale-95",
             isSessionLive && "opacity-80",
           )}
         >
           <span className="truncate">{currentModeLabel}</span>
-          {!isSessionLive ? <CaretDownIcon className="size-3.5 text-white/75" /> : null}
+          {!isSessionLive ? <CaretDownIcon className="size-3 text-white/75" /> : null}
         </button>
 
         {/* Right: Studio Menu Button */}
@@ -709,14 +708,14 @@ export function MobileStudioView({
           onClick={() => setMenuSheetOpen(true)}
           aria-haspopup="dialog"
           aria-label="Open studio menu"
-          className="inline-flex size-9 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md transition-transform active:scale-95"
+          className="inline-flex size-8 items-center justify-center rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md transition-transform active:scale-95"
         >
-          <DotsThreeVerticalIcon className="size-5" weight="bold" />
+          <DotsThreeVerticalIcon className="size-4" weight="bold" />
         </button>
       </div>
 
       {/* FLOATING BANNERS & TOASTS */}
-      <div className="pointer-events-none absolute top-[calc(max(0.75rem,env(safe-area-inset-top))+3rem)] right-16 left-3.5 z-30 flex flex-col items-start gap-1.5">
+      <div className="pointer-events-none absolute top-[calc(max(0.625rem,env(safe-area-inset-top))+2.5rem)] right-14 left-3 z-30 flex flex-col items-start gap-1.5">
         {countdownWarningS !== null ? (
           <div
             role="status"
@@ -764,7 +763,7 @@ export function MobileStudioView({
           <div
             role="status"
             aria-live="polite"
-            className="rounded-full border border-white/15 bg-black/75 px-3.5 py-1.5 text-xs font-medium text-white shadow-lg backdrop-blur-md"
+            className="rounded-full border border-white/15 bg-black/75 px-3 py-1 text-xs font-medium text-white shadow-lg backdrop-blur-md"
           >
             {transientToast}
           </div>
@@ -780,8 +779,8 @@ export function MobileStudioView({
         ) : null}
       </div>
 
-      {/* RIGHT VERTICAL CAMERA RAIL */}
-      <div className="absolute top-[calc(max(0.75rem,env(safe-area-inset-top))+4rem)] right-3.5 z-30 flex flex-col items-center gap-2.5">
+      {/* COMPACT RIGHT VERTICAL CAMERA CAPSULE */}
+      <div className="absolute top-[calc(max(0.625rem,env(safe-area-inset-top))+3.25rem)] right-3 z-30 flex flex-col items-center gap-1 rounded-full border border-white/15 bg-black/50 p-1 backdrop-blur-md">
         {hasVideo ? (
           <button
             type="button"
@@ -790,30 +789,9 @@ export function MobileStudioView({
               showToast(facingMode === "user" ? "Rear camera" : "Front camera");
             }}
             aria-label="Flip camera"
-            className="flex size-10 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md transition-transform active:scale-90"
+            className="flex size-9 items-center justify-center rounded-full text-white transition-all active:scale-90"
           >
-            <CameraRotateIcon className="size-5" />
-          </button>
-        ) : null}
-
-        {hasVideo ? (
-          <button
-            type="button"
-            onClick={onToggleCamPaused}
-            aria-label={camPaused ? "Resume camera" : "Pause camera"}
-            aria-pressed={camPaused}
-            className={cn(
-              "flex size-10 items-center justify-center rounded-full border backdrop-blur-md transition-transform active:scale-90",
-              camPaused
-                ? "border-destructive/70 bg-destructive/25 text-destructive-text"
-                : "border-white/15 bg-black/60 text-white",
-            )}
-          >
-            {camPaused ? (
-              <VideoCameraSlashIcon className="size-5" />
-            ) : (
-              <VideoCameraIcon className="size-5" />
-            )}
+            <CameraRotateIcon className="size-[18px]" />
           </button>
         ) : null}
 
@@ -825,16 +803,14 @@ export function MobileStudioView({
               aria-label={micMuted ? "Unmute microphone" : "Mute microphone"}
               aria-pressed={micMuted}
               className={cn(
-                "flex size-10 items-center justify-center rounded-full border backdrop-blur-md transition-transform active:scale-90",
-                micMuted
-                  ? "border-destructive/70 bg-destructive/25 text-destructive-text"
-                  : "border-white/15 bg-black/60 text-white",
+                "flex size-9 items-center justify-center rounded-full transition-all active:scale-90",
+                micMuted ? "bg-destructive/30 text-destructive-text" : "text-white",
               )}
             >
               {micMuted ? (
-                <MicrophoneSlashIcon className="size-5" />
+                <MicrophoneSlashIcon className="size-[18px]" />
               ) : (
-                <MicrophoneIcon className="size-5" />
+                <MicrophoneIcon className="size-[18px]" />
               )}
             </button>
 
@@ -847,16 +823,14 @@ export function MobileStudioView({
               aria-label={monitorMuted ? "Enable voice monitor" : "Mute voice monitor"}
               aria-pressed={!monitorMuted}
               className={cn(
-                "flex size-10 items-center justify-center rounded-full border backdrop-blur-md transition-transform active:scale-90",
-                !monitorMuted
-                  ? "border-accent-foreground/60 bg-primary/25 text-accent-foreground"
-                  : "border-white/15 bg-black/60 text-white/80",
+                "flex size-9 items-center justify-center rounded-full transition-all active:scale-90",
+                !monitorMuted ? "bg-primary/30 text-accent-foreground" : "text-white/80",
               )}
             >
               {monitorMuted ? (
-                <SpeakerSlashIcon className="size-5" />
+                <SpeakerSlashIcon className="size-[18px]" />
               ) : (
-                <SpeakerHighIcon className="size-5" />
+                <SpeakerHighIcon className="size-[18px]" />
               )}
             </button>
           </>
@@ -869,13 +843,11 @@ export function MobileStudioView({
             aria-label="Toggle style presets"
             aria-pressed={presetsVisible}
             className={cn(
-              "flex size-10 items-center justify-center rounded-full border backdrop-blur-md transition-transform active:scale-90",
-              presetsVisible
-                ? "border-accent-foreground/60 bg-primary/25 text-accent-foreground"
-                : "border-white/15 bg-black/60 text-white/80",
+              "flex size-9 items-center justify-center rounded-full transition-all active:scale-90",
+              presetsVisible ? "bg-primary/30 text-accent-foreground" : "text-white/80",
             )}
           >
-            <SparkleIcon className="size-5" />
+            <SparkleIcon className="size-[18px]" />
           </button>
         ) : null}
 
@@ -886,22 +858,20 @@ export function MobileStudioView({
             aria-label="Toggle raw camera picture-in-picture"
             aria-pressed={pipVisible}
             className={cn(
-              "flex size-10 items-center justify-center rounded-full border backdrop-blur-md transition-transform active:scale-90",
-              pipVisible
-                ? "border-accent-foreground/60 bg-primary/25 text-accent-foreground"
-                : "border-white/15 bg-black/60 text-white/80",
+              "flex size-9 items-center justify-center rounded-full transition-all active:scale-90",
+              pipVisible ? "bg-primary/30 text-accent-foreground" : "text-white/80",
             )}
           >
-            <PictureInPictureIcon className="size-5" />
+            <PictureInPictureIcon className="size-[18px]" />
           </button>
         ) : null}
       </div>
 
-      {/* BOTTOM CAMERA DECK */}
-      <div className="absolute inset-x-0 bottom-0 z-30 flex flex-col gap-2.5 pb-[max(1.25rem,env(safe-area-inset-bottom))]">
-        {/* Style Preset Chips (Video Modes) */}
+      {/* COMPACT BOTTOM CAMERA DECK */}
+      <div className="absolute inset-x-0 bottom-0 z-30 flex flex-col gap-1 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+        {/* Style Preset Chips (Collapsed by default; toggle via right-rail Sparkle button) */}
         {hasVideo && presetsVisible ? (
-          <div className="px-3.5">
+          <div className="mb-0.5 px-3">
             <div
               role="radiogroup"
               aria-label="Transform style preset"
@@ -918,7 +888,7 @@ export function MobileStudioView({
                     disabled={isApplyingConfig}
                     onClick={() => onPickStyleSuggestion(suggestion.value)}
                     className={cn(
-                      "shrink-0 rounded-full border px-3 py-1.5 text-xs font-medium backdrop-blur-md transition-all active:scale-95 disabled:opacity-50",
+                      "shrink-0 rounded-full border px-2.5 py-1 text-xs font-medium backdrop-blur-md transition-all active:scale-95 disabled:opacity-50",
                       isSelectedChip
                         ? "border-accent-foreground/60 bg-primary/30 text-white"
                         : "border-white/15 bg-black/55 text-white/85 hover:text-white",
@@ -932,22 +902,10 @@ export function MobileStudioView({
           </div>
         ) : null}
 
-        {/* Active Character Pill */}
-        <div className="flex items-center justify-center px-4">
-          <div className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-black/60 px-3 py-1 text-xs backdrop-blur-md">
-            <span className="max-w-44 truncate font-semibold text-white">
-              {selectedCharacter ? selectedCharacter.name : "Pick a character"}
-            </span>
-            {selectedCharacter ? (
-              <>
-                <span className="size-1 rounded-full bg-white/40" />
-                <span className="text-muted-foreground">
-                  {formatModeLabel(selectedCharacter.modalities)}
-                </span>
-              </>
-            ) : null}
-          </div>
-        </div>
+        {/* Lightweight Active Character Name */}
+        <p className="truncate px-6 text-center text-xs font-semibold text-white/95 drop-shadow-[0_1px_4px_rgba(0,0,0,0.9)]">
+          {selectedCharacter ? selectedCharacter.name : "Pick a character"}
+        </p>
 
         {/* Snapchat-Style Character Lens Carousel */}
         <section
@@ -962,10 +920,10 @@ export function MobileStudioView({
                 tabIndex={0}
                 role="group"
                 aria-label="Characters"
-                className="mobile-lens-track relative no-scrollbar flex items-center gap-3.5 overflow-x-auto py-3.5"
+                className="mobile-lens-track relative no-scrollbar flex items-center gap-3 overflow-x-auto py-2.5"
               >
-                {/* Exact leading spacer: 50% - 28px (half 56px avatar) - 14px (gap-3.5) */}
-                <div aria-hidden="true" className="w-[calc(50%-42px)] shrink-0" />
+                {/* Exact leading spacer: 50% - 22px (half 44px avatar) - 12px (gap-3) */}
+                <div aria-hidden="true" className="w-[calc(50%-34px)] shrink-0" />
 
                 {visibleCharacters.map((character, idx) => {
                   const isSelected = character.id === config.personaId;
@@ -987,9 +945,9 @@ export function MobileStudioView({
                         onSelectCharacter(character.id);
                       }}
                       className={cn(
-                        "relative flex size-14 shrink-0 snap-center items-center justify-center overflow-hidden rounded-full border-2 bg-surface transition-all duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:opacity-40",
+                        "relative flex size-11 shrink-0 snap-center items-center justify-center overflow-hidden rounded-full border-2 bg-surface transition-all duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:opacity-40",
                         isSelected
-                          ? "scale-110 border-white opacity-100 shadow-[0_0_20px_rgba(0,144,255,0.5)] ring-2 ring-primary ring-offset-2 ring-offset-background"
+                          ? "scale-112 border-white opacity-100 shadow-[0_0_16px_rgba(0,144,255,0.5)] ring-2 ring-primary ring-offset-2 ring-offset-background"
                           : "border-white/30 opacity-75 shadow-md hover:opacity-95",
                       )}
                     >
@@ -1001,7 +959,7 @@ export function MobileStudioView({
                         />
                       ) : (
                         <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-primary/70 to-accent text-white">
-                          <WaveformIcon className="size-6" />
+                          <WaveformIcon className="size-5" />
                         </div>
                       )}
                     </button>
@@ -1011,13 +969,13 @@ export function MobileStudioView({
                 <Link
                   href="/characters"
                   aria-label="Create new character"
-                  className="flex size-12 shrink-0 items-center justify-center rounded-full border border-white/20 bg-black/60 text-white/90 backdrop-blur-md transition-transform active:scale-95"
+                  className="flex size-10 shrink-0 items-center justify-center rounded-full border border-white/20 bg-black/55 text-white/90 backdrop-blur-md transition-transform active:scale-95"
                 >
-                  <PlusIcon className="size-5" weight="bold" />
+                  <PlusIcon className="size-4" weight="bold" />
                 </Link>
 
                 {/* Exact trailing spacer so max scroll centers the last character with '+' cleanly beside it */}
-                <div aria-hidden="true" className="w-[max(0px,calc(50%-104px))] shrink-0" />
+                <div aria-hidden="true" className="w-[max(0px,calc(50%-86px))] shrink-0" />
               </div>
 
               <p className="sr-only" role="status" aria-live="polite">
@@ -1025,12 +983,12 @@ export function MobileStudioView({
               </p>
             </>
           ) : (
-            <div className="flex items-center justify-center px-4 py-2">
+            <div className="flex items-center justify-center px-4 py-1.5">
               <Link
                 href="/characters"
-                className="inline-flex h-10 items-center gap-1.5 rounded-full border border-white/20 bg-black/65 px-4 text-xs font-semibold text-white backdrop-blur-md transition-transform active:scale-95"
+                className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/20 bg-black/65 px-3.5 text-xs font-semibold text-white backdrop-blur-md transition-transform active:scale-95"
               >
-                <PlusIcon className="size-4" weight="bold" />
+                <PlusIcon className="size-3.5" weight="bold" />
                 <span>
                   {personas.length === 0
                     ? "Create your first character"
@@ -1041,8 +999,8 @@ export function MobileStudioView({
           )}
         </section>
 
-        {/* PRIMARY SHUTTER ROW */}
-        <div className="mt-0.5 grid grid-cols-3 items-center px-6">
+        {/* COMPACT PRIMARY SHUTTER ROW */}
+        <div className="grid grid-cols-3 items-center px-6">
           {/* Left: Captured Media Tray */}
           <div className="flex justify-start">
             <button
@@ -1055,7 +1013,7 @@ export function MobileStudioView({
                 }
               }}
               aria-label="Open captured recordings"
-              className="relative flex size-12 items-center justify-center overflow-hidden rounded-xl border border-white/20 bg-black/60 text-white/85 backdrop-blur-md transition-transform active:scale-90"
+              className="relative flex size-10 items-center justify-center overflow-hidden rounded-xl border border-white/20 bg-black/55 text-white/85 backdrop-blur-md transition-transform active:scale-90"
             >
               {latestCapture ? (
                 latestCapture.kind === "photo" ? (
@@ -1066,18 +1024,18 @@ export function MobileStudioView({
                   />
                 ) : (
                   <div className="flex h-full w-full flex-col items-center justify-center bg-primary/25 text-accent-foreground">
-                    <PlayIcon className="size-4" weight="fill" />
+                    <PlayIcon className="size-3.5" weight="fill" />
                     <span className="text-[10px] font-semibold tabular-nums">
                       {formatTimer(latestCapture.durationS)}
                     </span>
                   </div>
                 )
               ) : (
-                <ImagesIcon className="size-5" />
+                <ImagesIcon className="size-[18px]" />
               )}
 
               {captures.length > 0 ? (
-                <span className="absolute -top-1 -right-1 flex h-5 min-w-5 items-center justify-center rounded-full bg-primary px-1 text-[11px] font-bold text-primary-foreground">
+                <span className="absolute -top-1 -right-1 flex h-4.5 min-w-4.5 items-center justify-center rounded-full bg-primary px-1 text-[10px] font-bold text-primary-foreground">
                   {captures.length}
                 </span>
               ) : null}
@@ -1100,7 +1058,7 @@ export function MobileStudioView({
                       : "Start recording"
               }
               className={cn(
-                "relative flex size-[74px] items-center justify-center rounded-full transition-transform focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-primary active:scale-95 disabled:opacity-80",
+                "relative flex size-[62px] items-center justify-center rounded-full transition-transform focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-primary active:scale-95 disabled:opacity-80",
                 !isSessionLive && !canGoLive && "opacity-55",
               )}
             >
@@ -1115,7 +1073,7 @@ export function MobileStudioView({
               <span
                 aria-hidden="true"
                 className={cn(
-                  "absolute inset-0 rounded-full border-[3.5px] transition-colors",
+                  "absolute inset-0 rounded-full border-[3px] transition-colors",
                   isRecordingOutput
                     ? "border-destructive"
                     : isSessionLive && !isStreaming
@@ -1129,27 +1087,27 @@ export function MobileStudioView({
                 className={cn(
                   "flex items-center justify-center shadow-inner transition-all duration-200",
                   !isSessionLive
-                    ? "size-[58px] rounded-full bg-primary text-primary-foreground"
+                    ? "size-[48px] rounded-full bg-primary text-primary-foreground"
                     : !isStreaming
-                      ? "size-[54px] rounded-full bg-surface text-foreground"
+                      ? "size-[46px] rounded-full bg-surface text-foreground"
                       : isRecordingOutput
-                        ? "size-7 rounded-[7px] bg-destructive"
-                        : "size-[58px] rounded-full bg-destructive",
+                        ? "size-6 rounded-[6px] bg-destructive"
+                        : "size-[48px] rounded-full bg-destructive",
                 )}
               >
                 {!isSessionLive ? (
                   isStarting ? (
-                    <Spinner className="size-5" />
+                    <Spinner className="size-4.5" />
                   ) : (
-                    <PlayIcon className="size-5 translate-x-0.5" weight="fill" />
+                    <PlayIcon className="size-4.5 translate-x-0.5" weight="fill" />
                   )
                 ) : !isStreaming ? (
-                  <Spinner className="size-5 text-accent-foreground" />
+                  <Spinner className="size-4.5 text-accent-foreground" />
                 ) : null}
               </span>
             </button>
 
-            <span className="mt-1.5 text-xs font-semibold text-white/90">
+            <span className="mt-1 text-[11px] font-semibold text-white/90 drop-shadow-[0_1px_3px_rgba(0,0,0,0.85)]">
               {!isSessionLive
                 ? isStarting
                   ? "Starting..."
@@ -1170,9 +1128,9 @@ export function MobileStudioView({
                 disabled={!isStreaming}
                 onClick={handleSnapshotPress}
                 aria-label="Take snapshot"
-                className="flex size-12 items-center justify-center rounded-full border border-white/20 bg-black/60 text-white backdrop-blur-md transition-all active:scale-90 disabled:opacity-35"
+                className="flex size-10 items-center justify-center rounded-full border border-white/20 bg-black/55 text-white backdrop-blur-md transition-all active:scale-90 disabled:opacity-35"
               >
-                <CameraIcon className="size-5" />
+                <CameraIcon className="size-[18px]" />
               </button>
             ) : null}
           </div>
@@ -1283,6 +1241,30 @@ export function MobileStudioView({
               </span>
               <span className="text-accent-foreground">Open</span>
             </Link>
+
+            {hasVideo ? (
+              <button
+                type="button"
+                onClick={() => {
+                  onToggleCamPaused();
+                  showToast(camPaused ? "Camera resumed" : "Camera paused");
+                }}
+                aria-pressed={camPaused}
+                className="flex w-full items-center justify-between rounded-xl border border-border bg-surface px-3.5 py-3 text-left text-xs font-semibold text-foreground transition-colors hover:border-primary"
+              >
+                <span className="inline-flex items-center gap-2">
+                  {camPaused ? (
+                    <VideoCameraSlashIcon className="size-4 text-destructive-text" />
+                  ) : (
+                    <VideoCameraIcon className="size-4 text-primary" />
+                  )}
+                  Camera feed
+                </span>
+                <span className={camPaused ? "text-destructive-text" : "text-accent-foreground"}>
+                  {camPaused ? "Paused" : "Active"}
+                </span>
+              </button>
+            ) : null}
 
             {hasVideo ? (
               <div className="flex items-center justify-between gap-3 rounded-xl border border-border bg-surface px-3.5 py-3 text-xs">
