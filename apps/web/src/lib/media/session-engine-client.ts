@@ -300,6 +300,7 @@ export class RealtimeSessionClient {
   private micMuted = false;
   private camPaused = false;
   private monitorMuted = true;
+  private audioProcessing = false;
   private initialOverrides: {
     prompt?: string | null;
     ref_image_url?: string | null;
@@ -399,6 +400,7 @@ export class RealtimeSessionClient {
     micMuted?: boolean;
     camPaused?: boolean;
     monitorMuted?: boolean;
+    audioProcessing?: boolean;
     initialOverrides?: {
       prompt?: string | null;
       ref_image_url?: string | null;
@@ -415,6 +417,7 @@ export class RealtimeSessionClient {
     this.micMuted = options.micMuted ?? false;
     this.camPaused = options.camPaused ?? false;
     this.monitorMuted = options.monitorMuted ?? true;
+    this.audioProcessing = options.audioProcessing ?? false;
     this.initialOverrides = options.initialOverrides ?? {};
 
     this.intentionalStop = false;
@@ -1022,7 +1025,10 @@ export class RealtimeSessionClient {
 
   private async acquireAudioTrack(deviceId?: string): Promise<MediaStreamTrack> {
     const stream = await this.deps.getUserMedia({
-      audio: buildMicrophoneConstraints(deviceId),
+      audio: buildMicrophoneConstraints({
+        ...(deviceId ? { deviceId } : {}),
+        audioProcessing: this.audioProcessing,
+      }),
     });
     const track = stream.getAudioTracks()[0];
     if (!track) {
@@ -1377,6 +1383,21 @@ export class RealtimeSessionClient {
     track.enabled = !this.micMuted;
     await this.audioSender.replaceTrack(track);
     this.attachInputLevelMeter(this.deps.createMediaStream([track]));
+  }
+
+  async setAudioProcessing(enabled: boolean): Promise<void> {
+    const previous = this.audioProcessing;
+    this.audioProcessing = enabled;
+    if (!this.audioSender) return;
+    try {
+      const track = await this.acquireAudioTrack(this.micDeviceId);
+      track.enabled = !this.micMuted;
+      await this.audioSender.replaceTrack(track);
+      this.attachInputLevelMeter(this.deps.createMediaStream([track]));
+    } catch (err) {
+      this.audioProcessing = previous;
+      throw err;
+    }
   }
 
   async setSpeakerDevice(deviceId: string): Promise<void> {

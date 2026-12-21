@@ -25,6 +25,7 @@ import {
   TrashIcon,
   VideoCameraIcon,
   VideoCameraSlashIcon,
+  WarningCircleIcon,
   WaveformIcon,
   XIcon,
 } from "@phosphor-icons/react";
@@ -41,6 +42,7 @@ import {
 } from "react";
 
 import { Spinner } from "@/components/ui/spinner";
+import { Switch } from "@/components/ui/switch";
 import type { Persona, SessionDetail } from "@/lib/api-client";
 import { authClient } from "@/lib/auth-client";
 import {
@@ -86,6 +88,7 @@ interface MobileStudioViewProps {
   micMuted: boolean;
   camPaused: boolean;
   monitorMuted: boolean;
+  audioProcessing: boolean;
   isRecordingOutput: boolean;
   recordingDurationS: number;
   facingMode: "user" | "environment";
@@ -111,6 +114,7 @@ interface MobileStudioViewProps {
   onToggleCamPaused: () => void;
   onToggleMicMuted: () => void;
   onToggleMonitorMuted: () => void;
+  onToggleAudioProcessing: (enabled: boolean) => void;
   onSelectMic: (id: string) => void;
   onSelectSpeaker: (id: string) => void;
   onToggleRecordOutput: () => void;
@@ -224,6 +228,7 @@ export function MobileStudioView({
   micMuted,
   camPaused,
   monitorMuted,
+  audioProcessing,
   isRecordingOutput,
   recordingDurationS,
   facingMode,
@@ -249,6 +254,7 @@ export function MobileStudioView({
   onToggleCamPaused,
   onToggleMicMuted,
   onToggleMonitorMuted,
+  onToggleAudioProcessing,
   onSelectMic,
   onSelectSpeaker,
   onToggleRecordOutput,
@@ -263,6 +269,8 @@ export function MobileStudioView({
   const modeTitleId = useId();
   const menuTitleId = useId();
   const reviewTitleId = useId();
+  const audioProcessingId = useId();
+  const audioProcessingDescId = useId();
 
   const [presetsVisible, setPresetsVisible] = useState(false);
   const [pipVisible, setPipVisible] = useState(true);
@@ -1295,6 +1303,50 @@ export function MobileStudioView({
                     );
                   })}
                 </div>
+              </div>
+            ) : null}
+
+            {hasVoice ? (
+              <div className="flex flex-col gap-2 rounded-xl border border-border bg-surface px-3.5 py-3 text-xs">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <label
+                      htmlFor={audioProcessingId}
+                      className="cursor-pointer font-semibold text-foreground"
+                    >
+                      Audio processing
+                    </label>
+                    <p id={audioProcessingDescId} className="mt-0.5 text-muted-foreground">
+                      Echo cancellation, noise suppression, and auto gain.
+                    </p>
+                  </div>
+                  <Switch
+                    id={audioProcessingId}
+                    checked={audioProcessing}
+                    onCheckedChange={(checked) => {
+                      onToggleAudioProcessing(checked);
+                      showToast(checked ? "Audio processing on" : "Audio processing off");
+                    }}
+                    aria-describedby={audioProcessingDescId}
+                    className="mt-0.5"
+                  />
+                </div>
+                <p
+                  role={audioProcessing ? "status" : undefined}
+                  className={cn(
+                    "flex items-start gap-1.5 rounded-lg border px-2.5 py-2 text-[11px] leading-4 font-medium transition-colors",
+                    audioProcessing
+                      ? "border-destructive/35 bg-destructive/12 text-destructive-text"
+                      : "border-border bg-background text-muted-foreground",
+                  )}
+                >
+                  <WarningCircleIcon className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    {audioProcessing
+                      ? "Browser audio processing is on — this may affect voice cloning quality."
+                      : "Off by default. Enabling may affect voice cloning quality."}
+                  </span>
+                </p>
               </div>
             ) : null}
 

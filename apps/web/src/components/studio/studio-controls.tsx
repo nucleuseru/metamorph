@@ -1,13 +1,14 @@
 "use client";
 
 import type { VideoOrientation } from "@metamorph/shared";
-import { PlusIcon, WaveformIcon } from "@phosphor-icons/react";
+import { PlusIcon, WarningCircleIcon, WaveformIcon } from "@phosphor-icons/react";
 import Link from "next/link";
 import { useId } from "react";
 
 import { buttonVariants } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
+import { Switch } from "@/components/ui/switch";
 import type { Persona } from "@/lib/api-client";
 import {
   STUDIO_MODES,
@@ -33,9 +34,11 @@ interface StudioControlsProps {
   isSessionActive: boolean;
   isApplyingConfig: boolean;
   personas: Persona[];
+  audioProcessing: boolean;
   onChange: (patch: Partial<StudioConfigState>) => void;
   onSelectCharacter: (characterId: string) => void;
   onPickStyleSuggestion: (value: string) => void;
+  onToggleAudioProcessing: (enabled: boolean) => void;
 }
 
 export function StudioControls({
@@ -43,13 +46,18 @@ export function StudioControls({
   isSessionActive,
   isApplyingConfig,
   personas,
+  audioProcessing,
   onChange,
   onSelectCharacter,
   onPickStyleSuggestion,
+  onToggleAudioProcessing,
 }: StudioControlsProps) {
   const modeLabelId = useId();
   const orientationLabelId = useId();
+  const audioProcessingId = useId();
+  const audioProcessingDescId = useId();
   const hasVideo = config.mode === "video" || config.mode === "both";
+  const hasVoice = config.mode === "voice" || config.mode === "both";
   const visibleCharacters = personas.filter((character) =>
     characterSupportsMode(character, config.mode),
   );
@@ -250,6 +258,52 @@ export function StudioControls({
                   );
                 })}
               </div>
+            </div>
+          </>
+        ) : null}
+
+        {/* Audio Processing Toggle */}
+        {hasVoice ? (
+          <>
+            <Separator />
+            <div className="flex flex-col gap-2">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex flex-col gap-0.5">
+                  <label
+                    htmlFor={audioProcessingId}
+                    className="cursor-pointer text-sm leading-5 font-semibold text-foreground"
+                  >
+                    Audio processing
+                  </label>
+                  <p id={audioProcessingDescId} className="text-xs leading-4 text-muted-foreground">
+                    Echo cancellation, noise suppression, and auto gain.
+                  </p>
+                </div>
+                <Switch
+                  id={audioProcessingId}
+                  checked={audioProcessing}
+                  onCheckedChange={onToggleAudioProcessing}
+                  aria-describedby={audioProcessingDescId}
+                  className="mt-0.5"
+                />
+              </div>
+
+              <p
+                role={audioProcessing ? "status" : undefined}
+                className={cn(
+                  "flex items-start gap-1.5 rounded-md border px-2.5 py-2 text-xs leading-4 font-medium transition-colors",
+                  audioProcessing
+                    ? "border-destructive/35 bg-destructive/12 text-destructive-text"
+                    : "border-border bg-surface text-muted-foreground",
+                )}
+              >
+                <WarningCircleIcon className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                <span>
+                  {audioProcessing
+                    ? "Browser audio processing is on — this may affect voice cloning quality."
+                    : "Off by default. Enabling may affect voice cloning quality."}
+                </span>
+              </p>
             </div>
           </>
         ) : null}
