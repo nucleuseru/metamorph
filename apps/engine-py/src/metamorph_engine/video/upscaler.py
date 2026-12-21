@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import importlib
 import logging
 from pathlib import Path
@@ -152,7 +151,7 @@ def _build_span_model(
             out3 = self.c3_r(out2_act)
             sim_att = torch_mod.sigmoid(out3) - 0.5
             out = (out3 + x) * sim_att
-            return out, out1, sim_att
+            return out, out1_act, sim_att
 
     class SPAN(nn.Module):
         def __init__(self) -> None:
@@ -184,7 +183,9 @@ def _build_span_model(
 
         def forward(self, x: Any) -> Any:
             if self.mean is not None:
-                mean = self.mean.to(device=x.device, dtype=x.dtype)
+                mean = self.mean
+                if mean.device != x.device or mean.dtype != x.dtype:
+                    mean = mean.to(device=x.device, dtype=x.dtype)
                 x = (x - mean) * self.img_range
             out_feature = self.conv_1(x)
             out_b1, _, _ = self.block_1(out_feature)
@@ -195,11 +196,7 @@ def _build_span_model(
             out_b6, out_b5_2, _ = self.block_6(out_b5)
             out_b6 = self.conv_2(out_b6)
             out = self.conv_cat(torch_mod.cat([out_feature, out_b6, out_b1, out_b5_2], dim=1))
-            output = self.upsampler(out)
-            if self.mean is not None:
-                mean = self.mean.to(device=output.device, dtype=output.dtype)
-                output = output / self.img_range + mean
-            return output
+            return self.upsampler(out)
 
     return SPAN()
 
@@ -251,7 +248,11 @@ class SpanVideoUpscaler:
         self, model: Any, *, default_norm: bool
     ) -> tuple[bool, float, float, float]:
         """Pick `(norm, img_range)` via a dark/bright identity probe so checkpoints never invert."""
-        default_mean = self._torch.Tensor((0.4488, 0.4371, 0.4040)).view(1, 3, 1, 1)
+        default_mean = (
+            self._torch.Tensor((0.4488, 0.4371, 0.4040))
+            .view(1, 3, 1, 1)
+            .to(device=self._device, dtype=self._dtype)
+        )
         candidates: list[tuple[bool, float]] = (
             [(True, 255.0), (False, 1.0), (True, 1.0)]
             if default_norm
@@ -368,7 +369,7 @@ class SpanVideoUpscaler:
         if src_h >= target_h and src_w >= target_w:
             return rgb_01
 
-        with contextlib.nullcontext():
+        with self._torch.no_grad():
             x = rgb_01
             if x.device != self._device or x.dtype != self._dtype:
                 x = x.to(device=self._device, dtype=self._dtype)
@@ -381,23 +382,22 @@ class SpanVideoUpscaler:
                 sr = sr[:, :, top : top + crop_h, left : left + crop_w]
 
             if crop_h == target_h and crop_w == target_w:
-                return sr
-
-            if crop_h >= target_h and crop_w >= target_w:
-                return self._f.interpolate(
+                out = sr
+            elif crop_h >= target_h and crop_w >= target_w:
+                out = self._f.interpolate(
                     sr,
                     size=(target_h, target_w),
                     mode="area",
                 ).clamp_(0.0, 1.0)
-
-            return (
-                self._f.interpolate(
+            else:
+                out = self._f.interpolate(
                     sr.float(),
                     size=(target_h, target_w),
                     mode="bicubic",
                     align_corners=False,
                     antialias=True,
-                )
-                .to(dtype=self._dtype)
-                .clamp_(0.0, 1.0)
-            )
+                ).clamp_(0.0, 1.0)
+
+            if out.dtype != rgb_01.dtype:
+                out = out.to(dtype=rgb_01.dtype)
+            return out
