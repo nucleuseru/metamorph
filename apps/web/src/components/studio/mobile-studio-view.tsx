@@ -646,30 +646,30 @@ export function MobileStudioView({
       ) : null}
 
       {/* TOP FLOATING BAR */}
-      <div className="absolute inset-x-0 top-0 z-30 flex items-center justify-between gap-2 px-3 pt-[max(0.625rem,env(safe-area-inset-top))]">
+      <div className="absolute inset-x-0 top-0 z-30 grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-1.5 px-3 pt-[max(0.625rem,env(safe-area-inset-top))]">
         {/* Left: Status Pill + End Session Button */}
-        <div className="flex items-center gap-1.5">
-          <div className="inline-flex h-8 items-center gap-1.5 rounded-full border border-white/15 bg-black/55 px-2.5 text-xs font-semibold text-white backdrop-blur-md">
+        <div className="flex max-w-full min-w-0 items-center gap-1.5 justify-self-start">
+          <div className="inline-flex h-8 min-w-0 items-center gap-1.5 rounded-full border border-white/15 bg-black/55 px-2.5 text-xs font-semibold text-white backdrop-blur-md">
             {isRecordingOutput ? (
               <>
-                <span className="size-2 animate-pulse rounded-full bg-destructive" />
-                <span className="tabular-nums">REC {formatTimer(recordingDurationS)}</span>
+                <span className="size-2 shrink-0 animate-pulse rounded-full bg-destructive" />
+                <span className="truncate tabular-nums">REC {formatTimer(recordingDurationS)}</span>
               </>
             ) : statusBadge ? (
               <>
                 {statusBadge.indicator === "live-dot" ? (
-                  <span className="size-2 animate-pulse rounded-full bg-primary" />
+                  <span className="size-2 shrink-0 animate-pulse rounded-full bg-primary" />
                 ) : statusBadge.indicator === "spinner" ? (
-                  <Spinner className="size-3 text-accent-foreground" />
+                  <Spinner className="size-3 shrink-0 text-accent-foreground" />
                 ) : (
-                  <span className="size-2 rounded-full bg-muted-foreground" />
+                  <span className="size-2 shrink-0 rounded-full bg-muted-foreground" />
                 )}
-                <span>{statusBadge.label}</span>
+                <span className="truncate">{statusBadge.label}</span>
               </>
             ) : (
               <>
-                <span className="size-2 rounded-full bg-muted-foreground" />
-                <span>Preview</span>
+                <span className="size-2 shrink-0 rounded-full bg-muted-foreground" />
+                <span className="truncate">Preview</span>
               </>
             )}
           </div>
@@ -680,7 +680,7 @@ export function MobileStudioView({
               disabled={isStopping}
               onClick={onStopSession}
               aria-label="End live session"
-              className="inline-flex h-8 items-center rounded-full bg-destructive/90 px-2.5 text-xs font-semibold text-destructive-foreground shadow-sm transition-transform active:scale-95 disabled:opacity-50"
+              className="inline-flex h-8 shrink-0 items-center rounded-full bg-destructive/90 px-2.5 text-xs font-semibold text-destructive-foreground shadow-sm transition-transform active:scale-95 disabled:opacity-50"
             >
               {isStopping ? "..." : "End"}
             </button>
@@ -694,12 +694,12 @@ export function MobileStudioView({
           aria-haspopup="dialog"
           aria-label="Change transform mode"
           className={cn(
-            "inline-flex h-8 items-center gap-1 rounded-full border border-white/15 bg-black/55 px-2.5 text-xs font-semibold text-white backdrop-blur-md transition-transform active:scale-95",
+            "inline-flex h-8 items-center gap-1 justify-self-center rounded-full border border-white/15 bg-black/55 px-2.5 text-xs font-semibold text-white backdrop-blur-md transition-transform active:scale-95",
             isSessionLive && "opacity-80",
           )}
         >
           <span className="truncate">{currentModeLabel}</span>
-          {!isSessionLive ? <CaretDownIcon className="size-3 text-white/75" /> : null}
+          {!isSessionLive ? <CaretDownIcon className="size-3 shrink-0 text-white/75" /> : null}
         </button>
 
         {/* Right: Studio Menu Button */}
@@ -708,7 +708,7 @@ export function MobileStudioView({
           onClick={() => setMenuSheetOpen(true)}
           aria-haspopup="dialog"
           aria-label="Open studio menu"
-          className="inline-flex size-8 items-center justify-center rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md transition-transform active:scale-95"
+          className="inline-flex size-8 items-center justify-center justify-self-end rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md transition-transform active:scale-95"
         >
           <DotsThreeVerticalIcon className="size-4" weight="bold" />
         </button>
