@@ -1031,7 +1031,7 @@ describe("RealtimeSessionClient (native WebRTC + DataChannel)", () => {
     assert.deepEqual(client.getJitterBufferStats(), { audioMs: null, videoMs: null });
   });
 
-  test("disables echo cancellation, noise suppression, and auto gain control in microphone constraints", async () => {
+  test("disables audio processing by default and supports toggling via setAudioProcessing", async () => {
     const { buildMicrophoneConstraints } = await import("../../src/lib/media/devices.ts");
 
     const defaultConstraints = buildMicrophoneConstraints();
@@ -1040,10 +1040,97 @@ describe("RealtimeSessionClient (native WebRTC + DataChannel)", () => {
     assert.equal(defaultConstraints.autoGainControl, false);
     assert.equal(defaultConstraints.deviceId, undefined);
 
-    const specificConstraints = buildMicrophoneConstraints("mic-studio-1");
-    assert.deepEqual(specificConstraints.deviceId, { exact: "mic-studio-1" });
-    assert.equal(specificConstraints.echoCancellation, false);
-    assert.equal(specificConstraints.noiseSuppression, false);
-    assert.equal(specificConstraints.autoGainControl, false);
+    const specificDisabled = buildMicrophoneConstraints("mic-studio-1");
+    assert.deepEqual(specificDisabled.deviceId, { exact: "mic-studio-1" });
+    assert.equal(specificDisabled.echoCancellation, false);
+    assert.equal(specificDisabled.noiseSuppression, false);
+    assert.equal(specificDisabled.autoGainControl, false);
+
+    const enabledConstraints = buildMicrophoneConstraints({
+      deviceId: "mic-studio-1",
+      audioProcessing: true,
+    });
+    assert.deepEqual(enabledConstraints.deviceId, { exact: "mic-studio-1" });
+    assert.equal(enabledConstraints.echoCancellation, true);
+    assert.equal(enabledConstraints.noiseSuppression, true);
+    assert.equal(enabledConstraints.autoGainControl, true);
+
+    const capturedAudioConstraints: MediaTrackConstraints[] = [];
+    const peers: FakePeerConnection[] = [];
+    let micCount = 0;
+
+    const client = new RealtimeSessionClient(
+      makeSession(["voice"]),
+      {},
+      {
+        createPeerConnection: (cfg) => {
+          const pc = new FakePeerConnection(cfg);
+          peers.push(pc);
+          return pc as unknown as RTCPeerConnection;
+        },
+        createMediaStream: (tracks) =>
+          new FakeMediaStream((tracks as unknown as FakeTrack[]) ?? []) as unknown as MediaStream,
+        getUserMedia: async (constraints) => {
+          capturedAudioConstraints.push(constraints.audio as MediaTrackConstraints);
+          micCount += 1;
+          return new FakeMediaStream([
+            new FakeTrack("audio", `mic-ap-${micCount}`),
+          ]) as unknown as MediaStream;
+        },
+        createAudioElement: () => null,
+        createAudioContext: () => null,
+        sendOffer: async () => ({
+          peer_id: "peer-ap",
+          sdp: "v=0\r\n",
+          type: "answer",
+          voice_active: true,
+          video_active: false,
+          video_config: null,
+          audio_config: null,
+          assets: {
+            has_prompt: false,
+            has_ref_image: false,
+            has_ref_audio: true,
+            voice_ready: true,
+            video_ready: false,
+          },
+        }),
+        sendIce: async () => ({ ok: true }),
+        closePeer: async () => ({ ok: true }),
+      },
+    );
+
+    await client.connect({ micDeviceId: "mic-studio-1", micMuted: true });
+    assert.equal(capturedAudioConstraints.length, 1);
+    assert.deepEqual(capturedAudioConstraints[0], {
+      deviceId: { exact: "mic-studio-1" },
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+    });
+
+    await client.setAudioProcessing(true);
+    assert.equal(capturedAudioConstraints.length, 2);
+    assert.deepEqual(capturedAudioConstraints[1], {
+      deviceId: { exact: "mic-studio-1" },
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    });
+    const audioSender = peers[0]!.senders.find((s) => s.track?.kind === "audio");
+    assert.equal(audioSender?.track?.id, "mic-ap-2");
+    assert.equal(audioSender?.track?.enabled, false);
+
+    await client.setAudioProcessing(false);
+    assert.equal(capturedAudioConstraints.length, 3);
+    assert.deepEqual(capturedAudioConstraints[2], {
+      deviceId: { exact: "mic-studio-1" },
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+    });
+    assert.equal(audioSender?.track?.id, "mic-ap-3");
+
+    client.stop();
   });
 });

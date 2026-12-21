@@ -119,6 +119,7 @@ export function StudioView() {
   const [micMuted, setMicMuted] = useState(false);
   const [camPaused, setCamPaused] = useState(false);
   const [monitorMuted, setMonitorMuted] = useState(true);
+  const [audioProcessing, setAudioProcessing] = useState(false);
   const [viewLayout] = useState<StudioViewLayout>("pip");
   const [isRecordingOutput, setIsRecordingOutput] = useState(false);
   const [recordingDurationS, setRecordingDurationS] = useState(0);
@@ -162,6 +163,7 @@ export function StudioView() {
     micMuted,
     camPaused,
     monitorMuted,
+    audioProcessing,
     selectedCameraId,
     selectedMicId,
     selectedSpeakerId,
@@ -170,6 +172,7 @@ export function StudioView() {
     micMuted,
     camPaused,
     monitorMuted,
+    audioProcessing,
     selectedCameraId,
     selectedMicId,
     selectedSpeakerId,
@@ -339,7 +342,9 @@ export function StudioView() {
 
     const monitor = new MicLevelMonitor();
     micMonitorRef.current = monitor;
-    void monitor.start(selectedMicId || undefined, setInputLevel).catch(() => {});
+    void monitor
+      .start(selectedMicId || undefined, setInputLevel, { audioProcessing })
+      .catch(() => {});
 
     return () => {
       monitor.stop();
@@ -347,7 +352,7 @@ export function StudioView() {
         micMonitorRef.current = null;
       }
     };
-  }, [activeSessionId, hasVoice, micMuted, selectedMicId]);
+  }, [activeSessionId, hasVoice, micMuted, selectedMicId, audioProcessing]);
 
   const stopOutputRecordingCleanup = useCallback(() => {
     if (recordingTimerRef.current !== null) {
@@ -429,6 +434,7 @@ export function StudioView() {
         micMuted: m.micMuted,
         camPaused: m.camPaused,
         monitorMuted: m.monitorMuted,
+        audioProcessing: m.audioProcessing,
         initialOverrides: {
           prompt: session.modalities.includes("video") ? c.prompt.trim() || null : null,
         },
@@ -877,6 +883,17 @@ export function StudioView() {
     engineClientRef.current?.setMonitorMuted(next);
   };
 
+  const handleToggleAudioProcessing = (enabled: boolean) => {
+    const previous = audioProcessing;
+    setAudioProcessing(enabled);
+    void engineClientRef.current?.setAudioProcessing(enabled).catch((err) => {
+      setAudioProcessing(previous);
+      setErrorBanner(
+        formatFriendlyError(err, "Could not update microphone audio processing. Please try again."),
+      );
+    });
+  };
+
   const handleSelectMic = (id: string) => {
     setSelectedMicId(id);
     void engineClientRef.current?.setMicDevice(id || undefined);
@@ -906,6 +923,7 @@ export function StudioView() {
         micMuted={micMuted}
         camPaused={camPaused}
         monitorMuted={monitorMuted}
+        audioProcessing={audioProcessing}
         isRecordingOutput={isRecordingOutput}
         recordingDurationS={recordingDurationS}
         facingMode={facingMode}
@@ -931,6 +949,7 @@ export function StudioView() {
         onToggleCamPaused={handleToggleCamPaused}
         onToggleMicMuted={handleToggleMicMuted}
         onToggleMonitorMuted={handleToggleMonitorMuted}
+        onToggleAudioProcessing={handleToggleAudioProcessing}
         onSelectMic={handleSelectMic}
         onSelectSpeaker={handleSelectSpeaker}
         onToggleRecordOutput={() => void handleToggleRecordOutput()}
@@ -1004,9 +1023,11 @@ export function StudioView() {
           isSessionActive={Boolean(activeSession)}
           isApplyingConfig={updateConfigMutation.isPending}
           personas={personas}
+          audioProcessing={audioProcessing}
           onChange={patchConfig}
           onSelectCharacter={(id) => void handleSelectCharacter(id)}
           onPickStyleSuggestion={handlePickStyleSuggestion}
+          onToggleAudioProcessing={handleToggleAudioProcessing}
         />
       </div>
     </div>

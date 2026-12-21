@@ -69,17 +69,31 @@ export async function captureVideoSnapshot(video: HTMLVideoElement): Promise<Fil
   return new File([blob], `metamorph-frame-${timestamp}.jpg`, { type: "image/jpeg" });
 }
 
+export interface MicrophoneConstraintOptions {
+  readonly deviceId?: string;
+  /**
+   * Enable browser audio processing (echo cancellation, noise suppression,
+   * and automatic gain control). Defaults to `false` so browser DSP does not
+   * degrade voice cloning output.
+   */
+  readonly audioProcessing?: boolean;
+}
+
 /**
- * Build microphone capture constraints with echo cancellation, noise
- * suppression, and automatic gain control disabled so browser DSP does not
- * degrade voice cloning output.
+ * Build microphone capture constraints. Browser audio processing (echo
+ * cancellation, noise suppression, and automatic gain control) is disabled by
+ * default so DSP does not degrade voice cloning output.
  */
-export function buildMicrophoneConstraints(deviceId?: string): MediaTrackConstraints {
+export function buildMicrophoneConstraints(
+  options: MicrophoneConstraintOptions | string = {},
+): MediaTrackConstraints {
+  const opts = typeof options === "string" ? { deviceId: options } : options;
+  const enabled = opts.audioProcessing ?? false;
   return {
-    ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
-    echoCancellation: false,
-    noiseSuppression: false,
-    autoGainControl: false,
+    ...(opts.deviceId ? { deviceId: { exact: opts.deviceId } } : {}),
+    echoCancellation: enabled,
+    noiseSuppression: enabled,
+    autoGainControl: enabled,
   };
 }
 
@@ -89,9 +103,16 @@ export class MicLevelMonitor {
   private stream: MediaStream | null = null;
   private timer: number | null = null;
 
-  async start(deviceId: string | undefined, onLevel: (rms: number) => void): Promise<void> {
+  async start(
+    deviceId: string | undefined,
+    onLevel: (rms: number) => void,
+    options?: { audioProcessing?: boolean },
+  ): Promise<void> {
     this.stop();
-    const audioConstraint = buildMicrophoneConstraints(deviceId);
+    const audioConstraint = buildMicrophoneConstraints({
+      ...(deviceId ? { deviceId } : {}),
+      audioProcessing: options?.audioProcessing ?? false,
+    });
 
     this.stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
     this.audioCtx = new AudioContext();
