@@ -7,6 +7,7 @@ import contextlib
 import itertools
 import json
 import logging
+import secrets
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -186,6 +187,24 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         self._closed = False
         self._ingress_counter = 0
         self._egress_video_caps_size: tuple[int, int] | None = None
+        self._used_egress_ssrcs: set[int] = set()
+        self._video_egress_ssrc: int | None = None
+        self._audio_egress_ssrc: int | None = None
+        self._video_push_err_logged = False
+
+    def _allocate_egress_ssrc(self) -> int:
+        """Allocate a unique non-zero 32-bit RTP SSRC for an egress payloader/capsfilter.
+
+        Pinning a deterministic non-zero SSRC on both the payloader and its `application/x-rtp`
+        capsfilter before `create-answer` ensures `webrtcbin` announces the real primary SSRC in
+        `a=ssrc-group:FID` / `a=ssrc:` lines instead of `0` (which otherwise causes browsers to
+        treat incoming video RTP packets as an unsignaled SSRC and never paint them to `<video>`).
+        """
+        while True:
+            ssrc = secrets.randbelow(0xFFFF_FFFE) + 1
+            if ssrc not in self._used_egress_ssrcs:
+                self._used_egress_ssrcs.add(ssrc)
+                return ssrc
 
     def _schedule_coro(self, coro: Coroutine[Any, Any, None]) -> None:
         if self._closed:
@@ -289,18 +308,22 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         self._video_encoder = enc
         self._video_encoder_name = enc_name
 
+        video_ssrc = self._allocate_egress_ssrc()
+        self._video_egress_ssrc = video_ssrc
+
         elems: list[Any] = [appsrc, enc]
         if codec == "VP8":
             pay = gst.ElementFactory.make("rtpvp8pay", "video-pay")
             if pay is None:
                 raise RuntimeError("GStreamer element 'rtpvp8pay' is unavailable.")
             set_if_property(pay, "pt", payload_type)
+            set_if_property(pay, "ssrc", video_ssrc)
             set_if_property(pay, "picture-id-mode", 1)
             rtp_caps = gst.ElementFactory.make("capsfilter", "video-rtp-caps")
             rtp_caps.set_property(
                 "caps",
                 gst.Caps.from_string(
-                    f"application/x-rtp,media=video,encoding-name=VP8,payload={payload_type},clock-rate=90000"
+                    f"application/x-rtp,media=video,encoding-name=VP8,payload={payload_type},clock-rate=90000,ssrc=(uint){video_ssrc}"
                 ),
             )
             elems.extend([pay, rtp_caps])
@@ -320,13 +343,14 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
             if pay is None:
                 raise RuntimeError("GStreamer element 'rtph264pay' is unavailable.")
             set_if_property(pay, "pt", payload_type)
+            set_if_property(pay, "ssrc", video_ssrc)
             set_if_property(pay, "config-interval", -1)
             set_enum_property_any(pay, "aggregate-mode", ("zero-latency", 1))
             rtp_caps = gst.ElementFactory.make("capsfilter", "video-rtp-caps")
             rtp_caps.set_property(
                 "caps",
                 gst.Caps.from_string(
-                    f"application/x-rtp,media=video,encoding-name=H264,payload={payload_type},clock-rate=90000,packetization-mode=(string)1"
+                    f"application/x-rtp,media=video,encoding-name=H264,payload={payload_type},clock-rate=90000,packetization-mode=(string)1,ssrc=(uint){video_ssrc}"
                 ),
             )
             elems.extend([h264_caps, parser, pay, rtp_caps])
@@ -398,16 +422,20 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         set_enum_property_any(opusenc, "bandwidth", ("fullband", 1105))
         self._audio_encoder = opusenc
 
+        audio_ssrc = self._allocate_egress_ssrc()
+        self._audio_egress_ssrc = audio_ssrc
+
         pay = gst.ElementFactory.make("rtpopuspay", "audio-pay")
         if pay is None:
             raise RuntimeError("GStreamer element 'rtpopuspay' is unavailable.")
         set_if_property(pay, "pt", payload_type)
+        set_if_property(pay, "ssrc", audio_ssrc)
 
         rtp_caps = gst.ElementFactory.make("capsfilter", "audio-rtp-caps")
         rtp_caps.set_property(
             "caps",
             gst.Caps.from_string(
-                f"application/x-rtp,media=audio,encoding-name=OPUS,payload={payload_type},clock-rate=48000"
+                f"application/x-rtp,media=audio,encoding-name=OPUS,payload={payload_type},clock-rate=48000,ssrc=(uint){audio_ssrc}"
             ),
         )
         queue = gst.ElementFactory.make("queue", "audio-egress-q")
@@ -964,7 +992,19 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
             pts_ns,
             duration_ns,
         )
-        self._video_appsrc.emit("push-buffer", buf)
+        flow = self._video_appsrc.emit("push-buffer", buf)
+        if flow != gst.FlowReturn.OK:
+            if not self._video_push_err_logged:
+                self._video_push_err_logged = True
+                logger.warning(
+                    "Video egress appsrc push-buffer returned %s (peer=%s, size=%dx%d)",
+                    flow,
+                    self.peer_id[:8],
+                    frame.width,
+                    frame.height,
+                )
+        elif self._video_push_err_logged:
+            self._video_push_err_logged = False
 
     async def push_audio(
         self,

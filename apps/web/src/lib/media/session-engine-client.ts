@@ -148,6 +148,7 @@ export class RealtimeSessionClient {
   private remoteVideoEl: HTMLVideoElement | null = null;
   private remoteAudioEl: HTMLAudioElement | null = null;
   private remoteStream: MediaStream | null = null;
+  private remoteVideoStream: MediaStream | null = null;
 
   private videoSender: RTCRtpSender | null = null;
   private audioSender: RTCRtpSender | null = null;
@@ -471,12 +472,7 @@ export class RealtimeSessionClient {
           this.initialConnectAttempts = 0;
           this.reconnectAttempts = 0;
           this.setPhase("streaming");
-          if (this.remoteVideoEl && this.remoteStream) {
-            if (this.remoteVideoEl.srcObject !== this.remoteStream) {
-              this.remoteVideoEl.srcObject = this.remoteStream;
-            }
-            void this.remoteVideoEl.play?.().catch(() => {});
-          }
+          this.attachRemoteVideoElement();
           if (this.remoteAudioEl && !this.monitorMuted) {
             void this.remoteAudioEl.play?.().catch(() => {});
           }
@@ -705,6 +701,7 @@ export class RealtimeSessionClient {
         this.initialConnectAttempts = 0;
         this.reconnectAttempts = 0;
         this.setPhase("streaming");
+        this.attachRemoteVideoElement();
         break;
       }
       case "auth_ok": {
@@ -755,6 +752,15 @@ export class RealtimeSessionClient {
     }
   }
 
+  private attachRemoteVideoElement(): void {
+    if (!this.remoteVideoEl || !this.remoteVideoStream) return;
+    this.remoteVideoEl.muted = true;
+    if (this.remoteVideoEl.srcObject !== this.remoteVideoStream) {
+      this.remoteVideoEl.srcObject = this.remoteVideoStream;
+    }
+    void this.remoteVideoEl.play?.().catch(() => {});
+  }
+
   private handleRemoteTrack(track: MediaStreamTrack): void {
     if (!this.remoteStream) {
       this.remoteStream = this.deps.createMediaStream();
@@ -766,18 +772,11 @@ export class RealtimeSessionClient {
     this.remoteStream.addTrack(track);
 
     if (track.kind === "video") {
-      const attachAndPlay = () => {
-        if (!this.remoteVideoEl || !this.remoteStream) return;
-        this.remoteVideoEl.muted = true;
-        if (this.remoteVideoEl.srcObject !== this.remoteStream) {
-          this.remoteVideoEl.srcObject = this.remoteStream;
-        }
-        void this.remoteVideoEl.play?.().catch(() => {});
-      };
-      attachAndPlay();
+      this.remoteVideoStream = this.deps.createMediaStream([track]);
+      this.attachRemoteVideoElement();
       track.onunmute = () => {
         if (!this.intentionalStop) {
-          attachAndPlay();
+          this.attachRemoteVideoElement();
         }
       };
       return;
@@ -1153,6 +1152,16 @@ export class RealtimeSessionClient {
     }
   }
 
+  setRemoteVideoElement(el: HTMLVideoElement | null): void {
+    if (this.remoteVideoEl && this.remoteVideoEl !== el) {
+      this.remoteVideoEl.srcObject = null;
+    }
+    this.remoteVideoEl = el;
+    if (el && this.remoteVideoStream) {
+      this.attachRemoteVideoElement();
+    }
+  }
+
   getOutputStream(): MediaStream | null {
     return this.remoteStream;
   }
@@ -1302,6 +1311,7 @@ export class RealtimeSessionClient {
     if (this.remoteAudioEl) {
       this.remoteAudioEl.srcObject = null;
     }
+    this.remoteVideoStream = null;
     this.remoteStream = null;
   }
 }
