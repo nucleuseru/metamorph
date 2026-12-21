@@ -69,6 +69,20 @@ export async function captureVideoSnapshot(video: HTMLVideoElement): Promise<Fil
   return new File([blob], `metamorph-frame-${timestamp}.jpg`, { type: "image/jpeg" });
 }
 
+/**
+ * Build microphone capture constraints with echo cancellation, noise
+ * suppression, and automatic gain control disabled so browser DSP does not
+ * degrade voice cloning output.
+ */
+export function buildMicrophoneConstraints(deviceId?: string): MediaTrackConstraints {
+  return {
+    ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+    echoCancellation: false,
+    noiseSuppression: false,
+    autoGainControl: false,
+  };
+}
+
 /** Lightweight pre-launch microphone level meter for Studio preview. */
 export class MicLevelMonitor {
   private audioCtx: AudioContext | null = null;
@@ -77,9 +91,7 @@ export class MicLevelMonitor {
 
   async start(deviceId: string | undefined, onLevel: (rms: number) => void): Promise<void> {
     this.stop();
-    const audioConstraint: MediaTrackConstraints | boolean = deviceId
-      ? { deviceId: { exact: deviceId }, echoCancellation: true, noiseSuppression: true }
-      : { echoCancellation: true, noiseSuppression: true };
+    const audioConstraint = buildMicrophoneConstraints(deviceId);
 
     this.stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
     this.audioCtx = new AudioContext();

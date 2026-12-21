@@ -18,6 +18,7 @@ import {
   type HotSwapConfigInput,
   type SessionDetail,
 } from "../api-client.ts";
+import { buildMicrophoneConstraints } from "./devices.ts";
 
 export type EngineStreamPhase =
   | "disconnected"
@@ -1021,12 +1022,7 @@ export class RealtimeSessionClient {
 
   private async acquireAudioTrack(deviceId?: string): Promise<MediaStreamTrack> {
     const stream = await this.deps.getUserMedia({
-      audio: {
-        ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      },
+      audio: buildMicrophoneConstraints(deviceId),
     });
     const track = stream.getAudioTracks()[0];
     if (!track) {
