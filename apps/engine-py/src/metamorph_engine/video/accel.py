@@ -19,6 +19,12 @@ from typing import Any
 
 import numpy as np
 
+from metamorph_engine.cuda_guard import (
+    cuda_graph_capture_guard,
+    cuda_rng_guard,
+    no_inference_mode,
+)
+
 logger = logging.getLogger("metamorph_engine.video.accel")
 
 _BROADCAST_NORM_OK: bool | None = None
@@ -922,18 +928,19 @@ def _patch_graph_runner(torch_mod: Any) -> None:
             return lat32
 
         try:
-            run_full()
-            torch_mod.cuda.synchronize(self.device)
-            g = torch_mod.cuda.CUDAGraph()
-            with torch_mod.cuda.graph(g, pool=mem_pool, capture_error_mode="thread_local"):
-                self.out_latents = run_full()
-            self.full_graph = g
+            with cuda_graph_capture_guard(), no_inference_mode(torch_mod):
+                run_full()
+                torch_mod.cuda.synchronize(self.device)
+                g = torch_mod.cuda.CUDAGraph()
+                with torch_mod.cuda.graph(g, pool=mem_pool, capture_error_mode="thread_local"):
+                    self.out_latents = run_full()
+                self.full_graph = g
+                torch_mod.cuda.synchronize(self.device)
         finally:
             tf._graph_kv_assembler = None
             tf._graph_kv_writer = None
             tf._metamorph_precomputed_txt = None
 
-        torch_mod.cuda.synchronize(self.device)
         self.ready = True
 
     runner_cls.bind_session = _bind_session
@@ -1670,6 +1677,35 @@ def _patch_load_dit(torch_mod: Any) -> None:
         stream_mod.load_dit = _fast_load_dit
 
 
+def _patch_vae_rng_guard(torch_mod: Any) -> None:
+    """Guard default-generator `DiagonalGaussianDistribution.sample` against graph capture."""
+    del torch_mod
+    try:
+        vae_mod: Any = importlib.import_module("xvideo.models.vae.vae")
+    except Exception:
+        return
+
+    dist_cls = getattr(vae_mod, "DiagonalGaussianDistribution", None)
+    if (
+        dist_cls is None
+        or getattr(dist_cls, "_metamorph_rng_guard_patched", False)
+        or not hasattr(dist_cls, "sample")
+    ):
+        return
+
+    orig_sample = dist_cls.sample
+
+    @functools.wraps(orig_sample)
+    def _guarded_sample(self: Any, generator: Any = None) -> Any:
+        if generator is None:
+            with cuda_rng_guard():
+                return orig_sample(self, generator=generator)
+        return orig_sample(self, generator=generator)
+
+    dist_cls.sample = _guarded_sample
+    dist_cls._metamorph_rng_guard_patched = True
+
+
 def install_joyai_runtime_hooks(
     *,
     upscaler: Any = None,
@@ -1686,6 +1722,7 @@ def install_joyai_runtime_hooks(
         _patch_dit_hot_loops(torch_mod)
         _patch_graph_runner(torch_mod)
         _patch_pipeline_latent_stats(torch_mod)
+        _patch_vae_rng_guard(torch_mod)
         _patch_load_dit(torch_mod)
         _patch_streaming_session(
             torch_mod,

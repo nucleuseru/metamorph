@@ -562,7 +562,7 @@ class SeedVCVoiceSession(VoiceSession):
 
         with (
             self._pipeline.infer_lock,
-            torch.inference_mode(),
+            torch.no_grad(),
         ):
             stream_ctx = (
                 torch.cuda.stream(self._pipeline.cuda_stream)
@@ -1077,7 +1077,7 @@ class SeedVCVoicePipeline(VoicePipeline):
         )
         with (
             self.infer_lock,
-            torch.inference_mode(),
+            torch.no_grad(),
             stream_ctx,
         ):
             if loaded.enhancer is not None and cleaned_ref.size > 0:
