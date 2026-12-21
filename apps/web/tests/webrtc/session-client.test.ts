@@ -940,6 +940,11 @@ describe("RealtimeSessionClient (native WebRTC + DataChannel)", () => {
     assert.deepEqual(videoCapture.width, { ideal: 768 });
     assert.deepEqual(videoCapture.height, { ideal: 432 });
     assert.deepEqual(videoCapture.frameRate, { ideal: 30, max: 30 });
+    const audioCapture = capturedConstraints.find((c) => Boolean(c.audio))
+      ?.audio as MediaTrackConstraints;
+    assert.equal(audioCapture.echoCancellation, false);
+    assert.equal(audioCapture.noiseSuppression, false);
+    assert.equal(audioCapture.autoGainControl, false);
     const videoTrack = createdTracks.find((t) => t.kind === "video");
     assert.equal(videoTrack?.contentHint, "motion");
     const videoSender = pc.senders.find((s) => s.track?.kind === "video");
@@ -1024,5 +1029,21 @@ describe("RealtimeSessionClient (native WebRTC + DataChannel)", () => {
 
     client.stop();
     assert.deepEqual(client.getJitterBufferStats(), { audioMs: null, videoMs: null });
+  });
+
+  test("disables echo cancellation, noise suppression, and auto gain control in microphone constraints", async () => {
+    const { buildMicrophoneConstraints } = await import("../../src/lib/media/devices.ts");
+
+    const defaultConstraints = buildMicrophoneConstraints();
+    assert.equal(defaultConstraints.echoCancellation, false);
+    assert.equal(defaultConstraints.noiseSuppression, false);
+    assert.equal(defaultConstraints.autoGainControl, false);
+    assert.equal(defaultConstraints.deviceId, undefined);
+
+    const specificConstraints = buildMicrophoneConstraints("mic-studio-1");
+    assert.deepEqual(specificConstraints.deviceId, { exact: "mic-studio-1" });
+    assert.equal(specificConstraints.echoCancellation, false);
+    assert.equal(specificConstraints.noiseSuppression, false);
+    assert.equal(specificConstraints.autoGainControl, false);
   });
 });
