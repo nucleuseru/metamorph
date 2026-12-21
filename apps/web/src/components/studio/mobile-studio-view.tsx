@@ -1099,7 +1099,7 @@ export function MobileStudioView({
                   isStarting ? (
                     <Spinner className="size-4.5" />
                   ) : (
-                    <PlayIcon className="size-4.5 translate-x-0.5" weight="fill" />
+                    <PlayIcon className="size-4.5" weight="fill" />
                   )
                 ) : !isStreaming ? (
                   <Spinner className="size-4.5 text-accent-foreground" />
