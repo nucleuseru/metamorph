@@ -1463,4 +1463,124 @@ describe("GPU providers & failover", () => {
       }).pipe(Effect.provide(clientLayer)),
     );
   });
+
+  test("Vast.ai prioritizes per-request preferredRegions over static config and falls back globally when empty", async () => {
+    const searchBodies: Array<Record<string, unknown>> = [];
+    const rentedOfferIds: Array<string> = [];
+    let allowRegionalOffers = true;
+
+    const clientLayer = makeEffectMockHttpClient(({ method, url, bodyText }) => {
+      if (method === "POST" && url.includes("/bundles/")) {
+        const body = JSON.parse(bodyText) as Record<string, unknown>;
+        searchBodies.push(body);
+        const geoFilter = body["geolocation"] as { in?: string[] } | undefined;
+        if (geoFilter?.in) {
+          if (!allowRegionalOffers) {
+            return new Response(JSON.stringify({ offers: [] }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              offers: [
+                {
+                  id: 7101,
+                  machine_id: 9101,
+                  host_id: 8101,
+                  gpu_name: "RTX 4060",
+                  gpu_ram: 8192,
+                  dph_total: 0.14,
+                  inet_down: 2000,
+                  inet_up: 400,
+                  disk_bw: 2500,
+                  reliability: 0.996,
+                  duration: 86400,
+                  geolocation: "Frankfurt, DE",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            offers: [
+              {
+                id: 7202,
+                machine_id: 9202,
+                host_id: 8202,
+                gpu_name: "RTX 4060",
+                gpu_ram: 8192,
+                dph_total: 0.1,
+                inet_down: 2000,
+                inet_up: 400,
+                disk_bw: 2500,
+                reliability: 0.996,
+                duration: 86400,
+                geolocation: "Virginia, US",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      if (method === "PUT" && url.includes("/asks/")) {
+        const id = url.split("/asks/")[1]?.replace("/", "") ?? "";
+        rentedOfferIds.push(id);
+        return new Response(JSON.stringify({ success: true, new_contract: Number(id) + 1000 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const vastai = yield* makeVastAiProvider({
+          apiKey: "vast_test",
+          preferredRegions: ["US"],
+        });
+        const voiceHw = resolveHardwareProfile({
+          modalities: ["voice"],
+          quality: "standard",
+          config: defaultOrchestratorConfig,
+        });
+
+        // 1) Per-request EU preferredRegions overrides static ["US"] and rents regional DE offer
+        allowRegionalOffers = true;
+        const p1 = yield* vastai.provision({
+          instanceId: "inst-geo-1",
+          userId: "user-1",
+          modalities: ["voice"],
+          quality: "standard",
+          hardware: voiceHw,
+          env: {},
+          preferredRegions: ["de", "NL", "XX"],
+        });
+        assert.deepEqual(searchBodies[0]?.["geolocation"], { in: ["DE", "NL"] });
+        assert.equal(rentedOfferIds[0], "7101");
+        assert.equal(p1.providerGeolocation, "Frankfurt, DE");
+
+        // 2) When regional tiers return zero offers, transparently falls back to global search
+        searchBodies.length = 0;
+        allowRegionalOffers = false;
+        const p2 = yield* vastai.provision({
+          instanceId: "inst-geo-2",
+          userId: "user-1",
+          modalities: ["voice"],
+          quality: "standard",
+          hardware: voiceHw,
+          env: {},
+          preferredRegions: ["SG"],
+        });
+        assert.deepEqual(searchBodies[0]?.["geolocation"], { in: ["SG"] });
+        assert.ok(searchBodies.some((b) => !("geolocation" in b)));
+        assert.equal(rentedOfferIds[1], "7202");
+        assert.equal(p2.providerGeolocation, "Virginia, US");
+      }).pipe(Effect.provide(clientLayer)),
+    );
+  });
 });

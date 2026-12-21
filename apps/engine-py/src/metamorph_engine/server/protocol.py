@@ -26,6 +26,7 @@ class FrameFlags(IntFlag):
     SILENCE = 0x0004
     PASSTHROUGH = 0x0008
     SPEECH_ACTIVE = 0x0010
+    START_OF_CHUNK = 0x0020
 
 
 class VideoStartConfig(BaseModel):

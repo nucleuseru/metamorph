@@ -210,8 +210,27 @@ def _unwrap_state_dict(raw: Any) -> dict[str, Any]:
     return {(k.removeprefix("module.") if isinstance(k, str) else k): v for k, v in raw.items()}
 
 
+def _cuda_native_bf16_supported(torch_mod: Any) -> bool:
+    """Return True only when the CUDA device natively supports BF16 (never emulated BF16)."""
+    bf16_ok = getattr(torch_mod.cuda, "is_bf16_supported", None)
+    if not callable(bf16_ok):
+        return False
+    try:
+        return bool(bf16_ok(including_emulation=False))
+    except TypeError:
+        get_cap = getattr(torch_mod.cuda, "get_device_capability", None)
+        if callable(get_cap):
+            try:
+                major, _ = get_cap()
+                if int(major) < 8:
+                    return False
+            except Exception:
+                pass
+        return bool(bf16_ok())
+
+
 class SpanVideoUpscaler:
-    """Fast FP16 GPU 2x SPAN upscaler with center-crop + area downscale to target resolution."""
+    """Fast FP16/BF16 NHWC GPU 2x SPAN upscaler with center-crop + area downscale."""
 
     def __init__(
         self,
@@ -224,6 +243,7 @@ class SpanVideoUpscaler:
         self.model_path = Path(model_path)
         self.target_width = int(target_width)
         self.target_height = int(target_height)
+        self._use_channels_last = False
         try:
             self._torch: Any = importlib.import_module("torch")
         except ModuleNotFoundError:
@@ -236,13 +256,19 @@ class SpanVideoUpscaler:
         self._f = self._torch.nn.functional
         self._device = self._torch.device(device)
         if self._device.type == "cuda" and self._torch.cuda.is_available():
-            bf16_ok = getattr(self._torch.cuda, "is_bf16_supported", None)
             self._dtype = (
-                self._torch.bfloat16 if callable(bf16_ok) and bf16_ok() else self._torch.float16
+                self._torch.bfloat16
+                if _cuda_native_bf16_supported(self._torch)
+                else self._torch.float16
             )
         else:
             self._dtype = self._torch.float32
         self._model = self._load_model()
+
+    @property
+    def dtype(self) -> Any:
+        """Return the native compute dtype used by the upscaler model."""
+        return self._dtype
 
     def _calibrate_norm_mode(
         self, model: Any, *, default_norm: bool
@@ -321,7 +347,20 @@ class SpanVideoUpscaler:
         model.load_state_dict(sd, strict=False)
         if has_trainable_branches or not has_eval_conv:
             model.fuse_all()
-        model = model.to(device=self._device, dtype=self._dtype).eval()
+
+        channels_last = getattr(self._torch, "channels_last", None)
+        if self._device.type == "cuda" and channels_last is not None:
+            try:
+                model = model.to(
+                    device=self._device, dtype=self._dtype, memory_format=channels_last
+                ).eval()
+                self._use_channels_last = True
+            except TypeError:
+                model = model.to(device=self._device, dtype=self._dtype).eval()
+                self._use_channels_last = False
+        else:
+            model = model.to(device=self._device, dtype=self._dtype).eval()
+            self._use_channels_last = False
 
         chosen_norm, chosen_range, d_mean, b_mean = self._calibrate_norm_mode(
             model, default_norm=norm
@@ -338,11 +377,16 @@ class SpanVideoUpscaler:
         # Warmup once on a tiny tensor so first live chunk avoids kernel-init jitter
         with self._torch.no_grad():
             dummy = self._torch.zeros((1, 3, 64, 64), device=self._device, dtype=self._dtype)
+            if self._use_channels_last and channels_last is not None:
+                try:
+                    dummy = dummy.to(memory_format=channels_last)
+                except TypeError:
+                    self._use_channels_last = False
             _ = model(dummy)
 
         logger.info(
             "Loaded SPAN %dx upscaler (ch=%d, norm=%s, img_range=%.1f, probe=%.2f/%.2f, "
-            "dtype=%s, target=%dx%d) from %s",
+            "dtype=%s, nhwc=%s, target=%dx%d) from %s",
             upscale,
             feature_channels,
             chosen_norm,
@@ -350,6 +394,7 @@ class SpanVideoUpscaler:
             d_mean,
             b_mean,
             self._dtype,
+            self._use_channels_last,
             self.target_width,
             self.target_height,
             self.model_path,
@@ -371,7 +416,16 @@ class SpanVideoUpscaler:
 
         with self._torch.no_grad():
             x = rgb_01
-            if x.device != self._device or x.dtype != self._dtype:
+            channels_last = (
+                getattr(self._torch, "channels_last", None) if self._use_channels_last else None
+            )
+            if self._model is not None and channels_last is not None:
+                try:
+                    x = x.to(device=self._device, dtype=self._dtype, memory_format=channels_last)
+                except TypeError:
+                    if x.device != self._device or x.dtype != self._dtype:
+                        x = x.to(device=self._device, dtype=self._dtype)
+            elif x.device != self._device or x.dtype != self._dtype:
                 x = x.to(device=self._device, dtype=self._dtype)
 
             sr = self._model(x).clamp_(0.0, 1.0) if self._model is not None else x

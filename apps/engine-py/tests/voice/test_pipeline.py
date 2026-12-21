@@ -240,6 +240,94 @@ def test_studio_vocal_chain_chunk_continuity_hpf_deesser_and_limiter() -> None:
     hot_chain.reset()
 
 
+def test_studio_vocal_chain_vectorized_gain_curves_match_scalar_reference() -> None:
+    """Vectorized de-esser and compressor gain curves match scalar reference in float64."""
+    import math
+
+    from metamorph_engine.voice.dsp import StudioVocalChain
+
+    sr = 48000
+    rng = np.random.default_rng(1234)
+
+    def _ref_deess(chain: StudioVocalChain, sib_band: np.ndarray) -> tuple[np.ndarray, float]:
+        n = sib_band.shape[0]
+        hop = chain._subframe_samples
+        gain_curve = np.empty(n, dtype=np.float64)
+        env = chain._deess_env
+        prev_gain = chain._deess_gain_prev
+        slope = 1.0 - 1.0 / chain._deess_ratio
+        for start in range(0, n, hop):
+            end = min(start + hop, n)
+            block = sib_band[start:end]
+            rms = math.sqrt(float(np.mean(block * block)) + 1e-12)
+            coeff = chain._deess_att if rms > env else chain._deess_rel
+            env = coeff * env + (1.0 - coeff) * rms
+            level_db = 20.0 * math.log10(max(env, 1e-6))
+            if level_db > chain._deess_threshold_db:
+                cut_db = min(
+                    chain._deess_max_reduction_db,
+                    (level_db - chain._deess_threshold_db) * slope,
+                )
+                target_gain = 10.0 ** (-cut_db / 20.0)
+            else:
+                target_gain = 1.0
+            k = end - start
+            if k == 1 or abs(target_gain - prev_gain) < 1e-7:
+                gain_curve[start:end] = target_gain
+            else:
+                gain_curve[start:end] = np.linspace(prev_gain, target_gain, k, endpoint=True)
+            prev_gain = target_gain
+        return gain_curve, env
+
+    def _ref_comp(chain: StudioVocalChain, x: np.ndarray) -> tuple[np.ndarray, float]:
+        n = x.shape[0]
+        hop = chain._subframe_samples
+        gain_curve = np.empty(n, dtype=np.float64)
+        env = chain._comp_env
+        prev_gain = chain._comp_gain_prev
+        half_knee = chain._comp_knee_db * 0.5
+        inv_ratio_m1 = (1.0 / chain._comp_ratio) - 1.0
+        for start in range(0, n, hop):
+            end = min(start + hop, n)
+            block = x[start:end]
+            rms = math.sqrt(float(np.mean(block * block)) + 1e-12)
+            coeff = chain._comp_att if rms > env else chain._comp_rel
+            env = coeff * env + (1.0 - coeff) * rms
+            level_db = 20.0 * math.log10(max(env, 1e-6))
+            over = level_db - chain._comp_threshold_db
+            if over <= -half_knee:
+                gr_db = 0.0
+            elif over >= half_knee:
+                gr_db = inv_ratio_m1 * over
+            else:
+                delta = over + half_knee
+                gr_db = inv_ratio_m1 * (delta * delta) / (2.0 * chain._comp_knee_db)
+            target_gain = 10.0 ** ((gr_db + chain._comp_makeup_db) / 20.0)
+            k = end - start
+            if k == 1 or abs(target_gain - prev_gain) < 1e-7:
+                gain_curve[start:end] = target_gain
+            else:
+                gain_curve[start:end] = np.linspace(prev_gain, target_gain, k, endpoint=True)
+            prev_gain = target_gain
+        return gain_curve, env
+
+    # Test exact-multiple (400ms), non-multiple (200ms + 17), single-sample tail (49), and tiny (1)
+    for length in (19200, 9617, 49, 20, 1):
+        sig = (rng.standard_normal(length) * 0.4).astype(np.float64)
+        c_vec = StudioVocalChain(sample_rate=sr)
+        c_ref = StudioVocalChain(sample_rate=sr)
+
+        deess_ref, deess_env_ref = _ref_deess(c_ref, sig)
+        deess_vec = c_vec._compute_deess_gain_curve(sig)
+        np.testing.assert_allclose(deess_vec, deess_ref, atol=1e-12, rtol=1e-12)
+        assert c_vec._deess_env == pytest.approx(deess_env_ref, abs=1e-12)
+
+        comp_ref, comp_env_ref = _ref_comp(c_ref, sig)
+        comp_vec = c_vec._compute_comp_gain_curve(sig)
+        np.testing.assert_allclose(comp_vec, comp_ref, atol=1e-12, rtol=1e-12)
+        assert c_vec._comp_env == pytest.approx(comp_env_ref, abs=1e-12)
+
+
 def test_lavasr_enhancer_denoise_reference_and_upscale_handles_istft_tail_drop() -> None:
     """LavaSREnhancer pads to 512, handles short iSTFT outputs, and passes denoise/cutoff flags."""
     from types import SimpleNamespace

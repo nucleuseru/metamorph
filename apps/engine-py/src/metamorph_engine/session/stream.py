@@ -99,13 +99,16 @@ class EngineStreamSession:
             else None
         )
 
-        block_time_s = voice_config.block_time_s if voice_config is not None else 0.4
-        self._voice_block_chunks = max(16, round(block_time_s * 50))
+        block_time_s = (
+            voice_config.block_time_s if voice_config is not None else settings.voice_block_time_s
+        )
+        audio_chunks_per_s = 1000.0 / float(settings.webrtc_opus_frame_size_ms)
+        self._voice_block_chunks = max(16, round(block_time_s * audio_chunks_per_s))
         self._voice_in_q: asyncio.Queue[AudioChunkIn | None] = asyncio.Queue(
             maxsize=self._voice_block_chunks + 12
         )
         self._video_in_q: asyncio.Queue[tuple[VideoFrameIn, float] | None] = asyncio.Queue(
-            maxsize=24
+            maxsize=8
         )
 
         self._voice_latency = TrackLatencyTracker(Track.AUDIO)
@@ -125,6 +128,7 @@ class EngineStreamSession:
             self.frames_out_audio += 1
             await self._on_audio_out(samples, sample_rate, pts_ns, duration_ns)
 
+        video_chunk_frames = int(getattr(video_pipeline, "chunk_frames", 8))
         self._aligner = EngineAVSyncAligner(
             video_tracker=self._video_latency,
             audio_tracker=self._voice_latency,
@@ -133,6 +137,8 @@ class EngineStreamSession:
             video_enabled=self.video_active,
             audio_enabled=self.voice_active,
             video_fps=video_config.fps if video_config is not None else settings.video_fps,
+            video_chunk_frames=video_chunk_frames,
+            audio_slice_ms=settings.webrtc_opus_frame_size_ms,
             enabled=settings.av_sync_enabled,
             safety_margin_ms=settings.av_sync_safety_margin_ms,
             max_hold_ms=settings.av_sync_max_hold_ms,
@@ -451,6 +457,8 @@ class EngineStreamSession:
 
             poll_future = loop.run_in_executor(self._egress_executor, _poll_thread)
             self._egress_poll_future = poll_future
+            expect_chunk_start = True
+            saw_chunk_flags = False
             try:
                 while not self._closed:
                     item, err = await out_q.get()
@@ -462,7 +470,20 @@ class EngineStreamSession:
                         if self._closed:
                             break
                         done_s = time.monotonic()
-                        self._video_latency.note_egress(item.pts_us, completed_at_s=done_s)
+                        has_chunk_flags = bool(
+                            item.flags & (FrameFlags.START_OF_CHUNK | FrameFlags.END_OF_CHUNK)
+                        )
+                        if has_chunk_flags:
+                            saw_chunk_flags = True
+                        is_chunk_start = (
+                            bool(item.flags & FrameFlags.START_OF_CHUNK)
+                            or expect_chunk_start
+                            or not saw_chunk_flags
+                        )
+                        if is_chunk_start:
+                            self._video_latency.note_egress(item.pts_us, completed_at_s=done_s)
+                        if saw_chunk_flags:
+                            expect_chunk_start = bool(item.flags & FrameFlags.END_OF_CHUNK)
                         self._aligner.submit_video(item, now_s=done_s)
                     finally:
                         self._egress_slots.release()

@@ -15,6 +15,7 @@ import {
   type HotSwapConfigRequest,
   type SessionDetailResponse,
 } from "../../api/index.ts";
+import { getClientCountryFromRequest } from "../../lib/geo.ts";
 import {
   EngineOrchestrator,
   assertSessionControllable,
@@ -152,6 +153,7 @@ export const makeSessionHelpers = Effect.gen(function* () {
     const shouldMintCredentials =
       options?.includeToken !== false && !TERMINAL_SESSION_STATUSES.has(record.status);
     const signalingUrl = `${apiPublicBase}/sessions/${encodeURIComponent(record.id)}/webrtc`;
+    const clientCountry = shouldMintCredentials ? yield* getClientCountryFromRequest : undefined;
 
     const [minted, ice] = shouldMintCredentials
       ? yield* Effect.all([
@@ -165,6 +167,7 @@ export const makeSessionHelpers = Effect.gen(function* () {
           turnService.mintIceServers({
             sessionId: record.id,
             role: "client",
+            clientCountry,
           }),
         ])
       : [null, null];

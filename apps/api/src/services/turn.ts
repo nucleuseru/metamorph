@@ -3,10 +3,16 @@ import { createHmac } from "node:crypto";
 import type { IceServerConfig } from "@metamorph/shared";
 import { Clock, Config, Context, Effect, Layer, Option, Redacted } from "effect";
 
+import { parseRegionalTurnHosts, selectRegionalTurnHost } from "../lib/geo.ts";
+
 export type TurnRole = "client" | "engine";
 
 export interface TurnConfig {
   readonly host?: string | undefined;
+  readonly regionalHosts?:
+    | ReadonlyMap<string, string>
+    | Readonly<Record<string, string>>
+    | undefined;
   readonly port?: number | undefined;
   readonly tlsPort?: number | undefined;
   readonly secret?: string | undefined;
@@ -24,6 +30,7 @@ export interface TurnServiceShape {
     readonly sessionId: string;
     readonly role: TurnRole;
     readonly ttlSeconds?: number | undefined;
+    readonly clientCountry?: string | undefined;
   }) => Effect.Effect<MintedIceServers>;
 }
 
@@ -42,8 +49,28 @@ function parseStunUrls(raw: string | undefined): ReadonlyArray<string> {
     .filter((item) => item.length > 0);
 }
 
+function normalizeRegionalHosts(raw: TurnConfig["regionalHosts"]): ReadonlyMap<string, string> {
+  const out = new Map<string, string>();
+  if (!raw) return out;
+  if (raw instanceof Map) {
+    for (const [k, v] of raw.entries()) {
+      const key = k.trim().toLowerCase();
+      const val = v.trim();
+      if (key && val) out.set(key, val);
+    }
+    return out;
+  }
+  for (const [k, v] of Object.entries(raw)) {
+    const key = k.trim().toLowerCase();
+    const val = v.trim();
+    if (key && val) out.set(key, val);
+  }
+  return out;
+}
+
 function makeTurnService(config: TurnConfig): TurnServiceShape {
-  const host = config.host?.trim() || undefined;
+  const defaultHost = config.host?.trim() || undefined;
+  const regionalHosts = normalizeRegionalHosts(config.regionalHosts);
   const port = config.port ?? 3478;
   const tlsPort = config.tlsPort;
   const secret = config.secret?.trim() || undefined;
@@ -55,11 +82,14 @@ function makeTurnService(config: TurnConfig): TurnServiceShape {
       sessionId,
       role,
       ttlSeconds,
+      clientCountry,
     }) {
       const nowMs = yield* Clock.currentTimeMillis;
       const ttl = Math.max(60, Math.min(86400, ttlSeconds ?? defaultTtlSeconds));
       const expiresAtSec = Math.floor(nowMs / 1000) + ttl;
       const expiresAt = new Date(expiresAtSec * 1000).toISOString();
+
+      const host = selectRegionalTurnHost(regionalHosts, clientCountry) ?? defaultHost;
 
       const stunList: Array<string> = [];
       for (const u of extraStunUrls) {
@@ -108,6 +138,7 @@ export class TurnService extends Context.Service<TurnService, TurnServiceShape>(
     TurnService,
     Effect.gen(function* () {
       const hostOpt = yield* Config.option(Config.String("COTURN_HOST"));
+      const regionalHostsOpt = yield* Config.option(Config.String("COTURN_REGIONAL_HOSTS"));
       const port = yield* Config.Int("COTURN_PORT").pipe(Config.withDefault(3478));
       const tlsPortOpt = yield* Config.option(Config.Int("COTURN_TLS_PORT"));
       const secretOpt = yield* Config.option(Config.Redacted("COTURN_SECRET"));
@@ -115,20 +146,22 @@ export class TurnService extends Context.Service<TurnService, TurnServiceShape>(
       const stunUrlsOpt = yield* Config.option(Config.String("WEBRTC_STUN_URLS"));
 
       const host = Option.getOrUndefined(hostOpt)?.trim() || undefined;
+      const regionalHosts = parseRegionalTurnHosts(Option.getOrUndefined(regionalHostsOpt));
       const secret = Option.isSome(secretOpt)
         ? Redacted.value(secretOpt.value).trim() || undefined
         : undefined;
       const tlsPort = Option.getOrUndefined(tlsPortOpt);
       const stunUrls = parseStunUrls(Option.getOrUndefined(stunUrlsOpt));
 
-      if (host && !secret) {
+      if ((host || regionalHosts.size > 0) && !secret) {
         yield* Effect.logWarning(
-          "COTURN_HOST is configured without COTURN_SECRET; TURN relay credentials will be omitted (STUN-only).",
+          "COTURN_HOST/COTURN_REGIONAL_HOSTS is configured without COTURN_SECRET; TURN relay credentials will be omitted (STUN-only).",
         );
       }
 
       return makeTurnService({
         host,
+        regionalHosts,
         port,
         tlsPort,
         secret,

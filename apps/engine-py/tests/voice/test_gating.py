@@ -198,3 +198,112 @@ def test_seedvc_push_audio_resyncs_pts_across_dropped_chunks() -> None:
     )
     assert len(out2) == 1
     assert seen_pts == [2_500_000]
+
+
+def test_silero_vad_incremental_feed_and_evaluate_matches_batch_is_speech_16k() -> None:
+    """Feeding small sub-chunks via feed_16k + evaluate matches one-shot is_speech_16k."""
+    probs_a = iter([0.1, 0.2, 0.75, 0.3, 0.1, 0.05])
+    probs_b = iter([0.1, 0.2, 0.75, 0.3, 0.1, 0.05])
+    vad_batch = SileroStreamingVad(
+        frame_scorer=lambda _f: next(probs_a),
+        threshold=0.5,
+        hangover_s=0.05,
+        window_s=0.096,
+    )
+    vad_inc = SileroStreamingVad(
+        frame_scorer=lambda _f: next(probs_b),
+        threshold=0.5,
+        hangover_s=0.05,
+        window_s=0.096,
+    )
+
+    block1 = _chunk_for_frames(3)  # 1536 samples
+    # Feed in uneven slices (200, 312, 600, 424) -> totals 1536
+    for part in (block1[:200], block1[200:512], block1[512:1112], block1[1112:]):
+        vad_inc.feed_16k(part)
+    assert vad_inc.fed_samples == 1536
+    assert vad_inc.evaluate() == vad_batch.is_speech_16k(block1)
+    assert vad_inc.fed_samples == 0
+
+    block2 = _chunk_for_frames(3)
+    vad_inc.feed_16k(block2[:700])
+    vad_inc.feed_16k(block2[700:])
+    assert vad_inc.evaluate() == vad_batch.is_speech_16k(block2)
+
+
+def test_seedvc_push_audio_feeds_vad_incrementally_and_resets_on_pts_jump() -> None:
+    """push_audio feeds 16kHz CPU VAD incrementally during accumulation and resets on PTS jump."""
+    from types import SimpleNamespace
+    from typing import Any
+
+    from metamorph_engine.voice import seedvc
+    from metamorph_engine.voice.base import AudioChunkIn, AudioChunkOut, AudioSessionConfig
+
+    scored_frames = 0
+    resets = 0
+
+    def _scorer(_frame: np.ndarray) -> float:
+        nonlocal scored_frames
+        scored_frames += 1
+        return 0.8
+
+    def _on_reset() -> None:
+        nonlocal resets
+        resets += 1
+
+    vad = SileroStreamingVad(frame_scorer=_scorer, reset_fn=_on_reset, threshold=0.5)
+    sess: Any = object.__new__(seedvc.SeedVCVoiceSession)
+    sess._sr = 22050
+    sess._block_frame = 4410  # 200ms @ 22050Hz
+    sess._pending_in = np.zeros(0, dtype=np.float32)
+    sess._pending_start_pts_us = None
+    sess._config = AudioSessionConfig(vad_threshold=0.5, passthrough=False)
+    sess._vad = vad
+    sess._pipeline = SimpleNamespace(has_reference_audio=True)
+    sess._vad_fed_samples = 0
+
+    vad_fed_at_process: list[int] = []
+
+    def _fake_process(block: np.ndarray, block_pts_us: int) -> AudioChunkOut:
+        vad_fed_at_process.append(vad.fed_samples)
+        assert vad.fed_samples > 0
+        assert vad.evaluate() is True
+        return AudioChunkOut(samples=block, sample_rate=22050, seq=1, pts_us=block_pts_us)
+
+    sess._process_block = _fake_process  # type: ignore[method-assign]
+
+    # Push 10 x 20ms chunks (441 samples each @ 22050Hz) -> fills one 200ms block
+    for i in range(10):
+        out = sess.push_audio(
+            AudioChunkIn(
+                samples=np.full(441, 0.2, dtype=np.float32),
+                sample_rate=22050,
+                seq=i + 1,
+                pts_us=i * 20_000,
+            )
+        )
+        if i < 9:
+            assert out == []
+            assert sess._vad_fed_samples == (i + 1) * 441
+        else:
+            assert len(out) == 1
+
+    assert len(vad_fed_at_process) == 1 and vad_fed_at_process[0] >= 3000
+    assert scored_frames >= 5  # ~3200 samples @ 16kHz -> 6 x 512-sample frames
+
+    # Now push a partial chunk, then trigger a PTS jump (>100ms) -> resets incremental VAD
+    sess.push_audio(
+        AudioChunkIn(
+            samples=np.full(441, 0.2, dtype=np.float32), sample_rate=22050, seq=11, pts_us=200_000
+        )
+    )
+    assert resets == 0
+    sess.push_audio(
+        AudioChunkIn(
+            samples=np.full(441, 0.2, dtype=np.float32),
+            sample_rate=22050,
+            seq=12,
+            pts_us=2_000_000,
+        )
+    )
+    assert resets == 1

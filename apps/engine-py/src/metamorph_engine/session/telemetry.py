@@ -46,6 +46,10 @@ class TrackLatencyTracker:
     def last_arrival_s(self) -> float | None:
         return self._last_arrival_s
 
+    @property
+    def clock_offset_s(self) -> float | None:
+        return self._clock_offset_s
+
     def reset(self) -> None:
         self._clock_offset_s = None
         self._latency_s = 0.0

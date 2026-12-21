@@ -44,6 +44,7 @@ const CreateSessionRequest = Schema.Struct({
   audio: Schema.optionalKey(AudioStartConfig),
   providerOverride: Schema.optionalKey(ProviderName),
   gpuTypeOverride: Schema.optionalKey(Schema.String),
+  preferredRegions: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 
 const SessionConnectionInfo = Schema.Struct({

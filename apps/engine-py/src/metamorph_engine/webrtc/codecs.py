@@ -143,6 +143,83 @@ def embed_ice_candidates_in_sdp(
     return f"{joined}\r\n" if had_trailing_nl else joined
 
 
+def apply_opus_ptime_to_sdp(sdp_text: str, ptime_ms: int) -> str:
+    """Annotate the audio m-line and Opus `a=fmtp` with low-latency `ptime`/`minptime`."""
+    if ptime_ms <= 0 or "m=audio" not in sdp_text:
+        return sdp_text
+
+    lines = sdp_text.replace("\r\n", "\n").split("\n")
+    had_trailing_nl = bool(lines and lines[-1] == "")
+    if had_trailing_nl:
+        lines = lines[:-1]
+
+    # Split into session header + per-m-line sections
+    sections: list[list[str]] = []
+    cur: list[str] = []
+    for line in lines:
+        if line.startswith("m=") and cur:
+            sections.append(cur)
+            cur = [line]
+        else:
+            cur.append(line)
+    if cur:
+        sections.append(cur)
+
+    maxptime_ms = max(20, ptime_ms)
+    updated_lines: list[str] = []
+    for sec in sections:
+        if not sec or not sec[0].startswith("m=audio "):
+            updated_lines.extend(sec)
+            continue
+
+        opus_pts: set[int] = set()
+        for line in sec[1:]:
+            m_rtp = _RTPMAP_RE.match(line)
+            if m_rtp and m_rtp.group(2).upper() == "OPUS":
+                opus_pts.add(int(m_rtp.group(1)))
+
+        if not opus_pts:
+            updated_lines.extend(sec)
+            continue
+
+        new_sec: list[str] = []
+        seen_ptime = False
+        seen_maxptime = False
+        fmtp_seen_pts: set[int] = set()
+        for line in sec:
+            if line.startswith("a=ptime:"):
+                new_sec.append(f"a=ptime:{ptime_ms}")
+                seen_ptime = True
+                continue
+            if line.startswith("a=maxptime:"):
+                new_sec.append(f"a=maxptime:{maxptime_ms}")
+                seen_maxptime = True
+                continue
+            m_fmtp = _FMTP_RE.match(line)
+            if m_fmtp and int(m_fmtp.group(1)) in opus_pts:
+                pt = int(m_fmtp.group(1))
+                fmtp_seen_pts.add(pt)
+                raw_params = [p.strip() for p in m_fmtp.group(2).split(";") if p.strip()]
+                filtered = [p for p in raw_params if not p.lower().startswith("minptime=")]
+                filtered.insert(0, f"minptime={ptime_ms}")
+                if not any(p.lower().startswith("useinbandfec=") for p in filtered):
+                    filtered.append("useinbandfec=1")
+                new_sec.append(f"a=fmtp:{pt} {';'.join(filtered)}")
+                continue
+            new_sec.append(line)
+
+        for pt in sorted(opus_pts - fmtp_seen_pts):
+            new_sec.append(f"a=fmtp:{pt} minptime={ptime_ms};useinbandfec=1")
+        if not seen_ptime:
+            new_sec.append(f"a=ptime:{ptime_ms}")
+        if not seen_maxptime:
+            new_sec.append(f"a=maxptime:{maxptime_ms}")
+        updated_lines.extend(new_sec)
+
+    joined = "\r\n".join(updated_lines)
+    return f"{joined}\r\n" if had_trailing_nl else joined
+
+
 def parse_offer_sdp_codecs(sdp_text: str) -> OfferMediaInfo:
     """Parse remote browser SDP offer to pick matching video (H264/VP8) and Opus payload types."""
     sections: list[tuple[str, list[str]]] = []

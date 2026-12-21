@@ -6,6 +6,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from metamorph_engine.video.cache import (
@@ -90,6 +91,10 @@ def test_compute_aspect_crop_box() -> None:
     # Portrait 480x840 -> 2x SR (960x1680) -> center-crop to 9:16 (944x1680) for 720x1280
     assert compute_aspect_crop_box(960, 1680, 720, 1280) == (0, 8, 1680, 944)
 
+    # Exact 16:9 768x432 -> 2x SR (1536x864) -> zero crop for 1280x720 (and portrait 864x1536)
+    assert compute_aspect_crop_box(1536, 864, 1280, 720) == (0, 0, 864, 1536)
+    assert compute_aspect_crop_box(864, 1536, 720, 1280) == (0, 0, 1536, 864)
+
     # Exact aspect match is a no-op
     assert compute_aspect_crop_box(1280, 720, 1280, 720) == (0, 0, 720, 1280)
 
@@ -139,3 +144,295 @@ def test_joyai_runtime_hooks_and_patch_assets_present(monkeypatch: pytest.Monkey
     engine_root = Path(__file__).resolve().parents[2]
     assert (engine_root / "patches" / "joyomni_ops-broadcast-norm.patch").is_file()
     assert (engine_root / "scripts" / "quantize_dit_fp8.py").is_file()
+
+
+def test_joyai_inflight_cap_and_split_chunk_flags() -> None:
+    """VIDEO_MAX_INFLIGHT_CHUNKS is capped at 2 and split partial/continuation flags stay exact."""
+    import numpy as np
+    from metamorph_engine.server.protocol import FrameFlags
+    from metamorph_engine.video.base import VideoFrameOut, VideoSessionConfig
+    from metamorph_engine.video.joyai import VIDEO_MAX_INFLIGHT_CHUNKS, JoyAIVideoSession
+
+    assert VIDEO_MAX_INFLIGHT_CHUNKS == 2
+
+    i420 = np.zeros((24, 16), dtype=np.uint8)
+    partial = SimpleNamespace(
+        jpegs=[i420],
+        source_metas=[{"pts_us": 1000}],
+        valid_count=1,
+        _metamorph_partial=True,
+        _metamorph_continuation=False,
+    )
+    continuation = SimpleNamespace(
+        jpegs=[i420, i420],
+        source_metas=[{"pts_us": 2000}, {"pts_us": 3000}],
+        valid_count=2,
+        _metamorph_partial=False,
+        _metamorph_continuation=True,
+    )
+    whole = SimpleNamespace(
+        jpegs=[i420, i420],
+        source_metas=[{"pts_us": 4000}, {"pts_us": 5000}],
+        valid_count=2,
+    )
+    queue_items = [partial, continuation, whole]
+
+    class _FakeInnerSession:
+        def wait_async_result(self, timeout: float = 0.05):
+            del timeout
+            return queue_items.pop(0) if queue_items else None
+
+        def _drain_async_results(self):
+            items = list(queue_items)
+            queue_items.clear()
+            return items
+
+    sess: Any = object.__new__(JoyAIVideoSession)
+    sess._lock = threading.Lock()
+    sess._session = _FakeInnerSession()
+    sess._config = VideoSessionConfig(width=16, height=16, fps=30)
+    sess._out_seq = 0
+
+    emitted: list[VideoFrameOut] = []
+    for _ in range(3):
+        sess.poll_outputs_stream(emitted.append, timeout=0.01)
+
+    assert len(emitted) == 5
+    # Partial frame 0: START_OF_CHUNK only (not END_OF_CHUNK)
+    assert bool(emitted[0].flags & FrameFlags.START_OF_CHUNK) is True
+    assert bool(emitted[0].flags & FrameFlags.END_OF_CHUNK) is False
+    # Continuation frames 1..2: no START_OF_CHUNK; END_OF_CHUNK only on last frame
+    assert bool(emitted[1].flags & FrameFlags.START_OF_CHUNK) is False
+    assert bool(emitted[1].flags & FrameFlags.END_OF_CHUNK) is False
+    assert bool(emitted[2].flags & FrameFlags.START_OF_CHUNK) is False
+    assert bool(emitted[2].flags & FrameFlags.END_OF_CHUNK) is True
+    # Whole chunk frames 3..4: START_OF_CHUNK on first, END_OF_CHUNK on last
+    assert bool(emitted[3].flags & FrameFlags.START_OF_CHUNK) is True
+    assert bool(emitted[3].flags & FrameFlags.END_OF_CHUNK) is False
+    assert bool(emitted[4].flags & FrameFlags.START_OF_CHUNK) is False
+    assert bool(emitted[4].flags & FrameFlags.END_OF_CHUNK) is True
+
+
+def test_video_accel_frame0_streaming_and_partial_aware_inflight_accounting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Patched streaming session emits frame 0 before packing rest & preserves inflight_chunks."""
+    import builtins
+    import contextlib
+    import queue
+    import sys
+    import types
+    from dataclasses import dataclass
+
+    import numpy as np
+    from metamorph_engine.video import accel as video_accel
+
+    @dataclass
+    class _FakeResult:
+        jpegs: list[object]
+        profile: dict[str, builtins.float]
+        source_metas: list[object]
+        elapsed: builtins.float
+        valid_count: int | None = None
+
+    @dataclass
+    class _FakeJob:
+        chunk_idx: int
+        source_frames: list[object]
+        source_metas: list[object]
+        profile: dict[str, builtins.float]
+        total_started: builtins.float
+        valid_count: int | None = None
+
+    @dataclass
+    class _FakeDecoded:
+        job: _FakeJob
+        decoded_pixels: object
+        ready_event: object = None
+
+    class _FakeSess:
+        def _denoise_chunk_graph(self, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+        def _dit_worker(self) -> None:
+            return None
+
+        def _decode_worker(self) -> None:
+            return None
+
+        def _pseudo_worker(self) -> None:
+            return None
+
+        def _postprocess_worker(self) -> None:
+            return None
+
+        def _drain_async_results(self) -> list[Any]:
+            return []
+
+        def wait_async_result(self, timeout: builtins.float = 0.05) -> Any:
+            del timeout
+            return None
+
+        def request_stop(self) -> None:
+            return None
+
+    fake_stream_mod = types.SimpleNamespace(
+        JoyOmniV2VStreamingSession=_FakeSess,
+        StreamingChunkResult=_FakeResult,
+        GRAPH_WINDOW_CHUNKS=3,
+        graph_env_enabled=lambda: True,
+        _consume_on_current_stream=lambda _ev, _t: None,
+        _module_device=lambda _m: SimpleNamespace(type="cpu"),
+        _record_ready_event=lambda _s: None,
+    )
+
+    class _FakePixels:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+            self.dtype = "float32"
+
+        @property
+        def shape(self) -> tuple[int, ...]:
+            return self._arr.shape
+
+        def to(self, *args: Any, **kwargs: Any) -> _FakePixels:
+            del args, kwargs
+            return self
+
+        def __getitem__(self, item: Any) -> _FakePixels:
+            return _FakePixels(self._arr[item])
+
+        def _op(self, other: Any, fn: Any) -> _FakePixels:
+            rhs = other._arr if isinstance(other, _FakePixels) else other
+            return _FakePixels(fn(self._arr, rhs))
+
+        def __add__(self, other: Any) -> _FakePixels:
+            return self._op(other, np.add)
+
+        def __radd__(self, other: Any) -> _FakePixels:
+            return self._op(other, np.add)
+
+        def __sub__(self, other: Any) -> _FakePixels:
+            return self._op(other, np.subtract)
+
+        def __mul__(self, other: Any) -> _FakePixels:
+            return self._op(other, np.multiply)
+
+        def __rmul__(self, other: Any) -> _FakePixels:
+            return self._op(other, np.multiply)
+
+        def mul(self, v: builtins.float) -> _FakePixels:
+            return _FakePixels(self._arr * v)
+
+        def add_(self, v: builtins.float) -> _FakePixels:
+            self._arr = self._arr + v
+            return self
+
+        def clamp_(self, lo: builtins.float, hi: builtins.float) -> _FakePixels:
+            self._arr = np.clip(self._arr, lo, hi)
+            return self
+
+        def mul_(self, v: builtins.float) -> _FakePixels:
+            self._arr = self._arr * v
+            return self
+
+        def permute(self, *dims: int) -> _FakePixels:
+            return _FakePixels(self._arr.transpose(*dims))
+
+        def float(self) -> _FakePixels:
+            return self
+
+        def round(self) -> _FakePixels:
+            return _FakePixels(np.round(self._arr))
+
+        def clamp(self, lo: builtins.float, hi: builtins.float) -> _FakePixels:
+            return _FakePixels(np.clip(self._arr, lo, hi))
+
+        def unsqueeze(self, dim: int) -> _FakePixels:
+            return _FakePixels(np.expand_dims(self._arr, axis=dim))
+
+        def squeeze(self, dim: int) -> _FakePixels:
+            return _FakePixels(np.squeeze(self._arr, axis=dim))
+
+        def reshape(self, *shape: int) -> _FakePixels:
+            return _FakePixels(self._arr.reshape(*shape))
+
+        def cpu(self) -> _FakePixels:
+            return self
+
+        def numpy(self) -> np.ndarray:
+            return self._arr.astype(np.uint8, copy=False)
+
+    def _fake_avg_pool2d(x: _FakePixels, kernel_size: int = 2, stride: int = 2) -> _FakePixels:
+        del kernel_size, stride
+        arr = x._arr
+        return _FakePixels(arr[:, :, ::2, ::2])
+
+    def _fake_cat(items: list[_FakePixels], dim: int = 0) -> _FakePixels:
+        return _FakePixels(np.concatenate([i._arr for i in items], axis=dim))
+
+    fake_torch = types.SimpleNamespace(
+        device=lambda d: SimpleNamespace(type="cpu" if str(d) == "cpu" else "cuda"),
+        float32="float32",
+        float16="float16",
+        bfloat16="bfloat16",
+        uint8="uint8",
+        no_grad=contextlib.nullcontext,
+        cat=_fake_cat,
+        is_tensor=lambda _x: False,
+        nn=types.SimpleNamespace(functional=types.SimpleNamespace(avg_pool2d=_fake_avg_pool2d)),
+        cuda=types.SimpleNamespace(is_available=lambda: False),
+    )
+
+    monkeypatch.setitem(sys.modules, "xvideo.serving.joyomni_streaming", fake_stream_mod)
+    video_accel._patch_streaming_session(fake_torch, upscaler=None)
+
+    # Exercise patched _postprocess_worker + partial-aware wait_async_result / _drain_async_results
+    sess: Any = _FakeSess()
+    sess.postprocess_device = "cpu"
+    sess._post_stream = None
+    sess._postprocess_queue = queue.Queue()
+    sess._result_queue = queue.Queue()
+    sess.settings = SimpleNamespace(output_codec="h264")
+    sess.runtime = SimpleNamespace(lossless_output=False)
+    counters: dict[str, int] = {"returned_results": 0, "postprocessed_chunks": 0}
+    sess._set_debug_state = lambda *_a, **_kw: None
+    sess._record_queue_wait = lambda *_a, **_kw: None
+    sess._finish_chunk_profile = lambda *_a, **_kw: None
+    sess._log_chunk_profile = lambda *_a, **_kw: None
+    sess._raise_worker_error_if_needed = lambda: None
+    sess._set_worker_error = lambda exc: (_ for _ in ()).throw(exc)
+    sess._align_source_metas = lambda metas, n: list(metas)[:n]
+    sess._queue_get = lambda q: q.get()
+    sess._queue_put = lambda q, item: q.put(item)
+    sess._inc_debug_counter = lambda k, n=1: counters.__setitem__(k, counters.get(k, 0) + n)
+
+    job = _FakeJob(
+        chunk_idx=1,
+        source_frames=[None] * 4,
+        source_metas=[(i, i * 33333) for i in range(4)],
+        profile={},
+        total_started=0.0,
+        valid_count=4,
+    )
+    pixels = _FakePixels(np.zeros((1, 3, 4, 8, 8), dtype=np.float32))
+    sess._postprocess_queue.put(_FakeDecoded(job=job, decoded_pixels=pixels))
+    sess._postprocess_queue.put(None)
+
+    sess._postprocess_worker()
+
+    first = sess.wait_async_result(timeout=0.1)
+    assert first is not None
+    assert getattr(first, "_metamorph_partial", False) is True
+    assert len(first.jpegs) == 1
+    # Partial frame 0 MUST NOT decrement inflight_chunks (returned_results stays 0)
+    assert counters["returned_results"] == 0
+
+    rest = sess._drain_async_results()
+    assert len(rest) == 1
+    assert getattr(rest[0], "_metamorph_partial", False) is False
+    assert getattr(rest[0], "_metamorph_continuation", False) is True
+    assert len(rest[0].jpegs) == 3
+    # Final continuation increments returned_results exactly once
+    assert counters["returned_results"] == 1
+    assert counters["postprocessed_chunks"] == 1

@@ -159,6 +159,11 @@ class StudioVocalChain:
 
         # 1 ms subframe resolution gives fast, click-free envelope tracking with linear gain interp
         self._subframe_samples = max(1, round(self.sample_rate * 0.001))
+        self._subframe_ramp = (
+            np.linspace(0.0, 1.0, self._subframe_samples, endpoint=True, dtype=np.float64)
+            if self._subframe_samples > 1
+            else np.ones(1, dtype=np.float64)
+        )
         subframe_s = self._subframe_samples / float(self.sample_rate)
         self._deess_att = math.exp(-subframe_s / max(deess_attack_ms / 1000.0, 1e-4))
         self._deess_rel = math.exp(-subframe_s / max(deess_release_ms / 1000.0, 1e-4))
@@ -192,87 +197,131 @@ class StudioVocalChain:
         self._eq_zi.fill(0.0)
         self._deess_zi.fill(0.0)
 
+    def _subframe_rms(self, signal: np.ndarray) -> tuple[np.ndarray, int, int]:
+        n = signal.shape[0]
+        hop = self._subframe_samples
+        n_full = n // hop
+        rem = n - n_full * hop
+        if n_full > 0:
+            blocks = signal[: n_full * hop].reshape(n_full, hop)
+            rms_full = np.sqrt(np.mean(blocks * blocks, axis=1) + 1e-12)
+        else:
+            rms_full = np.empty(0, dtype=np.float64)
+        if rem > 0:
+            tail = signal[n_full * hop :]
+            tail_rms = math.sqrt(float(np.mean(tail * tail)) + 1e-12)
+            rms = np.empty(n_full + 1, dtype=np.float64)
+            if n_full > 0:
+                rms[:n_full] = rms_full
+            rms[n_full] = tail_rms
+        else:
+            rms = rms_full
+        return rms, n_full, rem
+
+    @staticmethod
+    def _track_envelope(
+        rms: np.ndarray,
+        env: float,
+        att: float,
+        rel: float,
+    ) -> tuple[np.ndarray, float]:
+        envs = np.empty(rms.shape[0], dtype=np.float64)
+        one_m_att = 1.0 - att
+        one_m_rel = 1.0 - rel
+        for idx, r in enumerate(rms.tolist()):
+            env = att * env + one_m_att * r if r > env else rel * env + one_m_rel * r
+            envs[idx] = env
+        return envs, env
+
+    def _expand_gain_ramps(
+        self,
+        targets: np.ndarray,
+        prev_gain: float,
+        n: int,
+        n_full: int,
+        rem: int,
+    ) -> tuple[np.ndarray, float]:
+        if n == 0 or targets.size == 0:
+            return np.empty(0, dtype=np.float64), prev_gain
+        hop = self._subframe_samples
+        prevs = np.empty_like(targets)
+        prevs[0] = prev_gain
+        if targets.shape[0] > 1:
+            prevs[1:] = targets[:-1]
+
+        gains = np.empty(n, dtype=np.float64)
+        if n_full > 0:
+            if hop == 1:
+                gains[:n_full] = targets[:n_full]
+            else:
+                t_full = targets[:n_full]
+                p_full = prevs[:n_full]
+                delta = t_full - p_full
+                flat = np.abs(delta) < 1e-7
+                eff_p = np.where(flat, t_full, p_full)
+                eff_d = np.where(flat, 0.0, delta)
+                gains[: n_full * hop] = (
+                    eff_p[:, None] + eff_d[:, None] * self._subframe_ramp[None, :]
+                ).reshape(-1)
+        if rem > 0:
+            t_last = float(targets[-1])
+            p_last = float(prevs[-1])
+            if rem == 1 or abs(t_last - p_last) < 1e-7:
+                gains[n_full * hop :] = t_last
+            else:
+                gains[n_full * hop :] = np.linspace(p_last, t_last, rem, endpoint=True)
+        return gains, float(targets[-1])
+
     def _compute_deess_gain_curve(self, sibilant: np.ndarray) -> np.ndarray:
         n = sibilant.shape[0]
-        hop = self._subframe_samples
-        gains = np.empty(n, dtype=np.float64)
-        env = self._deess_env
-        prev_gain = self._deess_gain_prev
-        thresh = self._deess_threshold_db
+        if n == 0:
+            return np.empty(0, dtype=np.float64)
+        rms, n_full, rem = self._subframe_rms(sibilant)
+        envs, self._deess_env = self._track_envelope(
+            rms, self._deess_env, self._deess_att, self._deess_rel
+        )
+        level_db = 20.0 * np.log10(np.maximum(envs, 1e-6))
         slope = 1.0 - 1.0 / self._deess_ratio
-        max_cut = self._deess_max_reduction_db
-        att = self._deess_att
-        rel = self._deess_rel
-
-        pos = 0
-        while pos < n:
-            end = min(pos + hop, n)
-            seg = sibilant[pos:end]
-            rms = float(math.sqrt(float(np.mean(seg * seg)) + 1e-12))
-            coeff = att if rms > env else rel
-            env = coeff * env + (1.0 - coeff) * rms
-            level_db = 20.0 * math.log10(max(env, 1e-6))
-            if level_db > thresh:
-                cut_db = min(max_cut, (level_db - thresh) * slope)
-                target_gain = 10.0 ** (-cut_db / 20.0)
-            else:
-                target_gain = 1.0
-
-            seg_len = end - pos
-            if seg_len == 1 or abs(target_gain - prev_gain) < 1e-7:
-                gains[pos:end] = target_gain
-            else:
-                gains[pos:end] = np.linspace(prev_gain, target_gain, seg_len, endpoint=True)
-            prev_gain = target_gain
-            pos = end
-
-        self._deess_env = env
-        self._deess_gain_prev = prev_gain
+        cut_db = np.minimum(
+            self._deess_max_reduction_db,
+            np.maximum(0.0, level_db - self._deess_threshold_db) * slope,
+        )
+        targets = np.where(level_db > self._deess_threshold_db, np.power(10.0, -cut_db / 20.0), 1.0)
+        gains, self._deess_gain_prev = self._expand_gain_ramps(
+            targets, self._deess_gain_prev, n, n_full, rem
+        )
         return gains
 
     def _compute_comp_gain_curve(self, signal: np.ndarray) -> np.ndarray:
         n = signal.shape[0]
-        hop = self._subframe_samples
-        gains = np.empty(n, dtype=np.float64)
-        env = self._comp_env
-        prev_gain = self._comp_gain_prev
-        thresh = self._comp_threshold_db
-        ratio = self._comp_ratio
-        inv_ratio_m1 = (1.0 / ratio) - 1.0
+        if n == 0:
+            return np.empty(0, dtype=np.float64)
+        rms, n_full, rem = self._subframe_rms(signal)
+        envs, self._comp_env = self._track_envelope(
+            rms, self._comp_env, self._comp_att, self._comp_rel
+        )
+        level_db = 20.0 * np.log10(np.maximum(envs, 1e-6))
+        over = level_db - self._comp_threshold_db
+        inv_ratio_m1 = (1.0 / self._comp_ratio) - 1.0
         knee = self._comp_knee_db
-        half_knee = knee * 0.5
-        makeup_db = self._comp_makeup_db
-        att = self._comp_att
-        rel = self._comp_rel
-
-        pos = 0
-        while pos < n:
-            end = min(pos + hop, n)
-            seg = signal[pos:end]
-            rms = float(math.sqrt(float(np.mean(seg * seg)) + 1e-12))
-            coeff = att if rms > env else rel
-            env = coeff * env + (1.0 - coeff) * rms
-            level_db = 20.0 * math.log10(max(env, 1e-6))
-            over = level_db - thresh
-
-            if knee > 0.0 and -half_knee < over < half_knee:
-                gr_db = inv_ratio_m1 * ((over + half_knee) ** 2) / (2.0 * knee)
-            elif over >= half_knee:
-                gr_db = inv_ratio_m1 * over
-            else:
-                gr_db = 0.0
-
-            target_gain = 10.0 ** ((gr_db + makeup_db) / 20.0)
-            seg_len = end - pos
-            if seg_len == 1 or abs(target_gain - prev_gain) < 1e-7:
-                gains[pos:end] = target_gain
-            else:
-                gains[pos:end] = np.linspace(prev_gain, target_gain, seg_len, endpoint=True)
-            prev_gain = target_gain
-            pos = end
-
-        self._comp_env = env
-        self._comp_gain_prev = prev_gain
+        if knee > 0.0:
+            half_knee = knee * 0.5
+            in_knee = (over > -half_knee) & (over < half_knee)
+            gr_db = np.where(
+                over >= half_knee,
+                inv_ratio_m1 * over,
+                np.where(
+                    in_knee,
+                    inv_ratio_m1 * np.square(over + half_knee) / (2.0 * knee),
+                    0.0,
+                ),
+            )
+        else:
+            gr_db = np.where(over >= 0.0, inv_ratio_m1 * over, 0.0)
+        targets = np.power(10.0, (gr_db + self._comp_makeup_db) / 20.0)
+        gains, self._comp_gain_prev = self._expand_gain_ramps(
+            targets, self._comp_gain_prev, n, n_full, rem
+        )
         return gains
 
     def process(self, samples: np.ndarray) -> np.ndarray:
@@ -428,6 +477,12 @@ class SileroStreamingVad:
         self._probs: deque[float] = deque(maxlen=self._window_frames)
         self._active = False
         self._remaining_hangover_s = 0.0
+        self._fed_samples = 0
+
+    @property
+    def fed_samples(self) -> int:
+        """Number of 16 kHz samples fed since the last `evaluate()` call."""
+        return self._fed_samples
 
     @staticmethod
     def _calc_window_frames(window_s: float) -> int:
@@ -480,26 +535,39 @@ class SileroStreamingVad:
         self._probs.clear()
         self._active = False
         self._remaining_hangover_s = 0.0
+        self._fed_samples = 0
         if self._reset_fn is not None:
             self._reset_fn()
 
-    def is_speech_16k(self, samples_16k: np.ndarray) -> bool:
-        """Process 16 kHz mono float32 audio and return True if speech is active."""
-        if self._threshold <= 0.0:
-            return True
-        if samples_16k.size == 0:
-            return self._active
-
+    def feed_16k(self, samples_16k: np.ndarray) -> None:
+        """Incrementally buffer and score 16 kHz mono float32 audio on CPU."""
+        if self._threshold <= 0.0 or samples_16k.size == 0:
+            return
         arr = np.asarray(samples_16k, dtype=np.float32).reshape(-1)
+        if arr.size == 0:
+            return
         self._fifo = np.concatenate([self._fifo, arr]) if self._fifo.size > 0 else arr.copy()
-
+        self._fed_samples += arr.shape[0]
         while self._fifo.shape[0] >= SILERO_FRAME_SAMPLES:
             frame = self._fifo[:SILERO_FRAME_SAMPLES]
             self._fifo = self._fifo[SILERO_FRAME_SAMPLES:]
             prob = float(self._frame_scorer(frame))
             self._probs.append(prob)
 
-        block_s = arr.shape[0] / float(SILERO_SAMPLE_RATE)
+    def evaluate(self, *, block_s: float | None = None) -> bool:
+        """Evaluate speech state with hysteresis and hangover over recently fed samples."""
+        if self._threshold <= 0.0:
+            self._fed_samples = 0
+            return True
+        dur_s = (
+            float(block_s)
+            if block_s is not None
+            else (self._fed_samples / float(SILERO_SAMPLE_RATE))
+        )
+        self._fed_samples = 0
+        if dur_s <= 0.0 and not self._probs:
+            return self._active
+
         window_peak = max(self._probs) if self._probs else 0.0
         release_thresh = max(0.0, self._threshold - self._release_margin)
 
@@ -514,9 +582,18 @@ class SileroStreamingVad:
             self._remaining_hangover_s = self._hangover_s
             return True
 
-        self._remaining_hangover_s = max(0.0, self._remaining_hangover_s - block_s)
+        self._remaining_hangover_s = max(0.0, self._remaining_hangover_s - dur_s)
         if self._remaining_hangover_s > 0.0:
             return True
 
         self._active = False
         return False
+
+    def is_speech_16k(self, samples_16k: np.ndarray) -> bool:
+        """Process 16 kHz mono float32 audio and return True if speech is active."""
+        if self._threshold <= 0.0:
+            return True
+        if samples_16k.size == 0:
+            return self._active
+        self.feed_16k(samples_16k)
+        return self.evaluate()

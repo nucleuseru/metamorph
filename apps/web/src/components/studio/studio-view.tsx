@@ -36,7 +36,11 @@ import {
   enumerateMediaDevices,
   type MediaDeviceOption,
 } from "@/lib/media/devices";
-import { RealtimeSessionClient, type EngineStreamPhase } from "@/lib/media/session-engine-client";
+import {
+  RealtimeSessionClient,
+  buildCameraConstraints,
+  type EngineStreamPhase,
+} from "@/lib/media/session-engine-client";
 
 import { MobileStudioView } from "./mobile-studio-view";
 import { StudioControls, type StudioConfigState } from "./studio-controls";
@@ -263,12 +267,20 @@ export function StudioView() {
       }
 
       try {
-        const videoConstraint: MediaTrackConstraints | boolean = selectedCameraId
-          ? { deviceId: { exact: selectedCameraId } }
-          : { facingMode: { ideal: facingMode } };
+        const videoConstraint = buildCameraConstraints({
+          ...(selectedCameraId ? { deviceId: selectedCameraId } : { facingMode }),
+          orientation: config.orientation,
+        });
         const stream = await navigator.mediaDevices.getUserMedia({
           video: videoConstraint,
         });
+        for (const track of stream.getVideoTracks()) {
+          try {
+            track.contentHint = "motion";
+          } catch {
+            // Non-fatal if browser exposes read-only contentHint
+          }
+        }
         if (cancelled) {
           for (const t of stream.getTracks()) t.stop();
           return;
@@ -305,7 +317,7 @@ export function StudioView() {
     return () => {
       cancelled = true;
     };
-  }, [hasVideo, selectedCameraId, facingMode]);
+  }, [hasVideo, selectedCameraId, facingMode, config.orientation]);
 
   // Re-attach existing local preview stream when switching between mobile and desktop surfaces
   useEffect(() => {

@@ -58,12 +58,13 @@ class EngineSettings(BaseSettings):
     lifecycle_webhook_timeout_s: float = Field(default=5.0, gt=0.0)
 
     # WebRTC & GStreamer transport
-    webrtc_ice_gather_timeout_s: float = Field(default=3.0, gt=0.0, le=30.0)
+    webrtc_ice_gather_timeout_s: float = Field(default=1.5, gt=0.0, le=30.0)
     webrtc_disconnect_grace_s: float = Field(default=10.0, gt=0.0, le=60.0)
     webrtc_heartbeat_timeout_s: float = Field(default=20.0, gt=0.0, le=120.0)
     webrtc_ice_transport_policy: Literal["all", "relay"] = "all"
     webrtc_audio_bitrate: int = Field(default=128_000, ge=16_000, le=256_000)
-    webrtc_jitter_buffer_ms: int = Field(default=100, ge=20, le=500)
+    webrtc_jitter_buffer_ms: int = Field(default=40, ge=10, le=500)
+    webrtc_opus_frame_size_ms: Literal[10, 20] = 10
     webrtc_opus_fec_loss_pct: int = Field(default=10, ge=0, le=50)
     webrtc_abr_enabled: bool = True
     webrtc_min_video_bitrate: int = Field(default=600_000, ge=250_000, le=10_000_000)
@@ -71,7 +72,7 @@ class EngineSettings(BaseSettings):
 
     # Engine-side A/V latency alignment
     av_sync_enabled: bool = True
-    av_sync_safety_margin_ms: float = Field(default=40.0, ge=0.0, le=500.0)
+    av_sync_safety_margin_ms: float = Field(default=20.0, ge=0.0, le=500.0)
     av_sync_max_hold_ms: float = Field(default=1_500.0, ge=0.0, le=5_000.0)
 
     # Asset download & allowlist limits
@@ -103,15 +104,18 @@ class EngineSettings(BaseSettings):
     voice_output_sample_rate: int = Field(default=48000, ge=8000, le=96000)
     voice_enhance: bool = True
     voice_dsp_enabled: bool = True
-    voice_diffusion_steps: int = Field(default=30, ge=1, le=50)
+    voice_diffusion_steps: int = Field(default=15, ge=1, le=50)
+    voice_block_time_s: float = Field(default=0.2, gt=0.04, le=1.0)
+    voice_max_prompt_length_s: float = Field(default=5.0, ge=1.0, le=15.0)
+    voice_extra_context_left_s: float = Field(default=3.0, ge=1.0, le=10.0)
     voice_cfg_rate: float = Field(default=0.7, ge=0.0, le=2.0)
     voice_vad_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
     voice_model_dir: str = "/models"
 
     # Video pipeline (JoyAI-Video-Edit RV2V/V2V)
-    video_width: int = Field(default=840, ge=64, le=4096)
-    video_height: int = Field(default=480, ge=64, le=4096)
-    video_fps: int = Field(default=24, ge=1, le=120)
+    video_width: int = Field(default=768, ge=64, le=4096)
+    video_height: int = Field(default=432, ge=64, le=4096)
+    video_fps: int = Field(default=30, ge=1, le=120)
     video_upscale: bool = True
     video_output_width: int = Field(default=1280, ge=64, le=4096)
     video_output_height: int = Field(default=720, ge=64, le=4096)

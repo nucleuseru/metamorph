@@ -113,6 +113,7 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WebRTC Signaling", (
   let mockEnginePort = 0;
   let apiPort = 0;
   const terminatedPods: Array<string> = [];
+  const provisionedPreferredRegions = new Map<string, ReadonlyArray<string> | undefined>();
 
   const mockEngineServer: Server = createServer(async (req, res) => {
     const url = req.url ?? "/";
@@ -299,15 +300,17 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WebRTC Signaling", (
 
     const testProvider: GpuProvider = {
       name: "local",
-      provision: (req) =>
-        Effect.succeed({
+      provision: (req) => {
+        provisionedPreferredRegions.set(req.instanceId, req.preferredRegions);
+        return Effect.succeed({
           provider: "local",
           providerInstanceId: `mock-pod-${req.instanceId}`,
           gpuType: "NVIDIA RTX 5090",
           hourlyRateUsd: 1.5,
           httpUrl: `http://127.0.0.1:${mockEnginePort}`,
           tlsSupported: false,
-        }),
+        });
+      },
       getStatus: () =>
         Effect.succeed({
           status: "running",
@@ -329,6 +332,7 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WebRTC Signaling", (
       EngineTokenService.layerEphemeral(),
       TurnService.layerFrom({
         host: "203.0.113.55",
+        regionalHosts: { eu: "turn-eu.example.test", na: "turn-us.example.test" },
         port: 3478,
         secret: "test-turn-secret",
         ttlSeconds: 1800,
@@ -1156,5 +1160,101 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WebRTC Signaling", (
     });
     assert.equal(shutRes.status, 200);
     assert.equal(((await shutRes.json()) as { status: string }).status, "stopped");
+  });
+
+  test("derives preferredRegions and regional TURN servers from cf-ipcountry header and allows explicit preferredRegions override", async () => {
+    await setupDone;
+
+    // 1) Session created with cf-ipcountry: NG -> prefers NG + EU GPU hubs and EU TURN host
+    const geoCreate = await fetch(apiUrl("/sessions"), {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-test-user": "user-8",
+        "cf-ipcountry": "NG",
+      },
+      body: JSON.stringify({ modalities: ["voice"] }),
+    });
+    assert.equal(geoCreate.status, 201);
+    const geoSess = (await geoCreate.json()) as {
+      id: string;
+      connection: { iceServers: ReadonlyArray<IceServerConfig> };
+    };
+    const regions = provisionedPreferredRegions.get(geoSess.id);
+    assert.ok(regions && regions.length > 1);
+    assert.equal(regions[0], "NG");
+    assert.ok(regions.includes("DE"));
+    assert.ok(
+      geoSess.connection.iceServers.some((srv) =>
+        srv.urls.some((u) => u.includes("turn-eu.example.test")),
+      ),
+    );
+
+    // Wait for readiness watcher so we can test /webrtc/offer + /webrtc/ice-servers regional TURN
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      const st = await fetch(apiUrl(`/sessions/${geoSess.id}`), {
+        headers: { "x-test-user": "user-8", "cf-ipcountry": "NG" },
+      });
+      const body = (await st.json()) as { status: string };
+      if (body.status === "ready") break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    const beforeOffers = mockState.webrtcOffers.length;
+    const offerRes = await fetch(apiUrl(`/sessions/${geoSess.id}/webrtc/offer`), {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-test-user": "user-8",
+        "cf-ipcountry": "NG",
+      },
+      body: JSON.stringify({ sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n" }),
+    });
+    assert.equal(offerRes.status, 201);
+    const forwardedOffer = mockState.webrtcOffers[beforeOffers]?.body as {
+      ice_servers?: ReadonlyArray<IceServerConfig>;
+    };
+    assert.ok(
+      forwardedOffer?.ice_servers?.some((srv) =>
+        srv.urls.some((u) => u.includes("turn-eu.example.test")),
+      ),
+    );
+
+    const iceRefresh = await fetch(apiUrl(`/sessions/${geoSess.id}/webrtc/ice-servers`), {
+      method: "POST",
+      headers: { "x-test-user": "user-8", "cf-ipcountry": "US" },
+    });
+    assert.equal(iceRefresh.status, 200);
+    const refreshed = (await iceRefresh.json()) as { iceServers: ReadonlyArray<IceServerConfig> };
+    assert.ok(
+      refreshed.iceServers.some((srv) => srv.urls.some((u) => u.includes("turn-us.example.test"))),
+    );
+
+    // Stop session and verify explicit preferredRegions overrides cf-ipcountry
+    const stopGeo = await fetch(apiUrl(`/sessions/${geoSess.id}`), {
+      method: "DELETE",
+      headers: { "x-test-user": "user-8" },
+    });
+    assert.equal(stopGeo.status, 200);
+
+    const overrideCreate = await fetch(apiUrl("/sessions"), {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-test-user": "user-8",
+        "cf-ipcountry": "DE",
+      },
+      body: JSON.stringify({ modalities: ["voice"], preferredRegions: ["us", "CA"] }),
+    });
+    assert.equal(overrideCreate.status, 201);
+    const overrideSess = (await overrideCreate.json()) as { id: string };
+    assert.deepEqual(provisionedPreferredRegions.get(overrideSess.id), ["US", "CA"]);
+
+    const stopOverride = await fetch(apiUrl(`/sessions/${overrideSess.id}`), {
+      method: "DELETE",
+      headers: { "x-test-user": "user-8" },
+    });
+    assert.equal(stopOverride.status, 200);
   });
 });

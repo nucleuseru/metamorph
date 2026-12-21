@@ -45,6 +45,7 @@ export interface ProvisionSessionInput {
   readonly gpuTypeOverride?: string | undefined;
   readonly imageOverride?: string | undefined;
   readonly instanceId?: string | undefined;
+  readonly preferredRegions?: ReadonlyArray<string> | undefined;
 }
 
 export interface EngineOrchestratorShape {
@@ -693,6 +694,9 @@ export class EngineOrchestrator extends Context.Service<
               quality: input.quality,
               hardware,
               env,
+              ...(input.preferredRegions !== undefined
+                ? { preferredRegions: input.preferredRegions }
+                : {}),
             },
             preferredProvider,
           );
