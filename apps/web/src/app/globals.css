@@ -115,7 +115,6 @@
   scroll-snap-type: x mandatory;
   overscroll-behavior-x: contain;
   touch-action: manipulation;
-  padding-inline: calc(50% - 30px);
 }
 
 @media (prefers-reduced-motion: no-preference) {

@@ -335,24 +335,54 @@ export function MobileStudioView({
         ? Math.ceil(engineStatus.idle_countdown_s)
         : null;
 
+  const suppressTimerRef = useRef<number | null>(null);
+
   const centerCharacterInCarousel = useCallback((characterId: string, smooth: boolean) => {
     const track = lensTrackRef.current;
     if (!track || !characterId) return;
     const target = track.querySelector<HTMLElement>(`[data-character-id="${characterId}"]`);
     if (!target) return;
+
+    const trackRect = track.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    const delta = targetRect.left + targetRect.width / 2 - (trackRect.left + trackRect.width / 2);
+
+    if (Math.abs(delta) < 0.5) return;
+
     suppressSnapSyncRef.current = true;
-    const trackCenter = track.clientWidth / 2;
-    const targetCenter = target.offsetLeft + target.offsetWidth / 2;
+    if (suppressTimerRef.current !== null) {
+      window.clearTimeout(suppressTimerRef.current);
+      suppressTimerRef.current = null;
+    }
+
+    const releaseSuppression = () => {
+      suppressSnapSyncRef.current = false;
+      if (suppressTimerRef.current !== null) {
+        window.clearTimeout(suppressTimerRef.current);
+        suppressTimerRef.current = null;
+      }
+    };
+
+    if ("onscrollend" in window) {
+      track.addEventListener("scrollend", releaseSuppression, { once: true });
+    }
+    suppressTimerRef.current = window.setTimeout(releaseSuppression, 500);
+
     const prefersReducedMotion =
       typeof window !== "undefined" &&
       window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     track.scrollTo({
-      left: targetCenter - trackCenter,
+      left: track.scrollLeft + delta,
       behavior: smooth && !prefersReducedMotion ? "smooth" : "auto",
     });
-    window.setTimeout(() => {
-      suppressSnapSyncRef.current = false;
-    }, 320);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (suppressTimerRef.current !== null) {
+        window.clearTimeout(suppressTimerRef.current);
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -368,12 +398,14 @@ export function MobileStudioView({
 
     const selectNearestCharacter = () => {
       if (suppressSnapSyncRef.current || isApplyingConfig) return;
-      const trackCenter = track.scrollLeft + track.clientWidth / 2;
+      const trackRect = track.getBoundingClientRect();
+      const trackCenter = trackRect.left + trackRect.width / 2;
       const nodes = track.querySelectorAll<HTMLElement>("[data-character-id]");
       let nearestId: string | null = null;
       let minDist = Infinity;
       for (const node of nodes) {
-        const nodeCenter = node.offsetLeft + node.offsetWidth / 2;
+        const nodeRect = node.getBoundingClientRect();
+        const nodeCenter = nodeRect.left + nodeRect.width / 2;
         const dist = Math.abs(nodeCenter - trackCenter);
         if (dist < minDist) {
           minDist = dist;
@@ -925,19 +957,16 @@ export function MobileStudioView({
         >
           {visibleCharacters.length > 0 ? (
             <>
-              {/* Center Selection Target Ring */}
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute top-1/2 left-1/2 -z-10 size-[66px] -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-primary shadow-[0_0_20px_rgba(0,144,255,0.45)]"
-              />
-
               <div
                 ref={lensTrackRef}
                 tabIndex={0}
                 role="group"
                 aria-label="Characters"
-                className="mobile-lens-track no-scrollbar flex items-center gap-3 overflow-x-auto py-2"
+                className="mobile-lens-track relative no-scrollbar flex items-center gap-3.5 overflow-x-auto py-3.5"
               >
+                {/* Exact leading spacer: 50% - 28px (half 56px avatar) - 14px (gap-3.5) */}
+                <div aria-hidden="true" className="w-[calc(50%-42px)] shrink-0" />
+
                 {visibleCharacters.map((character, idx) => {
                   const isSelected = character.id === config.personaId;
                   const isCompatible =
@@ -958,10 +987,10 @@ export function MobileStudioView({
                         onSelectCharacter(character.id);
                       }}
                       className={cn(
-                        "relative flex size-14 shrink-0 snap-center items-center justify-center overflow-hidden rounded-full border-2 bg-surface shadow-lg transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:opacity-40",
+                        "relative flex size-14 shrink-0 snap-center items-center justify-center overflow-hidden rounded-full border-2 bg-surface transition-all duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:opacity-40",
                         isSelected
-                          ? "scale-115 border-white opacity-100"
-                          : "border-white/30 opacity-80",
+                          ? "scale-110 border-white opacity-100 shadow-[0_0_20px_rgba(0,144,255,0.5)] ring-2 ring-primary ring-offset-2 ring-offset-background"
+                          : "border-white/30 opacity-75 shadow-md hover:opacity-95",
                       )}
                     >
                       {character.refImageUrl ? (
@@ -982,10 +1011,13 @@ export function MobileStudioView({
                 <Link
                   href="/characters"
                   aria-label="Create new character"
-                  className="flex size-12 shrink-0 snap-center items-center justify-center rounded-full border border-white/20 bg-black/60 text-white/90 backdrop-blur-md transition-transform active:scale-95"
+                  className="flex size-12 shrink-0 items-center justify-center rounded-full border border-white/20 bg-black/60 text-white/90 backdrop-blur-md transition-transform active:scale-95"
                 >
                   <PlusIcon className="size-5" weight="bold" />
                 </Link>
+
+                {/* Exact trailing spacer so max scroll centers the last character with '+' cleanly beside it */}
+                <div aria-hidden="true" className="w-[max(0px,calc(50%-104px))] shrink-0" />
               </div>
 
               <p className="sr-only" role="status" aria-live="polite">
@@ -1130,17 +1162,19 @@ export function MobileStudioView({
             </span>
           </div>
 
-          {/* Right: Snapshot Button */}
+          {/* Right: Snapshot Button (hidden in Voice-only mode while preserving shutter centering) */}
           <div className="flex justify-end">
-            <button
-              type="button"
-              disabled={!hasVideo || !isStreaming}
-              onClick={handleSnapshotPress}
-              aria-label="Take snapshot"
-              className="flex size-12 items-center justify-center rounded-full border border-white/20 bg-black/60 text-white backdrop-blur-md transition-all active:scale-90 disabled:opacity-35"
-            >
-              <CameraIcon className="size-5" />
-            </button>
+            {hasVideo ? (
+              <button
+                type="button"
+                disabled={!isStreaming}
+                onClick={handleSnapshotPress}
+                aria-label="Take snapshot"
+                className="flex size-12 items-center justify-center rounded-full border border-white/20 bg-black/60 text-white backdrop-blur-md transition-all active:scale-90 disabled:opacity-35"
+              >
+                <CameraIcon className="size-5" />
+              </button>
+            ) : null}
           </div>
         </div>
       </div>
