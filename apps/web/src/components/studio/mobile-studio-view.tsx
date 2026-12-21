@@ -684,7 +684,7 @@ export function MobileStudioView({
       </div>
 
       {/* FLOATING BANNERS & TOASTS */}
-      <div className="pointer-events-none absolute inset-x-4 top-[calc(max(0.75rem,env(safe-area-inset-top))+3rem)] z-30 flex flex-col items-center gap-1.5">
+      <div className="pointer-events-none absolute top-[calc(max(0.75rem,env(safe-area-inset-top))+3rem)] right-16 left-3.5 z-30 flex flex-col items-start gap-1.5">
         {countdownWarningS !== null ? (
           <div
             role="status"
