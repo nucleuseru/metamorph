@@ -39,9 +39,16 @@ export function AppShell({ children }: { children: ReactNode }) {
     }
   }
 
+  const isStudioRoute = pathname === "/studio" || pathname.startsWith("/studio/");
+
   return (
     <div className="relative flex min-h-svh flex-col bg-background text-foreground">
-      <header className="sticky top-0 z-40 border-b border-border bg-background/95 backdrop-blur-sm">
+      <header
+        className={cn(
+          "sticky top-0 z-40 border-b border-border bg-background/95 backdrop-blur-sm",
+          isStudioRoute && "hidden lg:block",
+        )}
+      >
         <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6 lg:px-8">
           <div className="flex items-center gap-6 lg:gap-8">
             <Link
@@ -106,7 +113,14 @@ export function AppShell({ children }: { children: ReactNode }) {
         </div>
       </header>
 
-      <main className="relative mx-auto w-full max-w-6xl flex-1 px-4 py-8 sm:px-6 sm:py-10 lg:px-8">
+      <main
+        className={cn(
+          "relative mx-auto w-full flex-1",
+          isStudioRoute
+            ? "lg:max-w-6xl lg:px-8 lg:py-10"
+            : "max-w-6xl px-4 py-8 sm:px-6 sm:py-10 lg:px-8",
+        )}
+      >
         {children}
       </main>
     </div>
