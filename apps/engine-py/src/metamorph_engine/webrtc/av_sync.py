@@ -57,7 +57,7 @@ class EngineAVSyncAligner:
         on_audio_ready: AUDIO_PUSH_CB | None = None,
         video_enabled: bool = False,
         audio_enabled: bool = False,
-        video_fps: int = 30,
+        video_fps: int = 24,
         video_chunk_frames: int = 8,
         audio_slice_ms: int = 10,
         enabled: bool = True,

@@ -286,9 +286,9 @@ def test_low_latency_engine_settings_defaults() -> None:
     from metamorph_engine.config import EngineSettings
 
     settings = EngineSettings(_env_file=None)  # type: ignore[call-arg]
-    assert settings.video_width == 768
-    assert settings.video_height == 432
-    assert settings.video_fps == 30
+    assert settings.video_width == 840
+    assert settings.video_height == 480
+    assert settings.video_fps == 24
     assert settings.voice_diffusion_steps == 15
     assert settings.voice_block_time_s == pytest.approx(0.2)
     assert settings.voice_max_prompt_length_s == pytest.approx(5.0)

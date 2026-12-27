@@ -113,9 +113,9 @@ class EngineSettings(BaseSettings):
     voice_model_dir: str = "/models"
 
     # Video pipeline (JoyAI-Video-Edit RV2V/V2V)
-    video_width: int = Field(default=768, ge=64, le=4096)
-    video_height: int = Field(default=432, ge=64, le=4096)
-    video_fps: int = Field(default=30, ge=1, le=120)
+    video_width: int = Field(default=840, ge=64, le=4096)
+    video_height: int = Field(default=480, ge=64, le=4096)
+    video_fps: int = Field(default=24, ge=1, le=120)
     video_upscale: bool = True
     video_output_width: int = Field(default=1280, ge=64, le=4096)
     video_output_height: int = Field(default=720, ge=64, le=4096)
