@@ -6,10 +6,10 @@
     "semantic_hash": "694d8d4f6070e94ca31c30fe8b2b9b89"
   },
   ".oxfmtrc.json": {
-    "mtime": 1798127320.460092,
-    "seen": 1798364256.232915,
-    "ast_hash": "7a25754cbd3c21049d60dcd2d0fa9756",
-    "semantic_hash": "7a25754cbd3c21049d60dcd2d0fa9756"
+    "mtime": 1798367622.9934094,
+    "seen": 1798368028.6631315,
+    "ast_hash": "ac5642be38f3bc75c059cede6aee873f",
+    "semantic_hash": "ac5642be38f3bc75c059cede6aee873f"
   },
   ".oxlintrc.json": {
     "mtime": 1798127320.460092,
@@ -2028,10 +2028,10 @@
     "semantic_hash": "4cdc1e11e8b4fda883537f74b93e26ff"
   },
   "AGENTS.md": {
-    "mtime": 1798127320.4605644,
-    "seen": 1798364256.234266,
-    "ast_hash": "3b2603beaf04a7dc031e551295aa146e",
-    "semantic_hash": "3b2603beaf04a7dc031e551295aa146e"
+    "mtime": 1798367404.0800433,
+    "seen": 1798368028.6643555,
+    "ast_hash": "a0984c7f8aabf5491ff31c439bbca04f",
+    "semantic_hash": "a0984c7f8aabf5491ff31c439bbca04f"
   },
   "DESIGN.md": {
     "mtime": 1798127320.4605644,

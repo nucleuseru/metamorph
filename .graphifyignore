@@ -1,0 +1,4 @@
+# Agent customizations and vendored reference images (not part of the codebase graph)
+.agents/
+**/.agents/
+vendor/JoyAI-Video-Edit/deploy/rv2v_reference/
