@@ -28,6 +28,7 @@
     "vendor/**",
     ".agents/**",
     "**/.agents/**",
+    "graphify-out/**",
     "pnpm-lock.yaml",
     "uv.lock",
     "**/*.hbs"

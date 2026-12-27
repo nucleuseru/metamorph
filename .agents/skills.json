@@ -1,0 +1,7 @@
+{
+  "entries": [
+    { "path": "apps/web/.agents/skills" },
+    { "path": "apps/api/.agents/skills" },
+    { "path": "apps/infra/.agents/skills" }
+  ]
+}

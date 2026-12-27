@@ -21,3 +21,12 @@ Read only the relevant doc for your task:
 - [docs/web.md](docs/web.md) — Next.js web app (`apps/web`)
 - [docs/api.md](docs/api.md) — Effect v4 API server (`apps/api`)
 - [docs/engine.md](docs/engine.md) — Python GPU inference server (`apps/engine-py`)
+
+## Subproject Guides
+
+Before modifying files in an app, read its local `AGENTS.md`:
+
+- [apps/web/AGENTS.md](apps/web/AGENTS.md) — Next.js version-specific guidance (`node_modules/next/dist/docs/`)
+- [apps/api/AGENTS.md](apps/api/AGENTS.md) — Effect v4 docs (`node_modules/effect/AGENTS.md`, `ai-docs/`)
+- [apps/infra/AGENTS.md](apps/infra/AGENTS.md) — AWS CDK construct docs and verification workflow
+- [apps/engine-py/AGENTS.md](apps/engine-py/AGENTS.md) — GPU inference server (`Seed-VC`, `JoyAI-Video-Edit`)
