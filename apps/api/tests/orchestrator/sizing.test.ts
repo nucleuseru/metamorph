@@ -139,11 +139,11 @@ describe("Hardware sizing and engine env generation", () => {
       orientation: "landscape",
       config: defaultOrchestratorConfig,
     });
-    assert.equal(landscapeHw.videoWidth, 768);
-    assert.equal(landscapeHw.videoHeight, 432);
+    assert.equal(landscapeHw.videoWidth, 840);
+    assert.equal(landscapeHw.videoHeight, 480);
     assert.equal(landscapeHw.videoOutputWidth, 1280);
     assert.equal(landscapeHw.videoOutputHeight, 720);
-    assert.equal(landscapeHw.videoFps, 30);
+    assert.equal(landscapeHw.videoFps, 24);
 
     const portraitHw = resolveHardwareProfile({
       modalities: ["voice", "video"],
@@ -151,11 +151,11 @@ describe("Hardware sizing and engine env generation", () => {
       orientation: "portrait",
       config: defaultOrchestratorConfig,
     });
-    assert.equal(portraitHw.videoWidth, 432);
-    assert.equal(portraitHw.videoHeight, 768);
+    assert.equal(portraitHw.videoWidth, 480);
+    assert.equal(portraitHw.videoHeight, 840);
     assert.equal(portraitHw.videoOutputWidth, 720);
     assert.equal(portraitHw.videoOutputHeight, 1280);
-    assert.equal(portraitHw.videoFps, 30);
+    assert.equal(portraitHw.videoFps, 24);
 
     const portraitEnv = buildEngineEnv({
       instanceId: "inst-portrait",
@@ -165,11 +165,11 @@ describe("Hardware sizing and engine env generation", () => {
       idleTimeoutS: 120,
       disconnectTimeoutS: 30,
     });
-    assert.equal(portraitEnv["ENGINE_VIDEO_WIDTH"], "432");
-    assert.equal(portraitEnv["ENGINE_VIDEO_HEIGHT"], "768");
+    assert.equal(portraitEnv["ENGINE_VIDEO_WIDTH"], "480");
+    assert.equal(portraitEnv["ENGINE_VIDEO_HEIGHT"], "840");
     assert.equal(portraitEnv["ENGINE_VIDEO_OUTPUT_WIDTH"], "720");
     assert.equal(portraitEnv["ENGINE_VIDEO_OUTPUT_HEIGHT"], "1280");
-    assert.equal(portraitEnv["ENGINE_VIDEO_FPS"], "30");
+    assert.equal(portraitEnv["ENGINE_VIDEO_FPS"], "24");
   });
 
   test("omits user-specific env vars when building poolable container env", () => {
