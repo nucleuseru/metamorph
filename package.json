@@ -18,7 +18,10 @@
     "typecheck:ts": "turbo run typecheck",
     "typecheck:py": "turbo run check:ty",
     "test": "turbo run test",
-    "prepare": "effect-tsgo patch --typescript --oxlint"
+    "fallow": "fallow",
+    "fallow:audit": "fallow audit --base development",
+    "hooks:install": "git config core.hooksPath .githooks",
+    "prepare": "effect-tsgo patch --typescript --oxlint && (git rev-parse --git-dir >/dev/null 2>&1 && git config core.hooksPath .githooks || true)"
   },
   "devDependencies": {
     "@effect/language-service": "^0.87.5",

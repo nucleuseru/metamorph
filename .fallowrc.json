@@ -1,0 +1,34 @@
+{
+  // This file is JSONC: fallow reads these comments; generic JSON tools may not.
+  "entry": [
+    "src/index.{ts,tsx,js,jsx,mjs}",
+    "src/main.{ts,tsx,js,jsx,mjs}",
+    "src/server.{ts,tsx,js,jsx,mjs}",
+    "src/app/**/*.{ts,tsx}",
+    "bin/*.{ts,js,mjs}",
+    "jest.config.{js,cjs,mjs}",
+    "next.config.{ts,js,mjs}",
+    "vitest.config.{ts,js,mjs}",
+    "vitest.setup.{ts,js,mjs}"
+  ],
+  "ignorePatterns": [
+    ".agents/**",
+    "**/.agents/**",
+    ".venv/**",
+    "vendor/**",
+    "graphify-out/**",
+    ".turbo/**",
+    "**/.next/**",
+    "**/.react-email/**",
+    "**/next-env.d.ts"
+  ],
+  // Globally installed CLI invoked via package.json scripts
+  "ignoreBinaries": ["fallow"],
+  "workspaces": {
+    "patterns": ["apps/*", "packages/*"]
+  },
+  "duplication": {
+    "minOccurrences": 2
+  },
+  "rules": {}
+}
