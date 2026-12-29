@@ -791,6 +791,9 @@ class _BaseCudaGraphCache:
                     graph_ctx = torch_mod.cuda.graph(graph, **graph_kwargs)
                 with graph_ctx:
                     out = fn()
+                # CUDA graph capture records kernels without executing them, so `out` holds
+                # uninitialized allocator memory until the captured graph is replayed once.
+                graph.replay()
                 torch_mod.cuda.synchronize(self._device)
             return graph, out
         except Exception as exc:

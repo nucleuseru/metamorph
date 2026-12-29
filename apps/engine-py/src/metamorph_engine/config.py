@@ -99,11 +99,14 @@ class EngineSettings(BaseSettings):
     max_ref_image_bytes: int = Field(default=15 * 1024 * 1024, ge=1024)
     max_ref_audio_bytes: int = Field(default=25 * 1024 * 1024, ge=1024)
 
-    # Voice pipeline (Seed-VC v1 real-time + LavaSR v2 48 kHz enhancement & Studio DSP)
+    # Voice pipeline (Seed-VC v1 real-time + LavaSR v2 48 kHz BWE & vocal DSP)
     voice_sample_rate: int = Field(default=22050, ge=8000, le=96000)
     voice_output_sample_rate: int = Field(default=48000, ge=8000, le=96000)
     voice_enhance: bool = True
+    voice_lavasr_cutoff_hz: int = Field(default=8000, ge=2000, le=20000)
+    voice_denoise_reference: bool = False
     voice_dsp_enabled: bool = True
+    voice_dsp_mode: Literal["light", "studio"] = "light"
     voice_diffusion_steps: int = Field(default=15, ge=1, le=50)
     voice_block_time_s: float = Field(default=0.2, gt=0.04, le=1.0)
     voice_max_prompt_length_s: float = Field(default=5.0, ge=1.0, le=15.0)

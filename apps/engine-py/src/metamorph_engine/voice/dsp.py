@@ -99,6 +99,54 @@ def _sosfilt_stateful(
     return cur, zf
 
 
+class LightVocalPolish:
+    """Transparent mastering: stateful 80 Hz HPF + gentle soft-knee peak limiter."""
+
+    def __init__(
+        self,
+        sample_rate: int = 48000,
+        *,
+        hpf_hz: float = 80.0,
+        limiter_threshold: float = 0.92,
+        limiter_ceiling: float = 0.98,
+    ) -> None:
+        self.sample_rate = int(sample_rate)
+        self._limiter_threshold = float(limiter_threshold)
+        self._limiter_ceiling = float(limiter_ceiling)
+
+        try:
+            self._scipy_signal: Any | None = importlib.import_module("scipy.signal")
+        except ImportError:
+            self._scipy_signal = None
+
+        self._hpf_sos = _rbj_highpass_sos(hpf_hz, self.sample_rate).reshape(1, 6)
+        self._hpf_zi = np.zeros((1, 2), dtype=np.float64)
+
+    def reset(self) -> None:
+        """Reset high-pass filter state."""
+        self._hpf_zi.fill(0.0)
+
+    def decay_silence(self, duration_s: float) -> None:
+        """Clear filter rings cleanly across silent blocks."""
+        del duration_s
+        self._hpf_zi.fill(0.0)
+
+    def process(self, samples: np.ndarray) -> np.ndarray:
+        """Apply stateful 80 Hz HPF followed by a transparent soft-knee peak limiter."""
+        arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if arr.size == 0:
+            return arr
+
+        x = arr.astype(np.float64, copy=False)
+        y, self._hpf_zi = _sosfilt_stateful(self._hpf_sos, x, self._hpf_zi, self._scipy_signal)
+        out = soft_limit_audio(
+            y.astype(np.float32, copy=False),
+            threshold=self._limiter_threshold,
+            ceiling=self._limiter_ceiling,
+        )
+        return np.clip(out, -1.0, 1.0).astype(np.float32, copy=False)
+
+
 class StudioVocalChain:
     """Stateful, zero-lookahead broadcast vocal chain (HPF, EQ, de-esser, comp, limiter)."""
 

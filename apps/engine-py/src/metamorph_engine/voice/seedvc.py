@@ -38,6 +38,7 @@ from metamorph_engine.voice.base import (
     VoiceSession,
 )
 from metamorph_engine.voice.dsp import (
+    LightVocalPolish,
     SileroStreamingVad,
     StudioVocalChain,
     prepare_reference_audio,
@@ -59,6 +60,30 @@ VOICE_DTYPE = "auto"
 VOICE_VAD_HANGOVER_S = 0.30
 VOICE_VAD_RELEASE_MARGIN = 0.15
 VOICE_HIFT_LEFT_CONTEXT_S = 0.35
+VOICE_XLSR_NORM_STD_FLOOR = 0.03
+
+
+def _normalize_xlsr_wave(
+    waves: Any,
+    torch_mod: Any,
+    *,
+    do_normalize: bool = True,
+    std_floor: float = VOICE_XLSR_NORM_STD_FLOOR,
+) -> Any:
+    """Zero-mean unit-variance normalize 16 kHz audio with a variance floor for cold silence.
+
+    Clamping variance at `std_floor**2` is CUDA-graph-safe, bit-for-bit identical on normal
+    speech (`std >= 0.03`, ~-30.5 dBFS), and prevents amplifying quiet mic room tone when
+    >95% of the sliding ring buffer is digital silence at speech onset.
+    """
+    x = waves.float()
+    if not do_normalize:
+        return x
+    mean = x.mean(dim=-1, keepdim=True)
+    var = ((x - mean) ** 2).mean(dim=-1, keepdim=True)
+    min_var = float(std_floor) * float(std_floor)
+    clamped_var = torch_mod.clamp(var, min=min_var) if min_var > 0.0 else var
+    return (x - mean) / torch_mod.sqrt(clamped_var + 1e-7)
 
 
 def _file_size_or_none(path: str | Path) -> int | None:
@@ -387,10 +412,8 @@ class SeedVCVoiceSession(VoiceSession):
             if (self._loaded.torchaudio is not None and self._sola_sr != self._sr)
             else None
         )
-        self._vocal_chain: StudioVocalChain | None = (
-            StudioVocalChain(sample_rate=config.output_sample_rate)
-            if pipeline.settings.voice_dsp_enabled
-            else None
+        self._vocal_chain: LightVocalPolish | StudioVocalChain | None = self._build_vocal_chain(
+            config.output_sample_rate
         )
 
         self._init_buffers()
@@ -486,9 +509,17 @@ class SeedVCVoiceSession(VoiceSession):
         if getattr(self, "_vocal_chain", None) is not None:
             assert self._vocal_chain is not None
             if self._vocal_chain.sample_rate != self._config.output_sample_rate:
-                self._vocal_chain = StudioVocalChain(sample_rate=self._config.output_sample_rate)
+                self._vocal_chain = self._build_vocal_chain(self._config.output_sample_rate)
             else:
                 self._vocal_chain.reset()
+
+    def _build_vocal_chain(self, sample_rate: int) -> LightVocalPolish | StudioVocalChain | None:
+        if not self._pipeline.settings.voice_dsp_enabled:
+            return None
+        mode = getattr(self._pipeline.settings, "voice_dsp_mode", "light")
+        if mode == "studio":
+            return StudioVocalChain(sample_rate=sample_rate)
+        return LightVocalPolish(sample_rate=sample_rate)
 
     def _resample_incoming(self, samples: np.ndarray, input_sr: int) -> np.ndarray:
         if input_sr == self._sr or samples.size == 0:
@@ -998,16 +1029,8 @@ class SeedVCVoicePipeline(VoicePipeline):
 
         do_normalize = bool(getattr(feat_ext, "do_normalize", True))
 
-        def _normalize_xlsr_wave(waves: Any) -> Any:
-            x = waves.float()
-            if not do_normalize:
-                return x
-            mean = x.mean(dim=-1, keepdim=True)
-            var = ((x - mean) ** 2).mean(dim=-1, keepdim=True)
-            return (x - mean) / torch.sqrt(var + 1e-7)
-
         def semantic_fn(waves_16k: Any) -> Any:
-            normalized = _normalize_xlsr_wave(waves_16k)
+            normalized = _normalize_xlsr_wave(waves_16k, torch, do_normalize=do_normalize)
             inp = normalized.half() if w2v_dtype == torch.float16 else normalized
             with torch.no_grad():
                 outputs = w2v(inp)
@@ -1044,10 +1067,10 @@ class SeedVCVoicePipeline(VoicePipeline):
                 torchaudio_mod=torchaudio,
                 torch_f=torch_f,
                 input_sr=sr,
-                # LavaSR's enhance() is not CUDA-graph safe. A failed capture aborts in
-                # capture_end() before the RNG epilogue runs, which leaves the default CUDA
-                # generator stuck in "capturing" mode. After that, every later normal_()/randn
-                # call (CFM noise, HiFT SineGen) fails. Keep LavaSR eager.
+                cutoff_hz=self.settings.voice_lavasr_cutoff_hz,
+                # LavaSR's BWE merge is not CUDA-graph safe (FFT + dynamic mask cache). A failed
+                # capture aborts in capture_end() before the RNG epilogue runs, leaving the default
+                # CUDA generator stuck in "capturing" mode so later normal_()/randn calls fail.
                 enable_cuda_graph=False,
             )
 
@@ -1136,7 +1159,11 @@ class SeedVCVoicePipeline(VoicePipeline):
             torch.no_grad(),
             stream_ctx,
         ):
-            if loaded.enhancer is not None and cleaned_ref.size > 0:
+            if (
+                loaded.enhancer is not None
+                and getattr(self.settings, "voice_denoise_reference", False)
+                and cleaned_ref.size > 0
+            ):
                 cleaned_ref, sample_rate = loaded.enhancer.denoise_reference(
                     cleaned_ref,
                     sample_rate,

@@ -24,7 +24,9 @@ logger = logging.getLogger("metamorph_engine.voice.enhancer")
 LAVASR_INPUT_SR = 16000
 LAVASR_OUTPUT_SR = 48000
 LAVASR_PAD_MULTIPLE = 512
+LAVASR_48K_PAD_MULTIPLE = LAVASR_PAD_MULTIPLE * (LAVASR_OUTPUT_SR // LAVASR_INPUT_SR)
 LAVASR_DEFAULT_CUTOFF_HZ = 8000
+LAVASR_TRANSITION_BINS = 512
 LAVASR_BATCH_THRESHOLD_SAMPLES = LAVASR_INPUT_SR * 10
 
 
@@ -125,6 +127,7 @@ def _invoke_enhance(
     denoise: bool,
     batch: bool,
     cutoff_hz: int | None,
+    enhance: bool | None = None,
 ) -> Any:
     """Call `LavaEnhance2.enhance(...)` passing only kwargs supported by the installed version."""
     enhance_fn = model.enhance
@@ -135,6 +138,8 @@ def _invoke_enhance(
     has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
     kwargs: dict[str, Any] = {}
+    if enhance is not None and (has_var_kw or "enhance" in params):
+        kwargs["enhance"] = enhance
     if has_var_kw or "denoise" in params:
         kwargs["denoise"] = denoise
     if has_var_kw or "batch" in params:
@@ -147,8 +152,56 @@ def _invoke_enhance(
     return out.squeeze() if hasattr(out, "squeeze") else out
 
 
+def _configure_lr_refiner(model: Any, cutoff_hz: int | None, device: Any) -> int | None:
+    """Configure LavaBWE's Linkwitz-Riley merge (`FastLRMerge`) to `cutoff_hz`.
+
+    Upstream `LavaEnhance2` initializes `bwe_model.lr_refiner = FastLRMerge()` with a
+    hardcoded 4 kHz cutoff and never reads a `cutoff` kwarg on `enhance(...)`. Updating
+    `bwe_model.lr_refiner` explicitly preserves real Seed-VC speech up to `cutoff_hz`
+    (8 kHz for HiFT) while letting Vocos synthesize only the upper harmonics.
+    """
+    bwe = getattr(model, "bwe_model", None)
+    if cutoff_hz is None:
+        lr = getattr(bwe, "lr_refiner", None) if bwe is not None else None
+        existing = getattr(lr, "cutoff", None) if lr is not None else None
+        return int(existing) if existing is not None else None
+
+    clamped = max(1000, min(int(cutoff_hz), LAVASR_OUTPUT_SR // 2 - 500))
+    if bwe is not None:
+        lr = getattr(bwe, "lr_refiner", None)
+        fast_lr_cls: Any = None
+        with contextlib.suppress(ImportError):
+            lr_mod = importlib.import_module("LavaSR.enhancer.linkwitz_merge")
+            fast_lr_cls = getattr(lr_mod, "FastLRMerge", None)
+
+        if callable(fast_lr_cls) and (lr is None or isinstance(lr, fast_lr_cls)):
+            bwe_device = str(getattr(bwe, "device", device))
+            bwe.lr_refiner = fast_lr_cls(
+                sample_rate=LAVASR_OUTPUT_SR,
+                cutoff=clamped,
+                transition_bins=LAVASR_TRANSITION_BINS,
+                device=bwe_device,
+            )
+            return clamped
+
+        if lr is not None:
+            if hasattr(lr, "cutoff"):
+                lr.cutoff = clamped
+            if hasattr(lr, "transition_bins"):
+                lr.transition_bins = LAVASR_TRANSITION_BINS
+            mask_cache = getattr(lr, "mask_cache", None)
+            if isinstance(mask_cache, dict):
+                mask_cache.clear()
+            return clamped
+
+    if hasattr(model, "cutoff"):
+        with contextlib.suppress(Exception):
+            model.cutoff = clamped
+    return clamped
+
+
 class LavaSREnhancer:
-    """GPU LavaSR v2 wrapper for reference denoising and real-time 48 kHz BWE."""
+    """GPU LavaSR v2 wrapper for real-time 48 kHz BWE and optional reference denoising."""
 
     def __init__(
         self,
@@ -168,30 +221,46 @@ class LavaSREnhancer:
         self._F = torch_f
         self._device = device
         self._default_input_sr = input_sr
-        self._cutoff_hz = cutoff_hz
         self.output_sample_rate = LAVASR_OUTPUT_SR
 
+        bwe_model = getattr(model, "bwe_model", None)
+        self._bwe_model = bwe_model if callable(getattr(bwe_model, "infer", None)) else None
+        self._uses_direct_bwe = self._bwe_model is not None
+        self._cutoff_hz = _configure_lr_refiner(model, cutoff_hz, device)
+
         self._resamplers_to_16k: dict[int, Any] = {}
-        if torchaudio_mod is not None and input_sr != LAVASR_INPUT_SR:
-            self._resamplers_to_16k[input_sr] = torchaudio_mod.transforms.Resample(
-                orig_freq=input_sr,
-                new_freq=LAVASR_INPUT_SR,
-                dtype=torch_mod.float32,
-            ).to(device)
+        self._resamplers_to_48k: dict[int, Any] = {}
+        if torchaudio_mod is not None:
+            if self._uses_direct_bwe and input_sr != LAVASR_OUTPUT_SR:
+                self._resamplers_to_48k[input_sr] = torchaudio_mod.transforms.Resample(
+                    orig_freq=input_sr,
+                    new_freq=LAVASR_OUTPUT_SR,
+                    dtype=torch_mod.float32,
+                ).to(device)
+            elif not self._uses_direct_bwe and input_sr != LAVASR_INPUT_SR:
+                self._resamplers_to_16k[input_sr] = torchaudio_mod.transforms.Resample(
+                    orig_freq=input_sr,
+                    new_freq=LAVASR_INPUT_SR,
+                    dtype=torch_mod.float32,
+                ).to(device)
 
-        # Configure optional static cutoff attribute on model if exposed
-        if cutoff_hz is not None and hasattr(model, "cutoff"):
-            with contextlib.suppress(Exception):
-                model.cutoff = cutoff_hz
+        if self._uses_direct_bwe:
+            bwe = self._bwe_model
+            assert bwe is not None
 
-        def _bwe_eager(wav_16k_2d: Any) -> Any:
-            return _invoke_enhance(
-                self._model,
-                wav_16k_2d,
-                denoise=False,
-                batch=False,
-                cutoff_hz=self._cutoff_hz,
-            )
+            def _bwe_eager(wav_2d: Any) -> Any:
+                return bwe.infer(wav_2d)
+
+        else:
+
+            def _bwe_eager(wav_2d: Any) -> Any:
+                return _invoke_enhance(
+                    self._model,
+                    wav_2d,
+                    denoise=False,
+                    batch=False,
+                    cutoff_hz=self._cutoff_hz,
+                )
 
         self._graph_cache = LavaSRGraphCache(
             torch_mod,
@@ -199,6 +268,16 @@ class LavaSREnhancer:
             _bwe_eager,
             enabled=enable_cuda_graph,
         )
+
+    @property
+    def cutoff_hz(self) -> int | None:
+        """Configured Linkwitz-Riley crossover frequency (Hz) for BWE merging."""
+        return self._cutoff_hz
+
+    @property
+    def uses_direct_bwe(self) -> bool:
+        """Return True when live BWE uses direct 48 kHz resampling + `bwe_model.infer`."""
+        return self._uses_direct_bwe
 
     @classmethod
     def from_pretrained(
@@ -228,14 +307,19 @@ class LavaSREnhancer:
         with _offline_local_snapshot(lavasr_dir):
             model = lava_cls(str(lavasr_dir), device_arg)
 
-        # Put any underlying torch submodules in eval mode
-        for attr in ("bwe_model", "denoiser", "vocos", "model"):
+        # Put underlying torch submodules (including nested LavaBWE/LavaDenoiser) in eval mode
+        for attr in ("bwe_model", "denoiser_model", "denoiser", "vocos", "model"):
             sub = getattr(model, attr, None)
-            if sub is not None and callable(getattr(sub, "eval", None)):
+            if sub is None:
+                continue
+            if callable(getattr(sub, "eval", None)):
                 sub.eval()
+            for inner_attr in ("bwe_model", "model", "denoiser"):
+                inner = getattr(sub, inner_attr, None)
+                if inner is not None and callable(getattr(inner, "eval", None)):
+                    inner.eval()
 
-        logger.info("Loaded baked LavaSR v2 enhancer from %s on %s", lavasr_dir, device_arg)
-        return cls(
+        enhancer = cls(
             model=model,
             torch_mod=torch_mod,
             torchaudio_mod=torchaudio_mod,
@@ -245,26 +329,46 @@ class LavaSREnhancer:
             cutoff_hz=cutoff_hz,
             enable_cuda_graph=enable_cuda_graph,
         )
+        logger.info(
+            "Loaded baked LavaSR v2 enhancer from %s on %s (direct_48k=%s, cutoff=%s Hz)",
+            lavasr_dir,
+            device_arg,
+            enhancer.uses_direct_bwe,
+            enhancer.cutoff_hz,
+        )
+        return enhancer
 
-    def _resample_to_16k_tensor(self, wav: Any, orig_sr: int) -> Any:
-        if orig_sr == LAVASR_INPUT_SR:
+    def _resample_tensor(
+        self,
+        wav: Any,
+        orig_sr: int,
+        target_sr: int,
+        cache: dict[int, Any],
+    ) -> Any:
+        if orig_sr == target_sr:
             return wav
-        resampler = self._resamplers_to_16k.get(orig_sr)
+        resampler = cache.get(orig_sr)
         if resampler is None and self._torchaudio is not None:
             resampler = self._torchaudio.transforms.Resample(
                 orig_freq=orig_sr,
-                new_freq=LAVASR_INPUT_SR,
+                new_freq=target_sr,
                 dtype=self._torch.float32,
             ).to(self._device)
-            self._resamplers_to_16k[orig_sr] = resampler
+            cache[orig_sr] = resampler
         if resampler is not None:
             if wav.ndim == 1:
                 return resampler(wav.unsqueeze(0)).squeeze(0)
             return resampler(wav)
         # Fallback for stubbed environments without torchaudio
         arr = wav.detach().cpu().numpy().astype(np.float32).reshape(-1)
-        resampled = resample_audio_hq(arr, orig_sr, LAVASR_INPUT_SR)
+        resampled = resample_audio_hq(arr, orig_sr, target_sr)
         return self._torch.from_numpy(resampled).to(self._device)
+
+    def _resample_to_16k_tensor(self, wav: Any, orig_sr: int) -> Any:
+        return self._resample_tensor(wav, orig_sr, LAVASR_INPUT_SR, self._resamplers_to_16k)
+
+    def _resample_to_48k_tensor(self, wav: Any, orig_sr: int) -> Any:
+        return self._resample_tensor(wav, orig_sr, LAVASR_OUTPUT_SR, self._resamplers_to_48k)
 
     def denoise_reference(
         self,
@@ -273,7 +377,7 @@ class LavaSREnhancer:
         *,
         stream: Any = None,
     ) -> tuple[np.ndarray, int]:
-        """Run one-shot LavaSR v2 UL-UNAS denoising + restoration on a reference speaker clip."""
+        """Run optional one-shot LavaSR v2 UL-UNAS denoising on a noisy reference speaker clip."""
         arr = np.asarray(audio_f32, dtype=np.float32).reshape(-1)
         if arr.size == 0 or sample_rate <= 0:
             return arr, sample_rate
@@ -298,6 +402,7 @@ class LavaSREnhancer:
                 denoise=True,
                 batch=use_batch,
                 cutoff_hz=self._cutoff_hz,
+                enhance=False,
             )
             out_1d = enhanced.reshape(-1)
             expected_48k = orig_16k_len * (LAVASR_OUTPUT_SR // LAVASR_INPUT_SR)
@@ -324,18 +429,26 @@ class LavaSREnhancer:
         if in_len == 0:
             return wav_1d
 
-        wav_16k = self._resample_to_16k_tensor(wav_1d, sr)
-        orig_16k_len = int(wav_16k.shape[-1])
-        wav_16k_padded, _ = _pad_to_multiple_1d(wav_16k, LAVASR_PAD_MULTIPLE, self._F)
-        wav_16k_2d = wav_16k_padded.unsqueeze(0)
-
-        out_raw = self._graph_cache.run(wav_16k_2d, stream=stream)
-        out_1d = out_raw.reshape(-1).float()
-
         expected_48k = round(in_len * float(LAVASR_OUTPUT_SR) / float(sr))
-        unpadded_48k = orig_16k_len * (LAVASR_OUTPUT_SR // LAVASR_INPUT_SR)
-        # Keep the unpadded prefix matching `orig_16k_len`, then align to exact `expected_48k`
-        target_len = min(int(out_1d.shape[0]), unpadded_48k)
+
+        if self._uses_direct_bwe:
+            wav_48k = self._resample_to_48k_tensor(wav_1d, sr)
+            orig_48k_len = int(wav_48k.shape[-1])
+            wav_48k_padded, _ = _pad_to_multiple_1d(wav_48k, LAVASR_48K_PAD_MULTIPLE, self._F)
+            wav_48k_2d = wav_48k_padded.unsqueeze(0)
+            out_raw = self._graph_cache.run(wav_48k_2d, stream=stream)
+            out_1d = out_raw.reshape(-1).float()
+            target_len = min(int(out_1d.shape[0]), orig_48k_len)
+        else:
+            wav_16k = self._resample_to_16k_tensor(wav_1d, sr)
+            orig_16k_len = int(wav_16k.shape[-1])
+            wav_16k_padded, _ = _pad_to_multiple_1d(wav_16k, LAVASR_PAD_MULTIPLE, self._F)
+            wav_16k_2d = wav_16k_padded.unsqueeze(0)
+            out_raw = self._graph_cache.run(wav_16k_2d, stream=stream)
+            out_1d = out_raw.reshape(-1).float()
+            unpadded_48k = orig_16k_len * (LAVASR_OUTPUT_SR // LAVASR_INPUT_SR)
+            target_len = min(int(out_1d.shape[0]), unpadded_48k)
+
         out_1d = out_1d[:target_len]
         if int(out_1d.shape[0]) > expected_48k:
             out_1d = out_1d[:expected_48k]
