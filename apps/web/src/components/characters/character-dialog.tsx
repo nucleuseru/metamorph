@@ -14,7 +14,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Field, FieldLabel } from "@/components/ui/field";
+import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { useCreatePersona, useUpdatePersona, useUploadAsset } from "@/hooks/use-api";
@@ -53,6 +53,8 @@ export function CharacterDialog({
 }: CharacterDialogProps) {
   const photoInputId = useId();
   const audioInputId = useId();
+  const promptInputId = useId();
+  const promptDescId = useId();
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const audioInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -61,6 +63,7 @@ export function CharacterDialog({
   const updateMutation = useUpdatePersona();
 
   const [name, setName] = useState("");
+  const [prompt, setPrompt] = useState("");
   const [refImageAssetId, setRefImageAssetId] = useState("");
   const [refAudioAssetId, setRefAudioAssetId] = useState("");
   const [photoLabel, setPhotoLabel] = useState<string | null>(null);
@@ -79,6 +82,7 @@ export function CharacterDialog({
     const nextAudioId = source?.refAudioAssetId ?? "";
 
     setName(source?.name ?? "");
+    setPrompt(source?.prompt ?? "");
     setRefImageAssetId(nextImageId);
     setRefAudioAssetId(nextAudioId);
     setPhotoLabel(nextImageId ? "Photo attached" : null);
@@ -157,11 +161,12 @@ export function CharacterDialog({
     if (refImageAssetId) modalities.push("video");
     if (modalities.length === 0) modalities.push("voice", "video");
 
+    const trimmedPrompt = prompt.trim();
     const payload: CreatePersonaInput = {
       name: trimmedName,
       description: editingCharacter?.description ?? null,
       modalities,
-      prompt: editingCharacter?.prompt ?? null,
+      prompt: trimmedPrompt || null,
       refImageAssetId: refImageAssetId || null,
       refAudioAssetId: refAudioAssetId || null,
       videoConfig: null,
@@ -197,6 +202,24 @@ export function CharacterDialog({
               value={name}
               onChange={(e) => setName(e.target.value)}
             />
+          </Field>
+
+          <Field>
+            <FieldLabel htmlFor={promptInputId}>Appearance description (optional)</FieldLabel>
+            <textarea
+              id={promptInputId}
+              rows={3}
+              maxLength={1000}
+              disabled={isBusy}
+              aria-describedby={promptDescId}
+              placeholder="e.g. shoulder-length curly dark brown hair, light stubble, tailored navy blazer over cream collared shirt and matching navy trousers"
+              value={prompt}
+              onChange={(e) => setPrompt(e.target.value)}
+              className="w-full min-w-0 resize-none rounded-md border border-border bg-background px-3 py-2.5 text-sm font-medium text-foreground transition-colors outline-none placeholder:font-normal placeholder:text-muted-foreground focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/20 disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50"
+            />
+            <FieldDescription id={promptDescId}>
+              Describe hair, facial features, and full outfit for sharper character fidelity.
+            </FieldDescription>
           </Field>
 
           <div className="grid gap-3 sm:grid-cols-2">

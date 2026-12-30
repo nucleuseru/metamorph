@@ -67,7 +67,7 @@ class EngineSettings(BaseSettings):
     webrtc_opus_frame_size_ms: Literal[10, 20] = 10
     webrtc_opus_fec_loss_pct: int = Field(default=10, ge=0, le=50)
     webrtc_abr_enabled: bool = True
-    webrtc_min_video_bitrate: int = Field(default=600_000, ge=250_000, le=10_000_000)
+    webrtc_min_video_bitrate: int = Field(default=1_500_000, ge=250_000, le=10_000_000)
     webrtc_abr_poll_interval_s: float = Field(default=1.0, gt=0.2, le=10.0)
 
     # Engine-side A/V latency alignment
@@ -123,10 +123,14 @@ class EngineSettings(BaseSettings):
     video_output_width: int = Field(default=1280, ge=64, le=4096)
     video_output_height: int = Field(default=720, ge=64, le=4096)
     video_upscaler_model_path: str = "/models/span_x2.safetensors"
+    video_upscaler_temporal_stabilize: bool = True
+    video_upscaler_seam_smooth: bool = True
     video_num_inference_steps: int = Field(default=2, ge=1, le=50)
+    video_scheduler_shift: float = Field(default=3.5, gt=0.0, le=20.0)
+    video_settle_frames: int = Field(default=12, ge=0, le=120)
     video_seed: int = 42
     video_output_quality: int = Field(default=75, ge=1, le=100)
-    video_output_bitrate: int = Field(default=3_000_000, ge=500_000, le=50_000_000)
+    video_output_bitrate: int = Field(default=6_000_000, ge=500_000, le=50_000_000)
     video_model_dir: str = "/models/checkpoints"
     video_cache_dir: str = "/tmp/metamorph-cache"
     video_compile_cache_url: str | None = None

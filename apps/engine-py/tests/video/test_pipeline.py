@@ -436,3 +436,211 @@ def test_video_accel_frame0_streaming_and_partial_aware_inflight_accounting(
     # Final continuation increments returned_results exactly once
     assert counters["returned_results"] == 1
     assert counters["postprocessed_chunks"] == 1
+
+
+def test_bt709_egress_packing_roundtrips_skin_and_foliage_colors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Egress `_pack_h264_decoded` uses ITU-R BT.709 limited-range matching ingress."""
+    import builtins
+    import contextlib
+    import sys
+    import types
+
+    import numpy as np
+    from metamorph_engine.video import accel as video_accel
+
+    class _Arr:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+            self.dtype = "float32"
+
+        @property
+        def shape(self) -> tuple[int, ...]:
+            return self._arr.shape
+
+        def to(self, *args: Any, **kwargs: Any) -> _Arr:
+            del args, kwargs
+            return self
+
+        def __getitem__(self, item: Any) -> _Arr:
+            return _Arr(self._arr[item])
+
+        def _op(self, other: Any, fn: Any) -> _Arr:
+            rhs = other._arr if isinstance(other, _Arr) else other
+            return _Arr(fn(self._arr, rhs))
+
+        def __add__(self, other: Any) -> _Arr:
+            return self._op(other, np.add)
+
+        def __radd__(self, other: Any) -> _Arr:
+            return self._op(other, np.add)
+
+        def __sub__(self, other: Any) -> _Arr:
+            return self._op(other, np.subtract)
+
+        def __mul__(self, other: Any) -> _Arr:
+            return self._op(other, np.multiply)
+
+        def __rmul__(self, other: Any) -> _Arr:
+            return self._op(other, np.multiply)
+
+        def mul(self, v: builtins.float) -> _Arr:
+            return _Arr(self._arr * v)
+
+        def add_(self, v: builtins.float) -> _Arr:
+            self._arr = self._arr + v
+            return self
+
+        def clamp_(self, lo: builtins.float, hi: builtins.float) -> _Arr:
+            self._arr = np.clip(self._arr, lo, hi)
+            return self
+
+        def mul_(self, v: builtins.float) -> _Arr:
+            self._arr = self._arr * v
+            return self
+
+        def permute(self, *dims: int) -> _Arr:
+            return _Arr(self._arr.transpose(*dims))
+
+        def float(self) -> _Arr:
+            return self
+
+        def round(self) -> _Arr:
+            return _Arr(np.round(self._arr))
+
+        def clamp(self, lo: builtins.float, hi: builtins.float) -> _Arr:
+            return _Arr(np.clip(self._arr, lo, hi))
+
+        def reshape(self, *shape: int) -> _Arr:
+            return _Arr(self._arr.reshape(*shape))
+
+        def cpu(self) -> _Arr:
+            return self
+
+        def numpy(self) -> np.ndarray:
+            return self._arr.astype(np.uint8, copy=False)
+
+    class _DummySess:
+        pass
+
+    fake_stream_mod = types.SimpleNamespace(
+        JoyOmniV2VStreamingSession=_DummySess,
+        StreamingChunkResult=SimpleNamespace,
+        GRAPH_WINDOW_CHUNKS=3,
+        graph_env_enabled=lambda: True,
+        _consume_on_current_stream=lambda _ev, _t: None,
+        _module_device=lambda _m: SimpleNamespace(type="cpu"),
+        _record_ready_event=lambda _s: None,
+    )
+    fake_torch = types.SimpleNamespace(
+        device=lambda d: SimpleNamespace(type="cpu" if str(d) == "cpu" else "cuda"),
+        float32="float32",
+        float16="float16",
+        bfloat16="bfloat16",
+        uint8="uint8",
+        no_grad=contextlib.nullcontext,
+        cat=lambda items, dim=0: _Arr(np.concatenate([i._arr for i in items], axis=dim)),
+        is_tensor=lambda _x: False,
+        nn=types.SimpleNamespace(
+            functional=types.SimpleNamespace(
+                avg_pool2d=lambda x, kernel_size=2, stride=2: _Arr(x._arr[:, :, ::2, ::2])
+            )
+        ),
+        cuda=types.SimpleNamespace(is_available=lambda: False),
+    )
+
+    monkeypatch.setitem(sys.modules, "xvideo.serving.joyomni_streaming", fake_stream_mod)
+    video_accel._patch_streaming_session(fake_torch, upscaler=None)
+
+    sess: Any = _DummySess()
+    sess.postprocess_device = "cpu"
+    sess.settings = SimpleNamespace(output_codec="h264")
+    sess.runtime = SimpleNamespace(lossless_output=False)
+
+    # Test skin tone (210, 155, 120) and outdoor green foliage (60, 175, 55)
+    for rgb_expected in ((210.0, 155.0, 120.0), (60.0, 175.0, 55.0)):
+        pixels = np.zeros((1, 3, 1, 4, 4), dtype=np.float32)
+        for ch, val in enumerate(rgb_expected):
+            pixels[0, ch] = val / 127.5 - 1.0
+        packed = sess._pack_decoded_pixels(_Arr(pixels), chunk_idx=0)
+        planes = packed[0].planes
+        y_val = float(planes[0, 0])
+        u_val = float(planes[4, 0])
+        v_val = float(planes[5, 0])
+        # Decode using exact ITU-R BT.709 limited-range inverse (matches ingress).
+        y_c = (y_val - 16.0) * (255.0 / 219.0)
+        cb = (u_val - 128.0) * (255.0 / 224.0)
+        cr = (v_val - 128.0) * (255.0 / 224.0)
+        r_rec = np.clip(y_c + 1.5748 * cr, 0.0, 255.0)
+        g_rec = np.clip(y_c - 0.187324 * cb - 0.468124 * cr, 0.0, 255.0)
+        b_rec = np.clip(y_c + 1.8556 * cb, 0.0, 255.0)
+        assert abs(r_rec - rgb_expected[0]) <= 2.5
+        assert abs(g_rec - rgb_expected[1]) <= 2.5
+        assert abs(b_rec - rgb_expected[2]) <= 2.5
+
+
+def test_apply_scheduler_shift_and_startup_settle_gate() -> None:
+    """Scheduler shift=3.5 rebuilds scheduler + clears graphs; settle gate guards chunk 0."""
+    import numpy as np
+    from metamorph_engine.video.base import VideoFrameIn, VideoSessionConfig
+    from metamorph_engine.video.joyai import JoyAIVideoSession, _apply_scheduler_shift
+
+    class _FakeScheduler:
+        def __init__(self, *, num_train_timesteps: int = 1000, shift: float = 5.159) -> None:
+            self.config = SimpleNamespace(
+                num_train_timesteps=num_train_timesteps,
+                shift=shift,
+            )
+
+    rt = SimpleNamespace(
+        pipeline=SimpleNamespace(scheduler=_FakeScheduler(shift=5.159)),
+        graph_runners={"old-key": object()},
+    )
+    assert _apply_scheduler_shift(rt, 3.5) is True
+    assert rt.pipeline.scheduler.config.shift == pytest.approx(3.5)
+    assert rt.graph_runners == {}
+    # No-op when shift already matches
+    assert _apply_scheduler_shift(rt, 3.5) is False
+
+    # Startup settle gate drops initial N frames silently (emit=False), then accepts clean chunk 0
+    pushed: list[Any] = []
+
+    class _FakeInner:
+        def inflight_chunks(self) -> int:
+            return 0
+
+        def push_frame(self, img: Any, *, frame_meta: Any, drain_results: bool = False) -> None:
+            del drain_results
+            pushed.append((img, frame_meta))
+
+    sess: Any = object.__new__(JoyAIVideoSession)
+    sess._lock = threading.Lock()
+    sess._pipeline = SimpleNamespace(infer_lock=threading.Lock())
+    sess._session = _FakeInner()
+    sess._config = VideoSessionConfig(width=16, height=16, fps=24, settle_frames=3)
+    sess._settle_target = 3
+    sess._settle_seen = 0
+    sess._settle_t0 = None
+    sess._settled = False
+
+    frame = VideoFrameIn(
+        i420=np.zeros((24, 16), dtype=np.uint8), width=16, height=16, seq=1, pts_us=0
+    )
+    for seq in range(1, 4):
+        evt = sess.push_frame(
+            VideoFrameIn(i420=frame.i420, width=16, height=16, seq=seq, pts_us=seq * 41667)
+        )
+        assert evt is not None
+        assert evt.reason == "settling"
+        assert evt.frame_accepted is False
+        assert evt.emit is False
+    assert pushed == []
+
+    # 4th frame clears settle gate and feeds JoyAI chunk 0 cleanly
+    evt_ok = sess.push_frame(
+        VideoFrameIn(i420=frame.i420, width=16, height=16, seq=4, pts_us=4 * 41667)
+    )
+    assert evt_ok is None
+    assert len(pushed) == 1
+    assert pushed[0][1]["seq"] == 4

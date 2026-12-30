@@ -94,7 +94,7 @@ Engines target ephemeral GPUs on **Vast.ai** with zero persistent volume depende
 
 Video inference (`ENGINE_ENABLE_VIDEO=true`) requires an NVIDIA **Ada / Hopper / Blackwell (`sm_89+`)** GPU with FP8 tensor cores, **≥ 32 GB VRAM**, and **CUDA 12.8+**.
 
-By default, `metamorph-engine` runs JoyAI DiT + xVAE at **480p @ 24 FPS** (`840x480` landscape or `480x840` portrait) and upscales on GPU via **SPAN 2x** (`span_x2.safetensors`) to **720p @ 24 FPS** (`1280x720` / `720x1280`) encoded at `8 Mbps` H.264. Only **B200** with `flash-attn-4` can run native `1248x720` DiT+xVAE at ≥ 24 FPS (up to 30 FPS).
+By default, `metamorph-engine` runs JoyAI DiT + xVAE at **480p @ 24 FPS** (`840x480` landscape or `480x840` portrait, `shift=3.5`) and upscales on GPU via **2xLiveActionV1 SPAN** (`span_x2.safetensors`, with motion-gated chunk-seam smoothing and temporal detail stabilization) to **720p @ 24 FPS** (`1280x720` / `720x1280`) encoded in BT.709 H.264 (High/CABAC when negotiated) at `6 Mbps`. Only **B200** with `flash-attn-4` can run native `1248x720` DiT+xVAE at ≥ 24 FPS (up to 30 FPS).
 
 `JoyAIVideoPipeline.warmup()` (`_configure_gpu_joyomni_env()` in [`joyai.py`](../apps/engine-py/src/metamorph_engine/video/joyai.py)) auto-detects the GPU at startup and applies `JOYOMNI_*` defaults via `os.environ.setdefault`, so explicit environment variables always take precedence.
 
@@ -119,7 +119,7 @@ By default, `metamorph-engine` runs JoyAI DiT + xVAE at **480p @ 24 FPS** (`840x
 - **Video pipeline defaults** (`EngineSettings` in [`config.py`](../apps/engine-py/src/metamorph_engine/config.py)):
   - Landscape: `ENGINE_VIDEO_WIDTH=840`, `ENGINE_VIDEO_HEIGHT=480`, `ENGINE_VIDEO_OUTPUT_WIDTH=1280`, `ENGINE_VIDEO_OUTPUT_HEIGHT=720`
   - Portrait (`9:16`): `ENGINE_VIDEO_WIDTH=480`, `ENGINE_VIDEO_HEIGHT=840`, `ENGINE_VIDEO_OUTPUT_WIDTH=720`, `ENGINE_VIDEO_OUTPUT_HEIGHT=1280`
-  - Common: `ENGINE_VIDEO_FPS=24`, `ENGINE_VIDEO_UPSCALE=true`, `ENGINE_VIDEO_OUTPUT_BITRATE=3000000`, `ENGINE_VIDEO_USE_NVENC=true`
+  - Common: `ENGINE_VIDEO_FPS=24`, `ENGINE_VIDEO_SCHEDULER_SHIFT=3.5`, `ENGINE_VIDEO_SETTLE_FRAMES=12`, `ENGINE_VIDEO_UPSCALE=true`, `ENGINE_VIDEO_UPSCALER_TEMPORAL_STABILIZE=true`, `ENGINE_VIDEO_UPSCALER_SEAM_SMOOTH=true`, `ENGINE_VIDEO_OUTPUT_BITRATE=6000000`, `ENGINE_WEBRTC_MIN_VIDEO_BITRATE=1500000`, `ENGINE_VIDEO_USE_NVENC=true`
 - **Compile cache**: Keep `ENGINE_VIDEO_COMPILE_MODE=auto` and let `apps/api` inject per-GPU S3 presigned GET/PUT URLs (`ENGINE_VIDEO_COMPILE_CACHE_URL` / `ENGINE_VIDEO_COMPILE_CACHE_UPLOAD_URL`). Never share a `torch.compile` / Triton cache across different GPU architectures or models.
 - **Hardware H.264 encode/decode**: `ENGINE_VIDEO_USE_NVENC=true` probes GStreamer `nvh264enc` / `nvh264dec` (`libgstnvcodec.so`) on GeForce/Workstation/Ada GPUs and automatically falls back to `x264enc` (`tune=zerolatency`) / `avdec_h264` on datacenter GPUs without NVENC (B200, H100, H200) or CPU hosts.
 

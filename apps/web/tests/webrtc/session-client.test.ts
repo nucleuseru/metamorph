@@ -799,20 +799,20 @@ describe("RealtimeSessionClient (native WebRTC + DataChannel)", () => {
     assert.equal(videoEl3.srcObject, null);
   });
 
-  test("applies low-latency capture constraints, motion contentHint, 10ms Opus SDP, jitterBufferTarget, and jitterBufferDelay stats", async () => {
+  test("applies crisp 720p24 uplink capture, maintain-resolution without motion hint, 10ms Opus SDP, jitterBufferTarget, and jitterBufferDelay stats", async () => {
     const { buildCameraConstraints, preferLowLatencyOpusInSdp } =
       await import("../../src/lib/media/session-engine-client.ts");
 
-    // 1) Camera constraints helper: landscape 840x480@24, portrait 480x840@24, custom device
+    // 1) Camera constraints helper: landscape 1280x720@24, portrait 720x1280@24, custom device
     const land = buildCameraConstraints({ orientation: "landscape", facingMode: "user" });
-    assert.deepEqual(land.width, { ideal: 840 });
-    assert.deepEqual(land.height, { ideal: 480 });
+    assert.deepEqual(land.width, { ideal: 1280 });
+    assert.deepEqual(land.height, { ideal: 720 });
     assert.deepEqual(land.frameRate, { ideal: 24, max: 24 });
     assert.deepEqual(land.facingMode, { ideal: "user" });
 
     const port = buildCameraConstraints({ orientation: "portrait", deviceId: "cam-9" });
-    assert.deepEqual(port.width, { ideal: 480 });
-    assert.deepEqual(port.height, { ideal: 840 });
+    assert.deepEqual(port.width, { ideal: 720 });
+    assert.deepEqual(port.height, { ideal: 1280 });
     assert.deepEqual(port.deviceId, { exact: "cam-9" });
 
     // 2) Opus 10ms SDP munging preserves existing params and removes stale ptime
@@ -934,11 +934,12 @@ describe("RealtimeSessionClient (native WebRTC + DataChannel)", () => {
     assert.ok(sentOffers[0]!.includes("a=ptime:10"));
     assert.ok(sentOffers[0]!.includes("minptime=10"));
 
-    // Camera capture used 840x480@24 and set contentHint = "motion" & maxFramerate = 24
+    // Camera capture upgrades 840x480 session floor to 1280x720@24, avoids motion contentHint,
+    // raises uplink maxBitrate to 4 Mbps, and sets degradationPreference = "maintain-resolution"
     const videoCapture = capturedConstraints.find((c) => Boolean(c.video))
       ?.video as MediaTrackConstraints;
-    assert.deepEqual(videoCapture.width, { ideal: 840 });
-    assert.deepEqual(videoCapture.height, { ideal: 480 });
+    assert.deepEqual(videoCapture.width, { ideal: 1280 });
+    assert.deepEqual(videoCapture.height, { ideal: 720 });
     assert.deepEqual(videoCapture.frameRate, { ideal: 24, max: 24 });
     const audioCapture = capturedConstraints.find((c) => Boolean(c.audio))
       ?.audio as MediaTrackConstraints;
@@ -946,9 +947,14 @@ describe("RealtimeSessionClient (native WebRTC + DataChannel)", () => {
     assert.equal(audioCapture.noiseSuppression, false);
     assert.equal(audioCapture.autoGainControl, false);
     const videoTrack = createdTracks.find((t) => t.kind === "video");
-    assert.equal(videoTrack?.contentHint, "motion");
+    assert.notEqual(videoTrack?.contentHint, "motion");
     const videoSender = pc.senders.find((s) => s.track?.kind === "video");
     assert.equal(videoSender?.params.encodings[0]?.maxFramerate, 24);
+    assert.equal(videoSender?.params.encodings[0]?.maxBitrate, 4_000_000);
+    assert.equal(
+      (videoSender?.params as RTCRtpSendParameters | undefined)?.degradationPreference,
+      "maintain-resolution",
+    );
 
     // Remote tracks configure RTCRtpReceiver.jitterBufferTarget (20ms audio, 30ms video)
     const audioReceiver = { jitterBufferTarget: null as number | null };
