@@ -49,6 +49,7 @@ import {
   STUDIO_MODES,
   STYLE_SUGGESTIONS,
   characterSupportsMode,
+  findMatchingPreset,
   isCharacterCompatibleWithMode,
   type StudioMode,
 } from "@/lib/creator-copy";
@@ -886,7 +887,8 @@ export function MobileStudioView({
               className="mobile-preset-track no-scrollbar flex gap-1.5 overflow-x-auto"
             >
               {STYLE_SUGGESTIONS.map((suggestion) => {
-                const isSelectedChip = config.prompt.trim() === suggestion.value;
+                const matchedPreset = findMatchingPreset(config.prompt, selectedCharacter?.prompt);
+                const isSelectedChip = matchedPreset?.label === suggestion.label;
                 return (
                   <button
                     key={suggestion.label}

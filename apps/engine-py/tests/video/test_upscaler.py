@@ -76,8 +76,15 @@ class _FakeTensor:
     def float(self) -> _FakeTensor:
         return _FakeTensor(self._arr, dtype="float32", device=self.device)
 
-    def mean(self) -> _FakeTensor:
-        return _FakeTensor(float(self._arr.mean()), dtype=self.dtype, device=self.device)
+    def mean(self, dim: int | None = None, keepdim: bool = False) -> _FakeTensor:
+        if dim is None:
+            return _FakeTensor(float(self._arr.mean()), dtype=self.dtype, device=self.device)
+        return _FakeTensor(
+            self._arr.mean(axis=dim, keepdims=keepdim), dtype=self.dtype, device=self.device
+        )
+
+    def abs(self) -> _FakeTensor:
+        return _FakeTensor(np.abs(self._arr), dtype=self.dtype, device=self.device)
 
     def item(self) -> builtins.float | bool:
         return bool(self._arr.item()) if self._arr.dtype == np.bool_ else float(self._arr.item())
@@ -279,10 +286,28 @@ def _make_fake_torch(*, cuda_available: bool = True, bf16_supported: bool = True
         def __exit__(self, *args: object) -> None:
             no_grad_state["active"] = False
 
-    def _pad(tensor: _FakeTensor, pad: list[int]) -> _FakeTensor:
+    def _pad(
+        tensor: _FakeTensor, pad: list[int] | tuple[int, ...], mode: str = "constant"
+    ) -> _FakeTensor:
         left, right, top, bottom = pad
-        arr = np.pad(tensor._arr, ((0, 0), (0, 0), (top, bottom), (left, right)), mode="constant")
+        np_mode = "edge" if mode == "replicate" else "constant"
+        arr = np.pad(tensor._arr, ((0, 0), (0, 0), (top, bottom), (left, right)), mode=np_mode)
         return _FakeTensor(arr, dtype=tensor.dtype, device=tensor.device)
+
+    def _avg_pool2d(
+        tensor: _FakeTensor, kernel_size: int, stride: int | None = None
+    ) -> _FakeTensor:
+        s = kernel_size if stride is None else stride
+        arr = tensor._arr
+        b, c, h, w = arr.shape
+        out_h = (h - kernel_size) // s + 1
+        out_w = (w - kernel_size) // s + 1
+        out = np.zeros((b, c, out_h, out_w), dtype=np.float32)
+        for dy in range(kernel_size):
+            for dx in range(kernel_size):
+                out += arr[:, :, dy : dy + out_h * s : s, dx : dx + out_w * s : s]
+        out /= float(kernel_size * kernel_size)
+        return _FakeTensor(out, dtype=tensor.dtype, device=tensor.device)
 
     def _interpolate(
         tensor: _FakeTensor,
@@ -314,7 +339,9 @@ def _make_fake_torch(*, cuda_available: bool = True, bf16_supported: bool = True
         PixelShuffle=_FakePixelShuffle,
         SiLU=_FakeSiLU,
         Sequential=_FakeSequential,
-        functional=types.SimpleNamespace(pad=_pad, interpolate=_interpolate),
+        functional=types.SimpleNamespace(
+            pad=_pad, interpolate=_interpolate, avg_pool2d=_avg_pool2d
+        ),
     )
     return types.SimpleNamespace(
         nn=fake_nn,
@@ -623,3 +650,84 @@ def test_span_upscaler_rejects_emulated_bf16_and_uses_nhwc_channels_last(
     out = upscaler.upscale(x_in)
     assert out.shape == (1, 3, 720, 1280)
     assert ("tensor", "CHANNELS_LAST_SENTINEL") in seen_memory_formats
+
+
+def test_temporal_seam_smoother_and_detail_stabilizer_motion_gating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Seam smoother dampens static chunk boundaries, passes motion cleanly, and resets."""
+    from metamorph_engine.video.upscaler import _PreSrChunkSeamSmoother, _TemporalDetailStabilizer
+
+    torch_mod = _make_fake_torch(cuda_available=True, bf16_supported=True)
+
+    # 1) PreSrChunkSeamSmoother: stronger smoothing on chunk seam vs interior, zero ghosting
+    smoother = _PreSrChunkSeamSmoother(
+        torch_mod, seam_alpha=0.65, inner_alpha=0.85, motion_thresh=0.04
+    )
+    f0 = _FakeTensor(np.full((1, 3, 8, 8), 0.50), dtype="float16", device="cuda")
+    out0 = smoother.process(f0, is_chunk_start=True)
+    assert float(out0.mean().item()) == pytest.approx(0.50, abs=1e-5)
+
+    # Tiny static jitter (+0.004 < motion_thresh 0.04) on a chunk seam -> blends heavily toward prev
+    f_seam_static = _FakeTensor(np.full((1, 3, 8, 8), 0.504), dtype="float16", device="cuda")
+    out_seam = smoother.process(f_seam_static, is_chunk_start=True)
+    seam_val = float(out_seam.mean().item())
+    assert 0.5015 < seam_val < 0.5032  # dampened from +0.004 jump
+
+    # Large motion (+0.20 >> motion_thresh 0.04) -> alpha saturates to 1.0 (zero ghosting)
+    f_motion = _FakeTensor(np.full((1, 3, 8, 8), 0.70), dtype="float16", device="cuda")
+    out_motion = smoother.process(f_motion, is_chunk_start=True)
+    assert float(out_motion.mean().item()) == pytest.approx(0.70, abs=1e-5)
+
+    # Reset clears state so next frame passes through unaltered
+    smoother.reset()
+    f_after_reset = _FakeTensor(np.full((1, 3, 8, 8), 0.20), dtype="float16", device="cuda")
+    assert float(
+        smoother.process(f_after_reset, is_chunk_start=True).mean().item()
+    ) == pytest.approx(0.20, abs=1e-5)
+
+    # 2) TemporalDetailStabilizer: dampens static SR detail flicker and passes moving detail through
+    stab = _TemporalDetailStabilizer(
+        torch_mod, detail_strength=0.80, static_alpha=0.35, motion_thresh=0.045
+    )
+    base_static = _FakeTensor(np.full((1, 3, 16, 16), 0.50), dtype="float16", device="cuda")
+    sr_a = _FakeTensor(
+        np.full((1, 3, 16, 16), 0.55), dtype="float16", device="cuda"
+    )  # detail=+0.05
+    sr_b = _FakeTensor(
+        np.full((1, 3, 16, 16), 0.45), dtype="float16", device="cuda"
+    )  # detail=-0.05
+    y0 = stab.process(sr_a, base_static)
+    assert float(y0.mean().item()) == pytest.approx(0.50 + 0.80 * 0.05, abs=1e-4)
+    # Static flip to -0.05 detail is damped: 0.65 * 0.05 + 0.35 * (-0.05) = +0.015
+    y1 = stab.process(sr_b, base_static)
+    assert float(y1.mean().item()) == pytest.approx(0.50 + 0.80 * 0.015, abs=1e-4)
+
+    # Large base motion (+0.25) -> alpha=1.0, full new detail (-0.05) immediately
+    base_moved = _FakeTensor(np.full((1, 3, 16, 16), 0.75), dtype="float16", device="cuda")
+    sr_moved = _FakeTensor(np.full((1, 3, 16, 16), 0.70), dtype="float16", device="cuda")
+    y2 = stab.process(sr_moved, base_moved)
+    assert float(y2.mean().item()) == pytest.approx(0.75 + 0.80 * (-0.05), abs=1e-4)
+
+    # 3) End-to-end SpanVideoUpscaler with both temporal_stabilize=True and seam_smooth=True
+    ckpt = tmp_path / "span_liveaction.safetensors"
+    ckpt.write_bytes(b"fake")
+    sd = _make_identity_span_state_dict(feature_channels=4, upscale=2)
+    _install_fake_modules(monkeypatch, torch_mod, sd)
+    upscaler = SpanVideoUpscaler(
+        model_path=ckpt,
+        target_width=32,
+        target_height=16,
+        device="cuda",
+        temporal_stabilize=True,
+        seam_smooth=True,
+    )
+    frame_in = _FakeTensor(np.full((1, 3, 8, 16), 0.40), dtype="float16", device="cuda")
+    out_up = upscaler.upscale(frame_in, is_chunk_start=True)
+    assert out_up.shape == (1, 3, 16, 32)
+    assert float(out_up.mean().item()) == pytest.approx(0.40, abs=1e-4)
+    upscaler.reset_temporal_state()
+    assert upscaler._seam_smoother is not None and upscaler._seam_smoother._prev is None
+    assert (
+        upscaler._detail_stabilizer is not None and upscaler._detail_stabilizer._prev_detail is None
+    )

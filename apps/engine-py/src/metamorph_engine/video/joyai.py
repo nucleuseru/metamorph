@@ -43,6 +43,40 @@ VIDEO_SKIP_REF_IMAGE_COMPILE = True
 VIDEO_SPLIT_VAE_INSTANCES = True
 VIDEO_SESSION_CLOSE_TIMEOUT_S = 5.0
 VIDEO_MAX_INFLIGHT_CHUNKS = 2
+VIDEO_SETTLE_MAX_WAIT_S = 1.0
+
+
+def _apply_scheduler_shift(runtime: Any, shift: float) -> bool:
+    """Configure FlowMatchDiscreteScheduler `shift` before CUDA graph capture."""
+    pipeline = getattr(runtime, "pipeline", None)
+    if pipeline is None:
+        return False
+    scheduler = getattr(pipeline, "scheduler", None)
+    if scheduler is None:
+        return False
+
+    cfg = getattr(scheduler, "config", None)
+    cur_shift = getattr(cfg, "shift", None) if cfg is not None else None
+    if isinstance(cur_shift, int | float) and abs(float(cur_shift) - float(shift)) <= 1e-6:
+        return False
+
+    num_train_timesteps = (
+        int(getattr(cfg, "num_train_timesteps", 1000)) if cfg is not None else 1000
+    )
+    sched_cls = type(scheduler)
+    try:
+        new_scheduler = sched_cls(num_train_timesteps=num_train_timesteps, shift=float(shift))
+    except Exception:
+        sched_mod = importlib.import_module("xvideo.models.scheduler")
+        new_scheduler = sched_mod.FlowMatchDiscreteScheduler(
+            num_train_timesteps=num_train_timesteps, shift=float(shift)
+        )
+    pipeline.scheduler = new_scheduler
+    runners = getattr(runtime, "graph_runners", None)
+    if isinstance(runners, dict) and runners:
+        runners.clear()
+    logger.info("Configured JoyAI FlowMatch scheduler shift=%.3f", float(shift))
+    return True
 
 
 @contextlib.contextmanager
@@ -54,6 +88,7 @@ def _patch_joyai_compile_and_warmup(
     warmup_width: int,
     warmup_both_orientations: bool,
     skip_ref_image_compile: bool,
+    scheduler_shift: float | None = None,
     initial_prompt: str | None = None,
     initial_ref_image: Image.Image | None = None,
 ) -> Generator[None]:
@@ -269,6 +304,8 @@ def _patch_joyai_compile_and_warmup(
             width: int = 1248,
             **kwargs: Any,
         ) -> None:
+            if scheduler_shift is not None:
+                _apply_scheduler_shift(self_rt, scheduler_shift)
             if skip_transposed and (height, width) == (warmup_width, warmup_height):
                 logger.info(
                     "Skipping transposed full-pipeline warmup (%sx%s) to preserve CUDA graph",
@@ -342,6 +379,10 @@ class JoyAIVideoSession(VideoSession):
         self._ref_image = _as_rgb_pil(ref_image)
         self._lock = threading.Lock()
         self._out_seq = 0
+        self._settle_target = max(0, int(config.settle_frames))
+        self._settle_seen = 0
+        self._settle_t0: float | None = None
+        self._settled = self._settle_target == 0
         self._session: Any | None = None
         self._create_streaming_session(config, self._ref_image)
 
@@ -350,6 +391,7 @@ class JoyAIVideoSession(VideoSession):
         config: VideoSessionConfig,
         ref_image: Image.Image | None,
     ) -> None:
+        self._pipeline.reset_upscaler_state()
         mods = self._pipeline.require_modules()
         runtime = mods.runtime
         streaming_mod = mods.streaming
@@ -410,6 +452,27 @@ class JoyAIVideoSession(VideoSession):
         with self._lock:
             if self._session is not session:
                 return None
+            if not self._settled:
+                now_s = time.monotonic()
+                if self._settle_t0 is None:
+                    self._settle_t0 = now_s
+                self._settle_seen += 1
+                if (
+                    self._settle_seen <= self._settle_target
+                    and (now_s - self._settle_t0) < VIDEO_SETTLE_MAX_WAIT_S
+                ):
+                    return VideoGateEvent(
+                        event_type="dropped",
+                        reason="settling",
+                        frame_accepted=False,
+                        emit=False,
+                    )
+                self._settled = True
+                logger.info(
+                    "Startup camera/WebRTC settle gate cleared after %d frames (%.0fms)",
+                    self._settle_seen - 1,
+                    (now_s - self._settle_t0) * 1000.0,
+                )
             if VIDEO_MAX_INFLIGHT_CHUNKS and session.inflight_chunks() >= VIDEO_MAX_INFLIGHT_CHUNKS:
                 return VideoGateEvent(event_type="dropped", reason="backpressure")
             with self._pipeline.infer_lock:
@@ -612,6 +675,11 @@ class JoyAIVideoPipeline(VideoPipeline):
             raise RuntimeError("JoyAI video pipeline is not loaded; call warmup() first.")
         return self._modules
 
+    def reset_upscaler_state(self) -> None:
+        """Clear stateful cross-frame upscaler buffers between sessions or hot-swaps."""
+        if self._upscaler is not None:
+            self._upscaler.reset_temporal_state()
+
     def prepare(self) -> _PreparedVideoAssets:
         """Resolve vendor path, seed compile cache, and download checkpoints without CUDA work."""
         if self._prepared is not None:
@@ -707,6 +775,8 @@ class JoyAIVideoPipeline(VideoPipeline):
                 target_width=self.settings.video_output_width,
                 target_height=self.settings.video_output_height,
                 device=self.settings.device,
+                temporal_stabilize=self.settings.video_upscaler_temporal_stabilize,
+                seam_smooth=self.settings.video_upscaler_seam_smooth,
             )
         else:
             self._upscaler = None
@@ -755,6 +825,7 @@ class JoyAIVideoPipeline(VideoPipeline):
             warmup_width=warmup_w,
             warmup_both_orientations=VIDEO_WARMUP_BOTH_ORIENTATIONS,
             skip_ref_image_compile=VIDEO_SKIP_REF_IMAGE_COMPILE,
+            scheduler_shift=self.settings.video_scheduler_shift,
             initial_prompt=initial_prompt,
             initial_ref_image=initial_ref_image,
         ):
@@ -769,6 +840,8 @@ class JoyAIVideoPipeline(VideoPipeline):
                 **extra_load_kwargs,
             )
 
+        _apply_scheduler_shift(runtime, self.settings.video_scheduler_shift)
+        self.reset_upscaler_state()
         logger.info("JoyAI runtime loaded and warmed up in %.1fs", time.monotonic() - t0)
 
         if upload_url and not prepared.cache_seeded and effective_compile_mode != "none":

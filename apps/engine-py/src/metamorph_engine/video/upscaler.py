@@ -229,8 +229,127 @@ def _cuda_native_bf16_supported(torch_mod: Any) -> bool:
         return bool(bf16_ok())
 
 
+class _PreSrChunkSeamSmoother:
+    """Motion-gated GPU temporal denoiser on raw xVAE frames (stronger on chunk seams).
+
+    Reduces JoyAI 8-frame chunk-boundary jumps without ghosting moving regions by
+    adapting blend weight from spatial luma difference.
+    """
+
+    def __init__(
+        self,
+        torch_mod: Any,
+        *,
+        seam_alpha: float = 0.65,
+        inner_alpha: float = 0.85,
+        motion_thresh: float = 0.04,
+    ) -> None:
+        self._torch = torch_mod
+        self._f = torch_mod.nn.functional
+        self.seam_alpha = float(seam_alpha)
+        self.inner_alpha = float(inner_alpha)
+        self.motion_thresh = float(motion_thresh)
+        self._prev: Any | None = None
+
+    def reset(self) -> None:
+        self._prev = None
+
+    def process(self, raw_chunk: Any, *, is_chunk_start: bool = False) -> Any:
+        t_frames = int(raw_chunk.shape[0])
+        if t_frames == 0:
+            return raw_chunk
+        out_frames: list[Any] = []
+        for idx in range(t_frames):
+            cur = raw_chunk[idx : idx + 1].float()
+            if self._prev is None or tuple(self._prev.shape) != tuple(cur.shape):
+                out = cur
+            else:
+                base_alpha = self.seam_alpha if (is_chunk_start and idx == 0) else self.inner_alpha
+                diff = (cur - self._prev).abs().mean(dim=1, keepdim=True)
+                diff = self._f.avg_pool2d(
+                    self._f.pad(diff, (1, 1, 1, 1), mode="replicate"), 3, stride=1
+                )
+                motion = (diff / self.motion_thresh).clamp_(0.0, 1.0)
+                alpha = base_alpha + (1.0 - base_alpha) * motion
+                out = self._prev * (1.0 - alpha) + cur * alpha
+            self._prev = out
+            out_frames.append(out)
+        merged = out_frames[0] if len(out_frames) == 1 else self._torch.cat(out_frames, dim=0)
+        return merged.clamp_(0.0, 1.0).to(dtype=raw_chunk.dtype)
+
+
+class _TemporalDetailStabilizer:
+    """Motion-adaptive GPU temporal EMA on the 2x SR high-frequency residual.
+
+    Stabilizes per-frame neural SR texture on static backgrounds/skin while letting
+    moving edges (hands, lips, eyes) pass through at full responsiveness (zero ghosting).
+    """
+
+    def __init__(
+        self,
+        torch_mod: Any,
+        *,
+        detail_strength: float = 0.80,
+        static_alpha: float = 0.35,
+        motion_thresh: float = 0.045,
+        max_overshoot: float = 0.16,
+    ) -> None:
+        self._torch = torch_mod
+        self._f = torch_mod.nn.functional
+        self.detail_strength = float(detail_strength)
+        self.static_alpha = float(static_alpha)
+        self.motion_thresh = float(motion_thresh)
+        self.max_overshoot = float(max_overshoot)
+        self._prev_base_small: Any | None = None
+        self._prev_detail: Any | None = None
+
+    def reset(self) -> None:
+        self._prev_base_small = None
+        self._prev_detail = None
+
+    def process(self, sr_chunk: Any, base_chunk: Any) -> Any:
+        t_frames, _, h, w = sr_chunk.shape
+        if t_frames == 0:
+            return sr_chunk
+        out_frames: list[Any] = []
+        for idx in range(t_frames):
+            sr = sr_chunk[idx : idx + 1].float()
+            base = base_chunk[idx : idx + 1].float()
+            detail = (sr - base).clamp_(-self.max_overshoot, self.max_overshoot)
+
+            # Fast 1/4-res BT.709 luma motion detector
+            base_y = 0.2126 * base[:, 0:1] + 0.7152 * base[:, 1:2] + 0.0722 * base[:, 2:3]
+            small_y = self._f.avg_pool2d(base_y, kernel_size=4, stride=4)
+
+            if (
+                self._prev_base_small is None
+                or self._prev_detail is None
+                or tuple(self._prev_detail.shape) != tuple(detail.shape)
+                or tuple(self._prev_base_small.shape) != tuple(small_y.shape)
+            ):
+                smooth_detail = detail
+            else:
+                diff = (small_y - self._prev_base_small).abs()
+                diff = self._f.avg_pool2d(
+                    self._f.pad(diff, (1, 1, 1, 1), mode="replicate"), 3, stride=1
+                )
+                motion = (diff / self.motion_thresh).clamp_(0.0, 1.0)
+                motion_full = self._f.interpolate(
+                    motion, size=(h, w), mode="bilinear", align_corners=False
+                )
+                alpha = self.static_alpha + (1.0 - self.static_alpha) * motion_full
+                smooth_detail = self._prev_detail * (1.0 - alpha) + detail * alpha
+
+            self._prev_base_small = small_y
+            self._prev_detail = smooth_detail
+            out = (base + self.detail_strength * smooth_detail).clamp_(0.0, 1.0)
+            out_frames.append(out)
+        merged = out_frames[0] if len(out_frames) == 1 else self._torch.cat(out_frames, dim=0)
+        return merged.to(dtype=sr_chunk.dtype)
+
+
 class SpanVideoUpscaler:
-    """Fast FP16/BF16 NHWC GPU 2x SPAN upscaler with center-crop + area downscale."""
+    """Fast FP16/BF16 NHWC GPU 2x SPAN upscaler with optional temporal stabilization."""
 
     def __init__(
         self,
@@ -239,10 +358,14 @@ class SpanVideoUpscaler:
         target_width: int,
         target_height: int,
         device: str = "cuda",
+        temporal_stabilize: bool = False,
+        seam_smooth: bool = False,
     ) -> None:
         self.model_path = Path(model_path)
         self.target_width = int(target_width)
         self.target_height = int(target_height)
+        self._temporal_stabilize = bool(temporal_stabilize)
+        self._seam_smooth = bool(seam_smooth)
         self._use_channels_last = False
         try:
             self._torch: Any = importlib.import_module("torch")
@@ -252,6 +375,8 @@ class SpanVideoUpscaler:
             self._device: Any = None
             self._dtype: Any = None
             self._model: Any | None = None
+            self._seam_smoother: _PreSrChunkSeamSmoother | None = None
+            self._detail_stabilizer: _TemporalDetailStabilizer | None = None
             return
         self._f = self._torch.nn.functional
         self._device = self._torch.device(device)
@@ -264,6 +389,17 @@ class SpanVideoUpscaler:
         else:
             self._dtype = self._torch.float32
         self._model = self._load_model()
+        self._seam_smoother = _PreSrChunkSeamSmoother(self._torch) if self._seam_smooth else None
+        self._detail_stabilizer = (
+            _TemporalDetailStabilizer(self._torch) if self._temporal_stabilize else None
+        )
+
+    def reset_temporal_state(self) -> None:
+        """Clear cross-frame temporal buffers when starting or hot-swapping a video session."""
+        if self._seam_smoother is not None:
+            self._seam_smoother.reset()
+        if self._detail_stabilizer is not None:
+            self._detail_stabilizer.reset()
 
     @property
     def dtype(self) -> Any:
@@ -401,7 +537,25 @@ class SpanVideoUpscaler:
         )
         return model
 
-    def upscale(self, rgb_01: Any) -> Any:
+    def _bicubic_target(self, rgb_01: Any, target_w: int, target_h: int) -> Any:
+        _, _, src_h, src_w = rgb_01.shape
+        top, left, crop_h, crop_w = compute_aspect_crop_box(src_w, src_h, target_w, target_h)
+        cropped = (
+            rgb_01[:, :, top : top + crop_h, left : left + crop_w]
+            if (top != 0 or left != 0 or crop_h != src_h or crop_w != src_w)
+            else rgb_01
+        )
+        if crop_h == target_h and crop_w == target_w:
+            return cropped
+        return self._f.interpolate(
+            cropped.float(),
+            size=(target_h, target_w),
+            mode="bicubic",
+            align_corners=False,
+            antialias=True,
+        ).clamp_(0.0, 1.0)
+
+    def upscale(self, rgb_01: Any, *, is_chunk_start: bool = False) -> Any:
         """Upscale `(T, 3, H, W)` float tensor in `[0, 1]` to `(T, 3, target_h, target_w)`."""
         _, _, src_h, src_w = rgb_01.shape
         if src_h > src_w:
@@ -415,7 +569,13 @@ class SpanVideoUpscaler:
             return rgb_01
 
         with self._torch.no_grad():
-            x = rgb_01
+            x_in = rgb_01
+            if x_in.device != self._device:
+                x_in = x_in.to(device=self._device)
+            if self._seam_smoother is not None:
+                x_in = self._seam_smoother.process(x_in, is_chunk_start=is_chunk_start)
+
+            x = x_in
             channels_last = (
                 getattr(self._torch, "channels_last", None) if self._use_channels_last else None
             )
@@ -451,6 +611,10 @@ class SpanVideoUpscaler:
                     align_corners=False,
                     antialias=True,
                 ).clamp_(0.0, 1.0)
+
+            if self._model is not None and self._detail_stabilizer is not None:
+                base = self._bicubic_target(x_in, target_w, target_h)
+                out = self._detail_stabilizer.process(out, base)
 
             if out.dtype != rgb_01.dtype:
                 out = out.to(dtype=rgb_01.dtype)

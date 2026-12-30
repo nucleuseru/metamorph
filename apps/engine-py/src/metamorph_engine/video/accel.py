@@ -1118,7 +1118,18 @@ def _patch_streaming_session(
         runner.set_positions(chunk_idx)
         return runner
 
-    def _pack_h264_decoded(self: Any, decoded_pixels: Any) -> list[Any]:
+    def _is_stop_requested(self: Any) -> bool:
+        stop_ev = getattr(self, "_stop_event", None)
+        if stop_ev is not None and callable(getattr(stop_ev, "is_set", None)) and stop_ev.is_set():
+            return True
+        return bool(getattr(self, "_stop_requested", False))
+
+    def _pack_h264_decoded(
+        self: Any,
+        decoded_pixels: Any,
+        *,
+        is_chunk_start: bool = False,
+    ) -> list[Any]:
         post_device = self.postprocess_device
         dev_type = getattr(torch_mod.device(post_device), "type", "cpu")
         x = decoded_pixels.to(device=post_device)
@@ -1138,13 +1149,18 @@ def _patch_streaming_session(
 
         rgb_01 = x[0].mul(0.5).add_(0.5).clamp_(0.0, 1.0).permute(1, 0, 2, 3)
         if upscaler is not None:
-            rgb_01 = upscaler.upscale(rgb_01)
+            try:
+                rgb_01 = upscaler.upscale(rgb_01, is_chunk_start=is_chunk_start)
+            except TypeError:
+                rgb_01 = upscaler.upscale(rgb_01)
         rgb_f = rgb_01.mul_(255.0).clamp_(0.0, 255.0)
         t_frames, _, height, width = rgb_f.shape
         rgb_calc = rgb_f if dev_type == "cuda" else rgb_f.float()
         r, g, b = rgb_calc[:, 0], rgb_calc[:, 1], rgb_calc[:, 2]
+        # ITU-R BT.709 limited-range (Studio Swing: Y in [16, 235], Cb/Cr in [16, 240])
+        # matching ingress `_yuv_chunk_to_rgb` and GStreamer `colorimetry=bt709`.
         y_plane = (
-            (0.256788 * r + 0.504129 * g + 0.097906 * b + 16.0)
+            (0.182586 * r + 0.614231 * g + 0.062007 * b + 16.0)
             .round()
             .clamp(16, 235)
             .to(torch_mod.uint8)
@@ -1158,13 +1174,13 @@ def _patch_streaming_session(
             rgb_half = f_mod.avg_pool2d(rgb_calc.float(), kernel_size=2, stride=2)
         r2, g2, b2 = rgb_half[:, 0], rgb_half[:, 1], rgb_half[:, 2]
         u_plane = (
-            (-0.148223 * r2 - 0.290993 * g2 + 0.439216 * b2 + 128.0)
+            (-0.100644 * r2 - 0.338572 * g2 + 0.439216 * b2 + 128.0)
             .round()
             .clamp(16, 240)
             .to(torch_mod.uint8)
         )
         v_plane = (
-            (0.439216 * r2 - 0.367788 * g2 - 0.071427 * b2 + 128.0)
+            (0.439216 * r2 - 0.398942 * g2 - 0.040274 * b2 + 128.0)
             .round()
             .clamp(16, 240)
             .to(torch_mod.uint8)
@@ -1211,7 +1227,7 @@ def _patch_streaming_session(
         )
         with no_grad_ctx:
             if not self.runtime.lossless_output and self.settings.output_codec == "h264":
-                return _pack_h264_decoded(self, decoded_pixels)
+                return _pack_h264_decoded(self, decoded_pixels, is_chunk_start=True)
 
             post_device = self.postprocess_device
             dev_type = getattr(torch_mod.device(post_device), "type", "cpu")
@@ -1418,7 +1434,7 @@ def _patch_streaming_session(
 
                     if pending_commit is not None:
                         # Yield GPU SMs to VAE decode + frame-0 SPAN when no next chunk is waiting
-                        if self._dit_queue.empty() and not getattr(self, "_stop_requested", False):
+                        if self._dit_queue.empty() and not _is_stop_requested(self):
                             critical_ev.wait(timeout=0.08)
                         with dit_stream_ctx:
                             pending_commit()
@@ -1500,7 +1516,7 @@ def _patch_streaming_session(
             self._record_queue_wait(decoded.job.profile, "q_wait_pseudo_s", q_started)
             try:
                 critical_ev = _get_critical_event(self, decoded.job)
-                if self._pseudo_queue.empty() and not getattr(self, "_stop_requested", False):
+                if self._pseudo_queue.empty() and not _is_stop_requested(self):
                     critical_ev.wait(timeout=0.06)
                 self._set_debug_state("pseudo-encode", "pseudo_encode", decoded.job.chunk_idx)
                 ps_stream_ctx = (
@@ -1565,7 +1581,9 @@ def _patch_streaming_session(
                                 decoded.ready_event, decoded.decoded_pixels
                             )
                             packed_one = _pack_h264_decoded(
-                                self, decoded.decoded_pixels[:, :, : max(1, valid_n)]
+                                self,
+                                decoded.decoded_pixels[:, :, : max(1, valid_n)],
+                                is_chunk_start=True,
                             )
                         _release_critical_event(self, decoded.job)
                         self._finish_chunk_profile(decoded.job.profile, decoded.job.total_started)
@@ -1594,7 +1612,9 @@ def _patch_streaming_session(
                                 decoded.ready_event, decoded.decoded_pixels
                             )
                             first_packed = _pack_h264_decoded(
-                                self, decoded.decoded_pixels[:, :, 0:1]
+                                self,
+                                decoded.decoded_pixels[:, :, 0:1],
+                                is_chunk_start=True,
                             )
                         partial_res = stream_mod.StreamingChunkResult(
                             jpegs=first_packed,
@@ -1610,7 +1630,9 @@ def _patch_streaming_session(
 
                         with pp_stream_ctx, no_grad_ctx:
                             rest_packed = _pack_h264_decoded(
-                                self, decoded.decoded_pixels[:, :, 1:valid_n]
+                                self,
+                                decoded.decoded_pixels[:, :, 1:valid_n],
+                                is_chunk_start=False,
                             )
                         self._finish_chunk_profile(decoded.job.profile, decoded.job.total_started)
                         self._log_chunk_profile(

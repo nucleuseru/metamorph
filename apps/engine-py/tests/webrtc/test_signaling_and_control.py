@@ -45,16 +45,44 @@ def test_turn_and_stun_uri_percent_encoding() -> None:
     assert tls_uri == "turns://1799999999%3Au:x%2Fy%2Bz%3D@turn.example.com:5349?transport=tcp"
 
 
-def test_parse_offer_sdp_codecs_prefers_h264_constrained_baseline_and_preserves_order() -> None:
+def test_parse_offer_sdp_codecs_prefers_h264_high_then_main_then_constrained_baseline() -> None:
     info = parse_offer_sdp_codecs(SAMPLE_OFFER_SDP)
     assert info.has_audio is True
     assert info.has_video is True
     assert info.media_order == ("audio", "video")
     assert info.video_codec == "H264"
     assert info.video_pt == 102
+    assert info.video_h264_profile == "constrained-baseline"
     assert info.audio_pt == 111
     assert info.audio_mid == "0"
     assert info.video_mid == "1"
+
+    high_and_cb_sdp = (
+        "v=0\r\n"
+        "m=video 9 UDP/TLS/RTP/SAVPF 102 104 106\r\n"
+        "a=rtpmap:102 H264/90000\r\n"
+        "a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n"
+        "a=rtpmap:104 H264/90000\r\n"
+        "a=fmtp:104 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f\r\n"
+        "a=rtpmap:106 H264/90000\r\n"
+        "a=fmtp:106 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1f\r\n"
+    )
+    high_info = parse_offer_sdp_codecs(high_and_cb_sdp)
+    assert high_info.video_codec == "H264"
+    assert high_info.video_pt == 106
+    assert high_info.video_h264_profile == "high"
+
+    main_and_cb_sdp = (
+        "v=0\r\n"
+        "m=video 9 UDP/TLS/RTP/SAVPF 102 104\r\n"
+        "a=rtpmap:102 H264/90000\r\n"
+        "a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n"
+        "a=rtpmap:104 H264/90000\r\n"
+        "a=fmtp:104 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f\r\n"
+    )
+    main_info = parse_offer_sdp_codecs(main_and_cb_sdp)
+    assert main_info.video_pt == 104
+    assert main_info.video_h264_profile == "main"
 
     vp8_only = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 VP8/90000\r\n"
     vp8_info = parse_offer_sdp_codecs(vp8_only)
@@ -289,6 +317,12 @@ def test_low_latency_engine_settings_defaults() -> None:
     assert settings.video_width == 840
     assert settings.video_height == 480
     assert settings.video_fps == 24
+    assert settings.video_scheduler_shift == pytest.approx(3.5)
+    assert settings.video_settle_frames == 12
+    assert settings.video_upscaler_temporal_stabilize is True
+    assert settings.video_upscaler_seam_smooth is True
+    assert settings.video_output_bitrate == 6_000_000
+    assert settings.webrtc_min_video_bitrate == 1_500_000
     assert settings.voice_diffusion_steps == 15
     assert settings.voice_block_time_s == pytest.approx(0.2)
     assert settings.voice_max_prompt_length_s == pytest.approx(5.0)

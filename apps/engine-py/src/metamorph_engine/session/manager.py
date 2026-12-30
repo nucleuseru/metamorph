@@ -273,6 +273,9 @@ class EngineSessionManager:
             seed=self._settings.video_seed,
             output_quality=self._settings.video_output_quality,
             output_bitrate=self._settings.video_output_bitrate,
+            settle_frames=(
+                self._settings.video_settle_frames if self._settings.backend == "gpu" else 0
+            ),
         )
         if self._staged_video_updates:
             base = replace(base, **self._staged_video_updates)

@@ -50,7 +50,8 @@ class VideoSessionConfig:
     num_inference_steps: int = 2
     seed: int = 42
     output_quality: int = 75
-    output_bitrate: int = 8_000_000
+    output_bitrate: int = 6_000_000
+    settle_frames: int = 0
     freeze_kv_on_static: bool = True
     static_diff_thresh: float = 0.5
     max_temporal_ids: int | None = 8

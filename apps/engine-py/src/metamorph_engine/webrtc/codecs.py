@@ -79,6 +79,7 @@ class OfferMediaInfo:
     audio_pt: int
     video_mid: str | None = None
     audio_mid: str | None = None
+    video_h264_profile: str = "constrained-baseline"
 
 
 _RTPMAP_RE = re.compile(r"^a=rtpmap:(\d+)\s+([A-Za-z0-9_-]+)/(\d+)(?:/(\d+))?")
@@ -249,6 +250,7 @@ def parse_offer_sdp_codecs(sdp_text: str) -> OfferMediaInfo:
     audio_pt = 111
     video_mid: str | None = None
     audio_mid: str | None = None
+    video_h264_profile = "constrained-baseline"
 
     for media, lines in sections:
         if media not in ("video", "audio"):
@@ -285,19 +287,28 @@ def parse_offer_sdp_codecs(sdp_text: str) -> OfferMediaInfo:
             vp8_pts = [pt for pt, (enc, _) in rtpmap.items() if enc == "VP8"]
             if h264_pts:
                 video_codec = "H264"
-                # Prefer packetization-mode=1 + Constrained Baseline (42e0 / 4200)
+                # Prefer packetization-mode=1 with High (CABAC + 8x8dct, bframes=0) ->
+                # Main (CABAC) -> Constrained Baseline (CAVLC fallback).
                 chosen: int | None = None
-                for pt in h264_pts:
-                    fp = fmtp.get(pt, "")
-                    if "packetization-mode=1" in fp and (
-                        "profile-level-id=42e0" in fp or "profile-level-id=4200" in fp
-                    ):
-                        chosen = pt
+                profile_tiers: tuple[tuple[str, tuple[str, ...]], ...] = (
+                    ("high", ("profile-level-id=640c", "profile-level-id=6400")),
+                    ("main", ("profile-level-id=4d00", "profile-level-id=4d40")),
+                    ("constrained-baseline", ("profile-level-id=42e0", "profile-level-id=4200")),
+                )
+                for prof_name, prefixes in profile_tiers:
+                    for pt in h264_pts:
+                        fp = fmtp.get(pt, "")
+                        if "packetization-mode=1" in fp and any(p in fp for p in prefixes):
+                            chosen = pt
+                            video_h264_profile = prof_name
+                            break
+                    if chosen is not None:
                         break
                 if chosen is None:
                     for pt in h264_pts:
                         if "packetization-mode=1" in fmtp.get(pt, ""):
                             chosen = pt
+                            video_h264_profile = "constrained-baseline"
                             break
                 video_pt = chosen if chosen is not None else h264_pts[0]
             elif vp8_pts:
@@ -322,6 +333,7 @@ def parse_offer_sdp_codecs(sdp_text: str) -> OfferMediaInfo:
         audio_pt=audio_pt,
         video_mid=video_mid,
         audio_mid=audio_mid,
+        video_h264_profile=video_h264_profile,
     )
 
 
@@ -387,6 +399,7 @@ def create_video_encoder(
     use_nvenc: bool,
     bitrate_bps: int,
     fps: int,
+    h264_profile: str = "constrained-baseline",
 ) -> tuple[Any, str]:
     """Create a low-latency GStreamer H.264 (nvh264enc / x264enc) or VP8 encoder."""
     bitrate_kbps = max(250, bitrate_bps // 1000)
@@ -416,7 +429,8 @@ def create_video_encoder(
             )
             set_enum_property_any(enc, "rc-mode", ("cbr-ld-hq", "vbr", "cbr", 2))
             logger.info(
-                "Using GStreamer NVENC hardware encoder (nvh264enc, %d kbps, gop=%d)",
+                "Using GStreamer NVENC hardware encoder (nvh264enc, profile=%s, %d kbps, gop=%d)",
+                h264_profile,
                 bitrate_kbps,
                 gop,
             )
@@ -425,8 +439,15 @@ def create_video_encoder(
     enc = gst.ElementFactory.make("x264enc", "video-enc")
     if enc is None:
         raise RuntimeError("Neither 'nvh264enc' nor 'x264enc' is available in GStreamer plugins.")
+    use_cabac = h264_profile in ("high", "main")
     set_enum_property_any(enc, "tune", ("zerolatency", 4))
-    set_enum_property_any(enc, "speed-preset", ("ultrafast", 1))
+    # `ultrafast` disables CABAC/8x8dct; use `superfast` when High/Main profile is negotiated.
+    if use_cabac:
+        set_enum_property_any(enc, "speed-preset", ("superfast", 2))
+    else:
+        set_enum_property_any(enc, "speed-preset", ("ultrafast", 1))
+    set_if_property(enc, "cabac", use_cabac)
+    set_if_property(enc, "dct8x8", h264_profile == "high")
     set_if_property(enc, "bitrate", bitrate_kbps)
     set_if_property(enc, "key-int-max", gop)
     set_if_property(enc, "bframes", 0)
@@ -435,7 +456,8 @@ def create_video_encoder(
     set_if_property(enc, "byte-stream", True)
     set_if_property(enc, "vbv-buf-capacity", 300)
     logger.info(
-        "Using GStreamer software encoder (x264enc, %d kbps, gop=%d)",
+        "Using GStreamer software encoder (x264enc, profile=%s, %d kbps, gop=%d)",
+        h264_profile,
         bitrate_kbps,
         gop,
     )

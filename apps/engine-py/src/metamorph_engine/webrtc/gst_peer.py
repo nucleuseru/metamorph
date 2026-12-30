@@ -280,6 +280,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         height: int,
         fps: int,
         bitrate: int,
+        h264_profile: str = "constrained-baseline",
     ) -> None:
         gst = self._rt.Gst
         appsrc = gst.ElementFactory.make("appsrc", "video-egress-src")
@@ -293,7 +294,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         set_if_property(appsrc, "leaky-type", 2)  # downstream drop oldest on congestion
 
         raw_caps = gst.Caps.from_string(
-            f"video/x-raw,format=I420,width={width},height={height},framerate={fps}/1"
+            f"video/x-raw,format=I420,width={width},height={height},framerate={fps}/1,colorimetry=bt709"
         )
         appsrc.set_property("caps", raw_caps)
         self._egress_video_caps_size = (width, height)
@@ -305,6 +306,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
             use_nvenc=use_nvenc,
             bitrate_bps=bitrate,
             fps=fps,
+            h264_profile=h264_profile,
         )
         self._video_encoder = enc
         self._video_encoder_name = enc_name
@@ -333,7 +335,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
             h264_caps.set_property(
                 "caps",
                 gst.Caps.from_string(
-                    "video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au"
+                    f"video/x-h264,profile={h264_profile},stream-format=byte-stream,alignment=au"
                 ),
             )
             parser = gst.ElementFactory.make("h264parse", "video-parse")
@@ -532,7 +534,9 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
 
         capsf.set_property(
             "caps",
-            gst.Caps.from_string(f"video/x-raw,format=I420,width={w_in},height={h_in}"),
+            gst.Caps.from_string(
+                f"video/x-raw,format=I420,width={w_in},height={h_in},colorimetry=bt709"
+            ),
         )
         appsink.set_property("emit-signals", True)
         appsink.set_property("sync", False)
@@ -826,6 +830,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
                     height=video_out_size[1],
                     fps=video_fps,
                     bitrate=video_bitrate,
+                    h264_profile=offer_info.video_h264_profile,
                 )
             elif media == "audio" and self._enable_audio:
                 self._attach_audio_egress(
@@ -986,7 +991,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         gst = self._rt.Gst
         if self._egress_video_caps_size != (frame.width, frame.height):
             new_caps = gst.Caps.from_string(
-                f"video/x-raw,format=I420,width={frame.width},height={frame.height},framerate={self._video_fps}/1"
+                f"video/x-raw,format=I420,width={frame.width},height={frame.height},framerate={self._video_fps}/1,colorimetry=bt709"
             )
             self._video_appsrc.set_property("caps", new_caps)
             self._egress_video_caps_size = (frame.width, frame.height)

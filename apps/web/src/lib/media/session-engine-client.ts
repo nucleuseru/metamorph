@@ -73,9 +73,10 @@ const ICE_RESTART_DELAY_MS = 1_500;
 const ICE_RESTART_TIMEOUT_MS = 6_000;
 const MAX_ICE_RESTARTS_PER_PEER = 2;
 const NETWORK_STATS_INTERVAL_MS = 1_500;
-const DEFAULT_CAPTURE_WIDTH = 840;
-const DEFAULT_CAPTURE_HEIGHT = 480;
+const DEFAULT_CAPTURE_WIDTH = 1280;
+const DEFAULT_CAPTURE_HEIGHT = 720;
 const DEFAULT_CAPTURE_FPS = 24;
+const OUTBOUND_VIDEO_MAX_BITRATE_BPS = 4_000_000;
 const DEFAULT_OPUS_PTIME_MS = 10;
 const AUDIO_JITTER_BUFFER_TARGET_MS = 20;
 const VIDEO_JITTER_BUFFER_TARGET_MS = 30;
@@ -193,10 +194,14 @@ export function preferLowLatencyOpusInSdp(sdp: string, ptimeMs = DEFAULT_OPUS_PT
   return merged.join(lineEnding) + (hadTrailingNewline ? lineEnding : "");
 }
 
-function applyLowLatencyVideoHint(track: MediaStreamTrack): void {
+function clearMotionDegradationHint(track: MediaStreamTrack): void {
   if (track.kind !== "video") return;
   try {
-    track.contentHint = "motion";
+    // Avoid Chromium's `"motion"` hint, which aggressively downscales resolution and raises QP
+    // on talking-head faces; spatial fidelity is preserved via `degradationPreference`.
+    if (track.contentHint === "motion") {
+      track.contentHint = "";
+    }
   } catch {
     // Non-fatal: some browsers/environments expose read-only contentHint
   }
@@ -208,6 +213,15 @@ function toRtcIceServers(servers: ReadonlyArray<IceServerConfig>): RTCIceServer[
     ...(s.username != null ? { username: s.username } : {}),
     ...(s.credential != null ? { credential: s.credential } : {}),
   }));
+}
+
+function rankVideoCodec(codec: RTCRtpCodec): number {
+  if (codec.mimeType.toLowerCase() !== "video/h264") return 4;
+  const fmtp = (codec.sdpFmtpLine ?? "").toLowerCase();
+  if (fmtp.includes("profile-level-id=640c") || fmtp.includes("profile-level-id=6400")) return 0;
+  if (fmtp.includes("profile-level-id=4d00") || fmtp.includes("profile-level-id=4d40")) return 1;
+  if (fmtp.includes("profile-level-id=42e0") || fmtp.includes("profile-level-id=4200")) return 2;
+  return 3;
 }
 
 function preferH264OnTransceiver(transceiver: RTCRtpTransceiver): void {
@@ -224,24 +238,10 @@ function preferH264OnTransceiver(transceiver: RTCRtpTransceiver): void {
     const codecs = senderCaps?.codecs ?? receiverCaps?.codecs;
     if (!codecs || codecs.length === 0) return;
 
-    const h264Constrained: RTCRtpCodec[] = [];
-    const h264Other: RTCRtpCodec[] = [];
-    const rest: RTCRtpCodec[] = [];
-    for (const c of codecs) {
-      const mime = c.mimeType.toLowerCase();
-      if (mime === "video/h264") {
-        if ((c.sdpFmtpLine ?? "").toLowerCase().includes("profile-level-id=42e0")) {
-          h264Constrained.push(c);
-        } else {
-          h264Other.push(c);
-        }
-      } else {
-        rest.push(c);
-      }
-    }
-    if (h264Constrained.length > 0 || h264Other.length > 0) {
-      transceiver.setCodecPreferences([...h264Constrained, ...h264Other, ...rest]);
-    }
+    const ranked = codecs.map((codec, idx) => ({ codec, rank: rankVideoCodec(codec), idx }));
+    if (!ranked.some((item) => item.rank < 4)) return;
+    ranked.sort((a, b) => a.rank - b.rank || a.idx - b.idx);
+    transceiver.setCodecPreferences(ranked.map((item) => item.codec));
   } catch {
     // Non-fatal: browser chooses default codec order
   }
@@ -256,9 +256,10 @@ async function applyOutboundVideoConstraints(
     const params = sender.getParameters();
     const encodings = params.encodings && params.encodings.length > 0 ? params.encodings : [{}];
     const first = encodings[0] ?? {};
-    first.maxBitrate = 1_800_000;
+    first.maxBitrate = OUTBOUND_VIDEO_MAX_BITRATE_BPS;
     first.maxFramerate = Math.max(15, Math.round(targetFps));
     params.encodings = [first, ...encodings.slice(1)];
+    params.degradationPreference = "maintain-resolution";
     await sender.setParameters(params);
   } catch {
     // Some browsers disallow setParameters before negotiation completes
@@ -923,22 +924,25 @@ export class RealtimeSessionClient {
     void this.remoteVideoEl.play?.().catch(() => {});
   }
 
-  private getTargetVideoCaptureOptions(): { width?: number; height?: number; fps: number } {
+  private getTargetVideoCaptureOptions(): { width: number; height: number; fps: number } {
     const videoCfg = {
       ...this.session.initialConfig.video,
       ...this.initialOverrides.video,
     };
-    const width =
+    const cfgW =
       typeof videoCfg.width === "number" && videoCfg.width > 0 ? videoCfg.width : undefined;
-    const height =
+    const cfgH =
       typeof videoCfg.height === "number" && videoCfg.height > 0 ? videoCfg.height : undefined;
+    const isPortrait = cfgW !== undefined && cfgH !== undefined && cfgH > cfgW;
+    // Request at least standard 720p (1280x720 or 720x1280) so UVC cameras never fall back to
+    // 4:3 640x480 and double-crop/upscale into JoyAI's 480p xVAE.
+    const floorW = isPortrait ? DEFAULT_CAPTURE_HEIGHT : DEFAULT_CAPTURE_WIDTH;
+    const floorH = isPortrait ? DEFAULT_CAPTURE_WIDTH : DEFAULT_CAPTURE_HEIGHT;
+    const width = cfgW !== undefined ? Math.max(cfgW, floorW) : floorW;
+    const height = cfgH !== undefined ? Math.max(cfgH, floorH) : floorH;
     const fps =
       typeof videoCfg.fps === "number" && videoCfg.fps > 0 ? videoCfg.fps : DEFAULT_CAPTURE_FPS;
-    return {
-      ...(width !== undefined ? { width } : {}),
-      ...(height !== undefined ? { height } : {}),
-      fps,
-    };
+    return { width, height, fps };
   }
 
   private handleRemoteTrack(track: MediaStreamTrack, receiver?: RTCRtpReceiver | null): void {
@@ -1004,7 +1008,7 @@ export class RealtimeSessionClient {
         .getVideoTracks()
         .find((t) => t.readyState === "live");
       if (liveTrack) {
-        applyLowLatencyVideoHint(liveTrack);
+        clearMotionDegradationHint(liveTrack);
         return liveTrack;
       }
     }
@@ -1018,7 +1022,7 @@ export class RealtimeSessionClient {
     if (!track) {
       throw new Error("No video track available from camera.");
     }
-    applyLowLatencyVideoHint(track);
+    clearMotionDegradationHint(track);
     this.ownedVideoTrack = track;
     return track;
   }
@@ -1347,7 +1351,7 @@ export class RealtimeSessionClient {
     if (!this.videoSender || !stream) return;
     const track = stream.getVideoTracks().find((t) => t.readyState === "live");
     if (!track) return;
-    applyLowLatencyVideoHint(track);
+    clearMotionDegradationHint(track);
     track.enabled = !this.camPaused;
     if (this.ownedVideoTrack && this.ownedVideoTrack !== track) {
       this.ownedVideoTrack.stop();
@@ -1367,7 +1371,7 @@ export class RealtimeSessionClient {
     });
     const track = stream.getVideoTracks()[0];
     if (!track) return;
-    applyLowLatencyVideoHint(track);
+    clearMotionDegradationHint(track);
     track.enabled = !this.camPaused;
     if (this.ownedVideoTrack && this.ownedVideoTrack !== track) {
       this.ownedVideoTrack.stop();

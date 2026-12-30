@@ -76,12 +76,14 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
         "vocos @ git+https://github.com/langtech-bsc/vocos.git@matcha" \
         "LavaSR @ git+https://github.com/ysharma3501/LavaSR.git"
 
-# 2) Bake pruned XLSR-L12 + stripped FP16 Seed-VC DiT (FP32 HiFT) + LavaSR v2 + SPAN 2x upscaler into /models
+# 2) Bake pruned XLSR-L12 + stripped FP16 Seed-VC DiT (FP32 HiFT) + LavaSR v2 + 2xLiveActionV1 SPAN upscaler into /models
 COPY apps/engine-py/scripts/prepare_voice_models.py ./scripts/prepare_voice_models.py
 
 RUN --mount=type=cache,id=hf-cache,target=/root/.cache/huggingface \
     python /app/scripts/prepare_voice_models.py --dest /models \
-    && python -c "import os, shutil; from huggingface_hub import hf_hub_download; os.makedirs('/models', exist_ok=True); src = hf_hub_download(repo_id='Phips/2xNomosUni_span_multijpg', filename='2xNomosUni_span_multijpg.safetensors'); shutil.copyfile(src, '/models/span_x2.safetensors')"
+    && curl -fsSL "https://raw.githubusercontent.com/jcj83429/upscaling/f73a3a02874360ec6ced18f8bdd8e43b5d7bba57/2xLiveActionV1_SPAN/2xLiveActionV1_SPAN_490000.pth" -o /tmp/span_liveaction_v1.pth \
+    && python -c "import os, torch; from safetensors.torch import save_file; raw = torch.load('/tmp/span_liveaction_v1.pth', map_location='cpu', weights_only=True); sd = raw.get('params_ema', raw.get('params', raw)) if isinstance(raw, dict) else raw; tensors = {k.removeprefix('module.'): v.contiguous() for k, v in sd.items() if isinstance(v, torch.Tensor)}; os.makedirs('/models', exist_ok=True); save_file(tensors, '/models/span_x2.safetensors')" \
+    && rm -f /tmp/span_liveaction_v1.pth
 
 # 3) Build joyomni_ops (FP8 GEMM via pinned CUTLASS commit dcf215af) for Ada/Hopper/Blackwell (sm_89+)
 ARG MAX_JOBS=8

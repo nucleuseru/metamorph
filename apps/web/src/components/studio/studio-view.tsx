@@ -21,8 +21,9 @@ import { ApiError, getSession, subscribeSessionEvents, type SessionDetail } from
 import {
   DEFAULT_VIDEO_PRESET,
   STUDIO_MODES,
-  STYLE_SUGGESTIONS,
   characterSupportsMode,
+  composeVideoPrompt,
+  findMatchingPreset,
   formatFriendlyError,
   isCharacterCompatibleWithMode,
   modalitiesFromMode,
@@ -222,7 +223,7 @@ export function StudioView() {
       const supportsVideo =
         (nextMode === "video" || nextMode === "both") && characterSupportsMode(found, "video");
       const nextPrompt = supportsVideo
-        ? found.prompt?.trim() || DEFAULT_VIDEO_PRESET.value
+        ? composeVideoPrompt(DEFAULT_VIDEO_PRESET.value, found.prompt)
         : (found.prompt ?? "");
       patchConfig({
         mode: nextMode,
@@ -245,7 +246,10 @@ export function StudioView() {
       const supportsVideo =
         (curr.mode === "video" || curr.mode === "both") && characterSupportsMode(found, "video");
       const nextPrompt =
-        curr.prompt || found.prompt?.trim() || (supportsVideo ? DEFAULT_VIDEO_PRESET.value : "");
+        curr.prompt ||
+        (supportsVideo
+          ? composeVideoPrompt(DEFAULT_VIDEO_PRESET.value, found.prompt)
+          : (found.prompt ?? ""));
       patchConfig({
         personaId: found.id,
         prompt: nextPrompt,
@@ -277,13 +281,6 @@ export function StudioView() {
         const stream = await navigator.mediaDevices.getUserMedia({
           video: videoConstraint,
         });
-        for (const track of stream.getVideoTracks()) {
-          try {
-            track.contentHint = "motion";
-          } catch {
-            // Non-fatal if browser exposes read-only contentHint
-          }
-        }
         if (cancelled) {
           for (const t of stream.getTracks()) t.stop();
           return;
@@ -657,7 +654,7 @@ export function StudioView() {
       const applyLook =
         (nextMode === "video" || nextMode === "both") && characterSupportsMode(found, "video");
       const nextPrompt = applyLook
-        ? found.prompt?.trim() || DEFAULT_VIDEO_PRESET.value
+        ? composeVideoPrompt(DEFAULT_VIDEO_PRESET.value, found.prompt)
         : (found.prompt ?? "");
       patchConfig({
         mode: nextMode,
@@ -675,7 +672,7 @@ export function StudioView() {
 
     const applyLook = hasVideo && characterSupportsMode(found, "video");
     const nextPrompt = applyLook
-      ? found.prompt?.trim() || DEFAULT_VIDEO_PRESET.value
+      ? composeVideoPrompt(DEFAULT_VIDEO_PRESET.value, found.prompt)
       : (found.prompt ?? "");
 
     patchConfig({
@@ -731,9 +728,11 @@ export function StudioView() {
   }
 
   function handlePickStyleSuggestion(value: string) {
-    patchConfig({ prompt: value });
+    const activeCharacter = personas.find((p) => p.id === config.personaId);
+    const composed = composeVideoPrompt(value, activeCharacter?.prompt);
+    patchConfig({ prompt: composed });
     if (activeSession && isControllable) {
-      void handleApplyPrompt(value);
+      void handleApplyPrompt(composed);
     }
   }
 
@@ -773,7 +772,7 @@ export function StudioView() {
     captureUrlsRef.current.add(url);
     const activeCharacter = personas.find((p) => p.id === config.personaId);
     const modeLabel = STUDIO_MODES.find((m) => m.value === config.mode)?.label ?? "Look & Voice";
-    const matchedPreset = STYLE_SUGGESTIONS.find((s) => s.value === config.prompt.trim());
+    const matchedPreset = findMatchingPreset(config.prompt, activeCharacter?.prompt);
     return {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       kind,

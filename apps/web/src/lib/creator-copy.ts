@@ -1,6 +1,6 @@
 import type { Modality } from "@metamorph/shared";
 
-import { ApiError, type Persona } from "@/lib/api-client";
+import { ApiError, type Persona } from "./api-client.ts";
 
 export type StudioMode = "both" | "video" | "voice";
 
@@ -20,26 +20,58 @@ export const STYLE_SUGGESTIONS: ReadonlyArray<{
   {
     label: "Character only",
     value:
-      "Replace the person's face, hair, and visible skin tone with the subject from the reference image, keeping the original clothing and background unchanged while preserving the source motion, gestures, facial expressions, eye and mouth movement, and camera framing.",
+      "Replace the person's face, hair, and visible skin tone with the subject from the reference image, keeping the original clothing, scene lighting, and background completely unchanged while preserving the source motion, gestures, facial expressions, eye and mouth movement, and camera framing.",
   },
   {
     label: "Character + Outfit",
     value:
-      "Replace the person in the video with the subject from the reference image, matching the reference face, hair, body design, and outfit, keeping the original background unchanged while preserving the source motion, gestures, facial expressions, eye and mouth movement, and camera framing.",
+      "Replace the person in the video with the subject from the reference image, matching the reference face, hair, skin tone, body design, and full coherent outfit (top and matching lower garments), keeping the original scene lighting and background completely unchanged while preserving the source motion, gestures, facial expressions, eye and mouth movement, and camera framing.",
   },
   {
     label: "Character + Background",
     value:
-      "Replace the person's face, hair, and visible skin tone with the subject from the reference image and replace the background with the environment from the reference image, keeping the original clothing unchanged while preserving the source motion, gestures, facial expressions, eye and mouth movement, and camera framing.",
+      "Replace the person's face, hair, and visible skin tone with the subject from the reference image and replace the background with the environment and lighting from the reference image, keeping the original clothing unchanged while preserving the source motion, gestures, facial expressions, eye and mouth movement, and camera framing.",
   },
   {
     label: "Full Reference",
     value:
-      "Replace the person in the video with the subject from the reference image, matching the reference face, hair, body design, and outfit, and replace the background with the environment from the reference image while preserving the source motion, gestures, facial expressions, eye and mouth movement, and camera framing.",
+      "Replace the person in the video with the subject from the reference image, matching the reference face, hair, skin tone, body design, and full coherent outfit (top and matching lower garments), and replace the background with the environment and lighting from the reference image while preserving the source motion, gestures, facial expressions, eye and mouth movement, and camera framing.",
   },
 ];
 
 export const DEFAULT_VIDEO_PRESET = STYLE_SUGGESTIONS[1]!;
+
+const FULL_EDIT_DIRECTIVE_RE = /^(replace|transform|swap|turn|change|edit|make|keep)\b/i;
+
+/**
+ * Combines a Studio preset instruction with a character's optional grounded visual description
+ * so JoyAI receives concrete hair, face, skin, and outfit cues without losing the chosen preset.
+ */
+export function composeVideoPrompt(presetValue: string, characterPrompt?: string | null): string {
+  const details = characterPrompt?.trim() ?? "";
+  if (!details) return presetValue;
+  if (FULL_EDIT_DIRECTIVE_RE.test(details) && presetValue === DEFAULT_VIDEO_PRESET.value) {
+    return details;
+  }
+  const cleanDetails = details.replace(/[.]+$/, "");
+  const anchor = "from the reference image";
+  if (presetValue.includes(anchor)) {
+    return presetValue.replace(anchor, `${anchor}, featuring ${cleanDetails}`);
+  }
+  return `${presetValue} Subject details: ${cleanDetails}.`;
+}
+
+/** Finds the Studio style preset matching the active prompt (exact or composed with character cues). */
+export function findMatchingPreset(
+  prompt: string,
+  characterPrompt?: string | null,
+): (typeof STYLE_SUGGESTIONS)[number] | undefined {
+  const trimmed = prompt.trim();
+  if (!trimmed) return undefined;
+  return STYLE_SUGGESTIONS.find(
+    (s) => s.value === trimmed || composeVideoPrompt(s.value, characterPrompt) === trimmed,
+  );
+}
 
 export function modalitiesFromMode(mode: StudioMode): Modality[] {
   if (mode === "voice") return ["voice"];
