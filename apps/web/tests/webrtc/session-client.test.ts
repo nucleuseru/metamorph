@@ -803,11 +803,11 @@ describe("RealtimeSessionClient (native WebRTC + DataChannel)", () => {
       await import("../../src/lib/media/session-engine-client.ts");
 
     // 1) Camera constraints helper: landscape 1280x720@16, portrait 720x1280@16, custom device
-    const land = buildCameraConstraints({ orientation: "landscape", facingMode: "user" });
+    const land = buildCameraConstraints({ orientation: "landscape" });
     assert.deepEqual(land.width, { ideal: 1280 });
     assert.deepEqual(land.height, { ideal: 720 });
     assert.deepEqual(land.frameRate, { ideal: 16, max: 16 });
-    assert.deepEqual(land.facingMode, { ideal: "user" });
+    assert.equal("deviceId" in land, false);
 
     const port = buildCameraConstraints({ orientation: "portrait", deviceId: "cam-9" });
     assert.deepEqual(port.width, { ideal: 720 });

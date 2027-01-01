@@ -27,6 +27,11 @@ export class StorageStack extends cdk.Stack {
           id: "AbortIncompleteMultipartUploads",
           abortIncompleteMultipartUploadAfter: cdk.Duration.days(7),
         },
+        {
+          id: "ExpireEngineCompileCache",
+          prefix: "engine-cache/",
+          expiration: cdk.Duration.days(30),
+        },
       ],
     });
   }

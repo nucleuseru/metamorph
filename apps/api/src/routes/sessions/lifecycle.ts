@@ -36,7 +36,13 @@ export const makeSessionLifecycleHandlers = (
     const eventBus = yield* OrchestratorEventBus;
     const personas = yield* PersonaRepository;
 
-    const { resolveSignedAssetUrl, getOwnedSession, formatSession, mintShortLivedToken } = helpers;
+    const {
+      validateAssetUrl,
+      resolveSignedAssetUrl,
+      getOwnedSession,
+      formatSession,
+      mintShortLivedToken,
+    } = helpers;
 
     return handlers
       .handle("create", ({ payload }) =>
@@ -84,6 +90,13 @@ export const makeSessionLifecycleHandlers = (
             resolveSignedAssetUrl(user.id, refAudioAssetId, "ref_audio"),
           ]);
 
+          if (hasVideo && payload.refImageUrl !== undefined) {
+            yield* validateAssetUrl(payload.refImageUrl, "refImageUrl");
+          }
+          if (hasVoice && payload.refAudioUrl !== undefined) {
+            yield* validateAssetUrl(payload.refAudioUrl, "refAudioUrl");
+          }
+
           const initialRefImageUrl = hasVideo ? (payload.refImageUrl ?? signedImgUrl) : null;
           const initialRefAudioUrl = hasVoice ? (payload.refAudioUrl ?? signedAudUrl) : null;
           const initialPrompt = hasVideo ? (payload.prompt ?? personaRecord?.prompt ?? null) : null;
@@ -129,8 +142,8 @@ export const makeSessionLifecycleHandlers = (
 
           return yield* formatSession(record, {
             includeToken: true,
-            video: hasVideo ? (payload.video ?? personaRecord?.videoConfig ?? null) : null,
-            audio: hasVoice ? (payload.audio ?? personaRecord?.audioConfig ?? null) : null,
+            video: hasVideo ? (payload.video ?? null) : null,
+            audio: hasVoice ? (payload.audio ?? null) : null,
             explicitRefImageUrl: initialRefImageUrl,
             explicitRefAudioUrl: initialRefAudioUrl,
           });
@@ -153,12 +166,14 @@ export const makeSessionLifecycleHandlers = (
           return { sessions };
         }),
       )
-      .handle("active", () =>
+      .handle("active", ({ query }) =>
         Effect.gen(function* () {
           const { user } = yield* CurrentSession;
           const found = yield* orchestrator.getActiveSessionForUser(user.id).pipe(Effect.orDie);
           if (!found) return null;
-          return yield* formatSession(found, { includeToken: true });
+          return yield* formatSession(found, {
+            includeToken: query.includeCredentials !== false,
+          });
         }),
       )
       .handle("get", ({ params }) =>

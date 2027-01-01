@@ -4,7 +4,12 @@ import { HttpApiBuilder } from "effect/http-api";
 
 import { Api, NotFound, type PersonaResponse } from "../api/index.ts";
 import { CurrentSession } from "../middleware/auth.ts";
-import { AssetRepository, PersonaRepository, type PersonaRecord } from "../repositories/index.ts";
+import {
+  AssetRepository,
+  PersonaRepository,
+  type MediaAssetRecord,
+  type PersonaRecord,
+} from "../repositories/index.ts";
 import { ObjectStorage } from "../services/storage.ts";
 import { assertOwnedAsset } from "./helpers.ts";
 
@@ -16,22 +21,36 @@ export const PersonasHandlers = HttpApiBuilder.group(
     const assets = yield* AssetRepository;
     const storage = yield* ObjectStorage;
 
+    const signAssetUrl = (asset: MediaAssetRecord | undefined) =>
+      asset
+        ? storage
+            .getSignedDownloadUrl({ assetId: asset.id, storageKey: asset.storageKey })
+            .pipe(Effect.orElseSucceed(() => null))
+        : Effect.succeed(null);
+
     const resolveAssetUrl = Effect.fnUntraced(function* (assetId: string | null, userId: string) {
       if (!assetId) return null;
       const asset = yield* assets.getByIdForUser(assetId, userId).pipe(Effect.orDie);
-      if (!asset) return null;
-      return yield* storage
-        .getSignedDownloadUrl({ assetId: asset.id, storageKey: asset.storageKey })
-        .pipe(Effect.orElseSucceed(() => null));
+      return yield* signAssetUrl(asset ?? undefined);
     });
 
     const formatPersona = Effect.fnUntraced(function* (
       record: PersonaRecord,
+      preloadedAssets?: ReadonlyMap<string, MediaAssetRecord>,
     ): Effect.fn.Return<PersonaResponse> {
-      const [refImageUrl, refAudioUrl] = yield* Effect.all([
-        resolveAssetUrl(record.refImageAssetId, record.userId),
-        resolveAssetUrl(record.refAudioAssetId, record.userId),
-      ]);
+      const [refImageUrl, refAudioUrl] = preloadedAssets
+        ? yield* Effect.all([
+            signAssetUrl(
+              record.refImageAssetId ? preloadedAssets.get(record.refImageAssetId) : undefined,
+            ),
+            signAssetUrl(
+              record.refAudioAssetId ? preloadedAssets.get(record.refAudioAssetId) : undefined,
+            ),
+          ])
+        : yield* Effect.all([
+            resolveAssetUrl(record.refImageAssetId, record.userId),
+            resolveAssetUrl(record.refAudioAssetId, record.userId),
+          ]);
       return {
         id: record.id,
         name: record.name,
@@ -42,8 +61,6 @@ export const PersonasHandlers = HttpApiBuilder.group(
         refImageUrl,
         refAudioAssetId: record.refAudioAssetId,
         refAudioUrl,
-        videoConfig: record.videoConfig,
-        audioConfig: record.audioConfig,
         createdAt: record.createdAt.toISOString(),
         updatedAt: record.updatedAt.toISOString(),
       };
@@ -76,8 +93,6 @@ export const PersonasHandlers = HttpApiBuilder.group(
               prompt: payload.prompt ?? null,
               refImageAssetId: payload.refImageAssetId ?? null,
               refAudioAssetId: payload.refAudioAssetId ?? null,
-              videoConfig: payload.videoConfig ?? null,
-              audioConfig: payload.audioConfig ?? null,
             })
             .pipe(Effect.orDie);
 
@@ -88,7 +103,19 @@ export const PersonasHandlers = HttpApiBuilder.group(
         Effect.gen(function* () {
           const { user } = yield* CurrentSession;
           const rows = yield* personas.listByUser(user.id).pipe(Effect.orDie);
-          const formatted = yield* Effect.forEach(rows, formatPersona, { concurrency: 8 });
+          const assetIds: Array<string> = [];
+          for (const row of rows) {
+            if (row.refImageAssetId) assetIds.push(row.refImageAssetId);
+            if (row.refAudioAssetId) assetIds.push(row.refAudioAssetId);
+          }
+          const preloadedAssets = yield* assets
+            .getByIdsForUser(assetIds, user.id)
+            .pipe(Effect.orDie);
+          const formatted = yield* Effect.forEach(
+            rows,
+            (row) => formatPersona(row, preloadedAssets),
+            { concurrency: 8 },
+          );
           return { personas: formatted };
         }),
 
@@ -120,8 +147,6 @@ export const PersonasHandlers = HttpApiBuilder.group(
               prompt: payload.prompt,
               refImageAssetId: payload.refImageAssetId,
               refAudioAssetId: payload.refAudioAssetId,
-              videoConfig: payload.videoConfig,
-              audioConfig: payload.audioConfig,
             })
             .pipe(Effect.orDie);
 

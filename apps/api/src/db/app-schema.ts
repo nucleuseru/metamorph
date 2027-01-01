@@ -1,10 +1,4 @@
-import type {
-  AudioStartConfig,
-  Modality,
-  OrchestratedSessionStatus,
-  ProviderName,
-  VideoStartConfig,
-} from "@metamorph/shared";
+import type { Modality, OrchestratedSessionStatus, ProviderName } from "@metamorph/shared";
 import { sql } from "drizzle-orm";
 import {
   boolean,
@@ -71,8 +65,6 @@ export const persona = pgTable(
     refAudioAssetId: text("ref_audio_asset_id").references(() => mediaAsset.id, {
       onDelete: "set null",
     }),
-    videoConfig: jsonb("video_config").$type<VideoStartConfig | null>(),
-    audioConfig: jsonb("audio_config").$type<AudioStartConfig | null>(),
     createdAt: timestamp("created_at").defaultNow().notNull(),
     updatedAt: timestamp("updated_at")
       .defaultNow()

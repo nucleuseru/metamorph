@@ -50,14 +50,18 @@ export class Auth extends Context.Service<Auth, AuthShape>()("@metamorph/api/ser
       );
       const googleClientId = yield* Config.option(Config.String("GOOGLE_CLIENT_ID"));
       const googleClientSecret = yield* Config.option(Config.Redacted("GOOGLE_CLIENT_SECRET"));
-      const jwtIssuer = yield* Config.option(Config.String("JWT_ISSUER"));
-      const jwtAudience = yield* Config.option(Config.String("JWT_AUDIENCE"));
-      const jwtExpirationTime = yield* Config.String("JWT_EXPIRATION_TIME").pipe(
-        Config.withDefault("15m"),
+      const maxConnections = yield* Config.Int("AUTH_DB_MAX_CONNECTIONS").pipe(
+        Config.withDefault(5),
       );
 
       const pool = yield* Effect.acquireRelease(
-        Effect.sync(() => new Pool({ connectionString: Redacted.value(databaseUrl) })),
+        Effect.sync(
+          () =>
+            new Pool({
+              connectionString: Redacted.value(databaseUrl),
+              max: Math.max(1, maxConnections),
+            }),
+        ),
         (p) => Effect.promise(() => p.end()),
       );
 
@@ -70,9 +74,6 @@ export class Auth extends Context.Service<Auth, AuthShape>()("@metamorph/api/ser
         googleClientSecret: Option.map(googleClientSecret, Redacted.value).pipe(
           Option.getOrUndefined,
         ),
-        jwtIssuer: Option.getOrElse(jwtIssuer, () => baseUrl),
-        jwtAudience: Option.getOrElse(jwtAudience, () => baseUrl),
-        jwtExpirationTime,
       });
 
       return Auth.of(makeAuthShape(instance));

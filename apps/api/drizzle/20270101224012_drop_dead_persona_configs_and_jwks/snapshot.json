@@ -1,0 +1,87 @@
+{
+  "type": "diff",
+  "version": "10",
+  "dialect": "postgres",
+  "id": "f9fbe5e4-6135-4186-ad40-717f81b5dedd",
+  "prevIds": ["15fb9612-c2bf-4c98-95ac-e412382842b9"],
+  "footprints": [
+    {
+      "statementType": "drop_table",
+      "statementTarget": ["table", "public", "jwks"],
+      "writes": [
+        "s|tbl|public.jwks",
+        "n|tbl|public.jwks",
+        "e|tbl|public.jwks",
+        "n|rel|public.jwks",
+        "n|type|public.jwks"
+      ],
+      "reads": ["n|sch|public"]
+    },
+    {
+      "statementType": "drop_column",
+      "statementTarget": ["column", "public", "persona", "video_config"],
+      "writes": [
+        "s|col|public.persona.video_config",
+        "n|col|public.persona.video_config",
+        "e|col|public.persona.video_config"
+      ],
+      "reads": ["n|tbl|public.persona", "n|sch|public"]
+    },
+    {
+      "statementType": "drop_column",
+      "statementTarget": ["column", "public", "persona", "audio_config"],
+      "writes": [
+        "s|col|public.persona.audio_config",
+        "n|col|public.persona.audio_config",
+        "e|col|public.persona.audio_config"
+      ],
+      "reads": ["n|tbl|public.persona", "n|sch|public"]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "drop",
+      "key": "tables\u0000[\"public\",\"jwks\"]"
+    },
+    {
+      "op": "drop",
+      "key": "columns\u0000[\"public\",\"jwks\",\"id\"]"
+    },
+    {
+      "op": "drop",
+      "key": "columns\u0000[\"public\",\"jwks\",\"public_key\"]"
+    },
+    {
+      "op": "drop",
+      "key": "columns\u0000[\"public\",\"jwks\",\"private_key\"]"
+    },
+    {
+      "op": "drop",
+      "key": "columns\u0000[\"public\",\"jwks\",\"created_at\"]"
+    },
+    {
+      "op": "drop",
+      "key": "columns\u0000[\"public\",\"jwks\",\"expires_at\"]"
+    },
+    {
+      "op": "drop",
+      "key": "columns\u0000[\"public\",\"jwks\",\"alg\"]"
+    },
+    {
+      "op": "drop",
+      "key": "columns\u0000[\"public\",\"jwks\",\"crv\"]"
+    },
+    {
+      "op": "drop",
+      "key": "columns\u0000[\"public\",\"persona\",\"video_config\"]"
+    },
+    {
+      "op": "drop",
+      "key": "columns\u0000[\"public\",\"persona\",\"audio_config\"]"
+    },
+    {
+      "op": "drop",
+      "key": "pks\u0000[\"public\",\"jwks\",\"jwks_pkey\"]"
+    }
+  ]
+}

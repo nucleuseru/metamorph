@@ -159,9 +159,6 @@ def create_app(
     return application
 
 
-app = create_app()
-
-
 def run() -> None:
     """Launch uvicorn with uvloop and httptools wired to lifecycle exit."""
     cfg = get_settings()
@@ -204,7 +201,7 @@ def run() -> None:
             log_forwarder.stop()
 
 
-__all__ = ["app", "configure_engine_logging", "create_app", "run"]
+__all__ = ["configure_engine_logging", "create_app", "run"]
 
 if __name__ == "__main__":
     run()

@@ -156,10 +156,14 @@ export function CharacterDialog({
       return;
     }
 
-    const modalities: Modality[] = [];
-    if (refAudioAssetId) modalities.push("voice");
-    if (refImageAssetId) modalities.push("video");
-    if (modalities.length === 0) modalities.push("voice", "video");
+    const modalities: [Modality, ...Modality[]] =
+      refAudioAssetId && refImageAssetId
+        ? ["voice", "video"]
+        : refAudioAssetId
+          ? ["voice"]
+          : refImageAssetId
+            ? ["video"]
+            : ["voice", "video"];
 
     const trimmedPrompt = prompt.trim();
     const payload: CreatePersonaInput = {
@@ -169,8 +173,6 @@ export function CharacterDialog({
       prompt: trimmedPrompt || null,
       refImageAssetId: refImageAssetId || null,
       refAudioAssetId: refAudioAssetId || null,
-      videoConfig: null,
-      audioConfig: null,
     };
 
     try {

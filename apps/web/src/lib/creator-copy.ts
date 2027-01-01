@@ -73,7 +73,7 @@ export function findMatchingPreset(
   );
 }
 
-export function modalitiesFromMode(mode: StudioMode): Modality[] {
+export function modalitiesFromMode(mode: StudioMode): [Modality, ...Modality[]] {
   if (mode === "voice") return ["voice"];
   if (mode === "video") return ["video"];
   return ["voice", "video"];

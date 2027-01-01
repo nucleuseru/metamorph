@@ -1,7 +1,5 @@
 "use client";
 
-import type { OrchestratedSessionStatus, SessionEngineStatusResponse } from "@metamorph/shared";
-import type { VideoOrientation } from "@metamorph/shared";
 import {
   ArrowsOutIcon,
   CameraIcon,
@@ -19,7 +17,7 @@ import {
   WaveformIcon,
   XIcon,
 } from "@phosphor-icons/react";
-import { useEffect, useState, type ReactNode, type RefObject } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -35,11 +33,11 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import type { SessionDetail } from "@/lib/api-client";
 import type { MediaDeviceOption } from "@/lib/media/devices";
-import type { EngineStreamPhase } from "@/lib/media/session-engine-client";
 import { cn } from "@/lib/utils";
 
+import { useAudioLevels, type AudioLevelStore } from "./audio-level-store";
+import { useStudio } from "./studio-context";
 import {
   formatTimer,
   getSessionReadyMessage,
@@ -47,89 +45,81 @@ import {
   isSessionProvisioningOrWarming,
 } from "./studio-status";
 
-export type StudioViewLayout = "pip" | "split";
+function DesktopVoiceMeters({ store }: { store: AudioLevelStore }) {
+  const { inputLevel, outputLevel } = useAudioLevels(store);
 
-interface StudioStageProps {
-  localVideoRef: RefObject<HTMLVideoElement | null>;
-  remoteVideoRef: RefObject<HTMLVideoElement | null>;
-  hasVideo: boolean;
-  hasVoice: boolean;
-  orientation: VideoOrientation;
-  activeSession: SessionDetail | null;
-  sessionStatus: OrchestratedSessionStatus | null;
-  engineStatus: SessionEngineStatusResponse | null;
-  streamPhase: EngineStreamPhase;
-  inputLevel: number;
-  outputLevel: number;
-  speechActive: boolean;
-  micMuted: boolean;
-  camPaused: boolean;
-  monitorMuted: boolean;
-  viewLayout: StudioViewLayout;
-  isRecordingOutput: boolean;
-  recordingDurationS: number;
-  cameras: MediaDeviceOption[];
-  microphones: MediaDeviceOption[];
-  speakers: MediaDeviceOption[];
-  selectedCameraId: string;
-  selectedMicId: string;
-  selectedSpeakerId: string;
-  isStarting: boolean;
-  isStopping: boolean;
-  canGoLive: boolean;
-  preflightHint: string | null;
-  onToggleMicMuted: () => void;
-  onToggleCamPaused: () => void;
-  onToggleMonitorMuted: () => void;
-  onToggleRecordOutput: () => void;
-  onCaptureOutputSnapshot: () => void;
-  onSelectCamera: (id: string) => void;
-  onSelectMic: (id: string) => void;
-  onSelectSpeaker: (id: string) => void;
-  onStartSession: () => void;
-  onStopSession: () => void;
+  return (
+    <div className="grid w-full max-w-md grid-cols-2 gap-4">
+      <div className="flex flex-col gap-2 rounded-md border border-border bg-surface p-4">
+        <div className="flex items-center justify-between text-xs font-medium text-muted-foreground">
+          <span>Your Mic</span>
+          <span className="text-foreground tabular-nums">{Math.round(inputLevel * 100)}%</span>
+        </div>
+        <div className="h-2 w-full overflow-hidden rounded-full bg-tertiary">
+          <div
+            className="h-full rounded-full bg-primary transition-all duration-75"
+            style={{ width: `${Math.round(inputLevel * 100)}%` }}
+          />
+        </div>
+      </div>
+
+      <div className="flex flex-col gap-2 rounded-md border border-border bg-surface p-4">
+        <div className="flex items-center justify-between text-xs font-medium text-muted-foreground">
+          <span>Transformed Voice</span>
+          <span className="text-foreground tabular-nums">{Math.round(outputLevel * 100)}%</span>
+        </div>
+        <div className="h-2 w-full overflow-hidden rounded-full bg-tertiary">
+          <div
+            className="h-full rounded-full bg-secondary transition-all duration-75"
+            style={{ width: `${Math.round(outputLevel * 100)}%` }}
+          />
+        </div>
+      </div>
+    </div>
+  );
 }
 
-export function StudioStage({
-  localVideoRef,
-  remoteVideoRef,
-  hasVideo,
-  hasVoice,
-  orientation,
-  activeSession,
-  sessionStatus,
-  engineStatus,
-  streamPhase,
-  inputLevel,
-  outputLevel,
-  speechActive,
-  micMuted,
-  camPaused,
-  monitorMuted,
-  viewLayout,
-  isRecordingOutput,
-  recordingDurationS,
-  cameras,
-  microphones,
-  speakers,
-  selectedCameraId,
-  selectedMicId,
-  selectedSpeakerId,
-  isStarting,
-  isStopping,
-  canGoLive,
-  preflightHint,
-  onToggleMicMuted,
-  onToggleCamPaused,
-  onToggleMonitorMuted,
-  onToggleRecordOutput,
-  onCaptureOutputSnapshot,
-  onSelectCamera,
-  onSelectMic,
-  onSelectSpeaker,
-  onStartSession,
-  onStopSession,
-}: StudioStageProps) {
+export function StudioStage() {
+  const {
+    localVideoRef,
+    remoteVideoRef,
+    audioLevels,
+    config,
+    hasVideo,
+    hasVoice,
+    activeSession,
+    sessionStatus,
+    engineStatus,
+    streamPhase,
+    speechActive,
+    micMuted,
+    camPaused,
+    monitorMuted,
+    isRecordingOutput,
+    recordingDurationS,
+    cameras,
+    microphones,
+    speakers,
+    selectedCameraId,
+    selectedMicId,
+    selectedSpeakerId,
+    isStarting,
+    isStopping,
+    canGoLive,
+    preflightHint,
+    onToggleMicMuted,
+    onToggleCamPaused,
+    onToggleMonitorMuted,
+    onToggleRecordOutput,
+    onCaptureOutputSnapshot,
+    onSelectCamera,
+    onSelectMic,
+    onSelectSpeaker,
+    onStartSession,
+    onStopSession,
+  } = useStudio();
+
+  const orientation = config.orientation;
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showFullscreenToast, setShowFullscreenToast] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
@@ -171,7 +161,6 @@ export function StudioStage({
   const isSessionLive = Boolean(activeSession);
   const isStreaming = streamPhase === "streaming";
   const isCleanView = hasVideo && isFullscreen;
-  const isSplitView = viewLayout === "split" && isStreaming && !isCleanView;
   const isProvisioningOrWarming = isSessionProvisioningOrWarming({
     isSessionLive,
     isStopping,
@@ -292,14 +281,9 @@ export function StudioStage({
           </div>
         ) : null}
 
-        {/* Video + Split / PiP View */}
+        {/* Video PiP View */}
         {hasVideo ? (
-          <div
-            className={cn(
-              "relative h-full w-full",
-              isSplitView ? "grid grid-cols-2 gap-0.5 bg-border" : "",
-            )}
-          >
+          <div className="relative h-full w-full">
             {/* Transformed Remote WebRTC Video Output */}
             <video
               ref={remoteVideoRef}
@@ -312,7 +296,7 @@ export function StudioStage({
               )}
             />
 
-            {/* Local Self-View Video (Full in Preview, PiP or Split when Streaming) */}
+            {/* Local Self-View Video (Full in Preview, PiP when Streaming) */}
             <video
               ref={localVideoRef}
               muted
@@ -324,11 +308,9 @@ export function StudioStage({
                   ? "h-full w-full"
                   : isCleanView
                     ? "pointer-events-none absolute size-px opacity-0"
-                    : isSplitView
-                      ? "h-full w-full bg-background"
-                      : orientation === "portrait"
-                        ? "absolute right-3 bottom-3 z-10 aspect-[9/16] w-24 rounded-md border border-border bg-background shadow-sm sm:w-28"
-                        : "absolute right-3 bottom-3 z-10 aspect-video w-36 rounded-md border border-border bg-background shadow-sm sm:w-48",
+                    : orientation === "portrait"
+                      ? "absolute right-3 bottom-3 z-10 aspect-[9/16] w-24 rounded-md border border-border bg-background shadow-sm sm:w-28"
+                      : "absolute right-3 bottom-3 z-10 aspect-video w-36 rounded-md border border-border bg-background shadow-sm sm:w-48",
                 camPaused && !isCleanView && "opacity-30 grayscale",
               )}
             />
@@ -355,37 +337,7 @@ export function StudioStage({
               </p>
             </div>
 
-            <div className="grid w-full max-w-md grid-cols-2 gap-4">
-              <div className="flex flex-col gap-2 rounded-md border border-border bg-surface p-4">
-                <div className="flex items-center justify-between text-xs font-medium text-muted-foreground">
-                  <span>Your Mic</span>
-                  <span className="text-foreground tabular-nums">
-                    {Math.round(inputLevel * 100)}%
-                  </span>
-                </div>
-                <div className="h-2 w-full overflow-hidden rounded-full bg-tertiary">
-                  <div
-                    className="h-full rounded-full bg-primary transition-all duration-75"
-                    style={{ width: `${Math.round(inputLevel * 100)}%` }}
-                  />
-                </div>
-              </div>
-
-              <div className="flex flex-col gap-2 rounded-md border border-border bg-surface p-4">
-                <div className="flex items-center justify-between text-xs font-medium text-muted-foreground">
-                  <span>Transformed Voice</span>
-                  <span className="text-foreground tabular-nums">
-                    {Math.round(outputLevel * 100)}%
-                  </span>
-                </div>
-                <div className="h-2 w-full overflow-hidden rounded-full bg-tertiary">
-                  <div
-                    className="h-full rounded-full bg-secondary transition-all duration-75"
-                    style={{ width: `${Math.round(outputLevel * 100)}%` }}
-                  />
-                </div>
-              </div>
-            </div>
+            <DesktopVoiceMeters store={audioLevels} />
           </div>
         )}
 

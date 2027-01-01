@@ -1,5 +1,6 @@
 import type { ProviderName } from "@metamorph/shared";
 import { Config, Effect, Layer, Option, Redacted } from "effect";
+import { Client } from "pg";
 
 import {
   EngineClient,
@@ -8,6 +9,7 @@ import {
   OrchestratorConfig,
   OrchestratorEventBus,
   ProviderRegistry,
+  ReconcilerLock,
   makeLocalProvider,
   makeProviderRegistry,
   makeVastAiProvider,
@@ -15,6 +17,9 @@ import {
   type GpuProvider,
 } from "../orchestrator/index.ts";
 import { ObjectStorage } from "./storage.ts";
+
+/** Arbitrary constant key for the Postgres session-level reconciler advisory lock. */
+const RECONCILER_ADVISORY_LOCK_KEY = 783_491_234;
 
 const parseCsv = (raw: string): ReadonlyArray<string> =>
   raw
@@ -140,10 +145,53 @@ const AppProviderRegistryLayer = Layer.effect(
   }),
 );
 
+const PostgresReconcilerLockLayer = Layer.effect(
+  ReconcilerLock,
+  Effect.gen(function* () {
+    const dbUrlOpt = yield* Config.option(Config.Redacted("DATABASE_URL"));
+    if (Option.isNone(dbUrlOpt) || Redacted.value(dbUrlOpt.value).trim() === "") {
+      return ReconcilerLock.of({
+        withLock: (eff) => Effect.asVoid(eff),
+      });
+    }
+    const connectionString = Redacted.value(dbUrlOpt.value);
+    return ReconcilerLock.of({
+      withLock: (eff) =>
+        Effect.acquireUseRelease(
+          Effect.tryPromise(async () => {
+            const client = new Client({ connectionString });
+            await client.connect();
+            const res = await client.query<{ locked: boolean }>(
+              "SELECT pg_try_advisory_lock($1) AS locked",
+              [RECONCILER_ADVISORY_LOCK_KEY],
+            );
+            const acquired = res.rows[0]?.locked === true;
+            if (!acquired) {
+              await client.end().catch(() => undefined);
+              return null;
+            }
+            return client;
+          }).pipe(Effect.orElseSucceed(() => null)),
+          (client) => (client ? Effect.asVoid(eff) : Effect.void),
+          (client) =>
+            client
+              ? Effect.promise(async () => {
+                  await client
+                    .query("SELECT pg_advisory_unlock($1)", [RECONCILER_ADVISORY_LOCK_KEY])
+                    .catch(() => undefined);
+                  await client.end().catch(() => undefined);
+                })
+              : Effect.void,
+        ),
+    });
+  }),
+);
+
 /** Composed orchestrator layer requiring `InstanceStore`, `HttpClient`, and `Mac`. */
 export const AppOrchestratorLayer = EngineOrchestrator.layer.pipe(
   Layer.provideMerge(OrchestratorConfig.layer),
   Layer.provideMerge(AppProviderRegistryLayer),
   Layer.provideMerge(EngineClient.layer),
-  Layer.provideMerge(OrchestratorEventBus.layer),
+  Layer.provideMerge(OrchestratorEventBus.layerPostgres),
+  Layer.provideMerge(PostgresReconcilerLockLayer),
 );

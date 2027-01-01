@@ -1,5 +1,5 @@
 import type { AssetKind } from "@metamorph/shared";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, inArray } from "drizzle-orm";
 import { Clock, Context, Effect, Layer, Ref } from "effect";
 
 import { mediaAsset } from "../db/schema.ts";
@@ -45,6 +45,10 @@ interface AssetRepositoryShape {
     id: string,
     userId: string,
   ) => Effect.Effect<MediaAssetRecord | null, RepositoryError>;
+  readonly getByIdsForUser: (
+    ids: ReadonlyArray<string>,
+    userId: string,
+  ) => Effect.Effect<ReadonlyMap<string, MediaAssetRecord>, RepositoryError>;
   readonly listByUser: (
     userId: string,
     kind?: AssetKind,
@@ -72,6 +76,19 @@ export class AssetRepository extends Context.Service<AssetRepository, AssetRepos
           }),
         getById: (id) => Ref.get(ref).pipe(Effect.map((m) => m.get(id) ?? null)),
         getByIdForUser: (id, userId) => getForUserInMemory(ref, id, userId),
+        getByIdsForUser: (ids, userId) =>
+          Ref.get(ref).pipe(
+            Effect.map((m) => {
+              const out = new Map<string, MediaAssetRecord>();
+              for (const id of ids) {
+                const found = m.get(id);
+                if (found && found.userId === userId) {
+                  out.set(id, found);
+                }
+              }
+              return out;
+            }),
+          ),
         listByUser: (userId, kind) =>
           listByUserInMemory(ref, userId, kind === undefined ? undefined : (r) => r.kind === kind),
         deleteForUser: (id, userId) =>
@@ -120,6 +137,20 @@ export class AssetRepository extends Context.Service<AssetRepository, AssetRepos
               .where(and(eq(mediaAsset.id, id), eq(mediaAsset.userId, userId)))
               .limit(1),
           ),
+        getByIdsForUser: (ids, userId) => {
+          const uniqueIds = [...new Set(ids)];
+          if (uniqueIds.length === 0) {
+            return Effect.succeed(new Map<string, MediaAssetRecord>());
+          }
+          return db
+            .select()
+            .from(mediaAsset)
+            .where(and(eq(mediaAsset.userId, userId), inArray(mediaAsset.id, uniqueIds)))
+            .pipe(
+              Effect.map((rows) => new Map(rows.map((row) => [row.id, row]))),
+              Effect.mapError(toRepoError),
+            );
+        },
         listByUser: (userId, kind) =>
           db
             .select()

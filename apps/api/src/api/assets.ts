@@ -1,4 +1,4 @@
-import { AssetKind } from "@metamorph/shared";
+import { AssetKind, AssetListResponse, MediaAssetResponse } from "@metamorph/shared";
 import { Schema } from "effect";
 import { Multipart } from "effect/http";
 import { HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api";
@@ -6,22 +6,7 @@ import { HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api";
 import { AuthMiddleware } from "../middleware/auth.ts";
 import { BadRequest, NotFound, PayloadTooLarge, UnprocessableEntity } from "./errors.ts";
 
-export const MediaAssetResponse = Schema.Struct({
-  id: Schema.String,
-  kind: AssetKind,
-  name: Schema.String,
-  mimeType: Schema.String,
-  byteSize: Schema.Int,
-  sha256: Schema.String,
-  downloadUrl: Schema.String,
-  createdAt: Schema.String,
-  updatedAt: Schema.String,
-});
-export type MediaAssetResponse = typeof MediaAssetResponse.Type;
-
-const AssetListResponse = Schema.Struct({
-  assets: Schema.Array(MediaAssetResponse),
-});
+export { MediaAssetResponse };
 
 const UploadAssetMultipart = Schema.Struct({
   kind: AssetKind,

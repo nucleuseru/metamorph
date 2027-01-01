@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import json
 import logging
 import os
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -20,9 +22,94 @@ import httpx
 logger = logging.getLogger("metamorph_engine.video.cache")
 
 _CACHE_MODE_MARKER = ".metamorph_compile_mode"
+_CACHE_MANIFEST_FILE = ".metamorph_cache_manifest.json"
+_CACHE_MANIFEST_SCHEMA = 1
 _VALID_COMPILE_MODES = frozenset(
     {"none", "default", "reduce-overhead", "max-autotune-no-cudagraphs"}
 )
+
+
+def _runtime_cache_fingerprint() -> dict[str, str | int | None]:
+    """Return the active PyTorch/CUDA version fingerprint for compile-cache validation."""
+    torch_version: str | None = None
+    cuda_version: str | None = None
+    try:
+        torch = importlib.import_module("torch")
+        torch_version = getattr(torch, "__version__", None)
+        version_mod = getattr(torch, "version", None)
+        cuda_version = getattr(version_mod, "cuda", None) if version_mod is not None else None
+    except Exception:
+        pass
+    return {
+        "schema": _CACHE_MANIFEST_SCHEMA,
+        "torch": torch_version,
+        "cuda": cuda_version,
+    }
+
+
+def _purge_compile_cache(cache_dir: Path) -> None:
+    """Clear extracted compile artifacts while keeping cache directories ready for fresh builds."""
+    for subdir in ("torchinductor", "triton", "nv_compute"):
+        target = cache_dir / subdir
+        if target.exists():
+            shutil.rmtree(target, ignore_errors=True)
+        target.mkdir(parents=True, exist_ok=True)
+    for marker in (_CACHE_MODE_MARKER, _CACHE_MANIFEST_FILE):
+        with contextlib.suppress(OSError):
+            (cache_dir / marker).unlink(missing_ok=True)
+
+
+def _validate_cache_manifest(cache_dir: Path) -> bool:
+    """Verify `.metamorph_cache_manifest.json` matches the active torch/CUDA stack if present.
+
+    Returns False and purges stale artifacts when the manifest exists but mismatches or is corrupt.
+    """
+    manifest_path = cache_dir / _CACHE_MANIFEST_FILE
+    if not manifest_path.is_file():
+        return True
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning(
+            "Corrupt compile cache manifest at %s (%s); purging cache",
+            manifest_path,
+            exc,
+        )
+        _purge_compile_cache(cache_dir)
+        return False
+
+    if not isinstance(manifest, dict):
+        logger.warning(
+            "Invalid compile cache manifest structure at %s; purging cache",
+            manifest_path,
+        )
+        _purge_compile_cache(cache_dir)
+        return False
+
+    expected = _runtime_cache_fingerprint()
+    if manifest.get("schema") != expected["schema"]:
+        logger.warning(
+            "Compile cache schema mismatch (cached=%r, expected=%r); purging cache",
+            manifest.get("schema"),
+            expected["schema"],
+        )
+        _purge_compile_cache(cache_dir)
+        return False
+
+    for field in ("torch", "cuda"):
+        expected_val = expected[field]
+        cached_val = manifest.get(field)
+        if expected_val is not None and cached_val is not None and cached_val != expected_val:
+            logger.warning(
+                "Compile cache %s mismatch (cached=%s, runtime=%s); purging cache",
+                field,
+                cached_val,
+                expected_val,
+            )
+            _purge_compile_cache(cache_dir)
+            return False
+
+    return True
 
 
 def _dir_has_files(path: Path) -> bool:
@@ -80,7 +167,7 @@ def _configure_compile_cache_env(cache_dir: Path) -> Path:
 def _configure_and_seed_compile_cache(cache_dir: Path, cache_url: str | None) -> bool:
     """Configure local compile cache dirs and stream-extract an S3 archive when provided."""
     inductor_dir = _configure_compile_cache_env(cache_dir)
-    if _dir_has_files(inductor_dir):
+    if _dir_has_files(inductor_dir) and _validate_cache_manifest(cache_dir):
         return True
 
     if cache_url:
@@ -137,7 +224,7 @@ def _configure_and_seed_compile_cache(cache_dir: Path, cache_url: str | None) ->
                 cache_dir,
                 time.monotonic() - t0,
             )
-            return True
+            return _validate_cache_manifest(cache_dir) and _dir_has_files(inductor_dir)
         except Exception as exc:
             logger.warning("Failed seeding compile cache from S3: %s", exc)
             if proc is not None and proc.poll() is None:
@@ -164,6 +251,11 @@ def _pack_and_upload_compile_cache(cache_dir: Path, upload_url: str, compile_mod
     try:
         t0 = time.monotonic()
         (cache_dir / _CACHE_MODE_MARKER).write_text(f"{compile_mode}\n", encoding="utf-8")
+        manifest = {**_runtime_cache_fingerprint(), "compile_mode": compile_mode}
+        (cache_dir / _CACHE_MANIFEST_FILE).write_text(
+            json.dumps(manifest, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
         fd, raw_tmp = tempfile.mkstemp(prefix="metamorph-cache-", suffix=".tar.zst")
         os.close(fd)
         tmp_path = Path(raw_tmp)

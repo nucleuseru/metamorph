@@ -47,22 +47,51 @@ http {
         ''      $scheme;
     }
 
+    map $http_cloudfront_viewer_address $client_real_ip {
+        ~^\[?([^\]]+?)\]?:[0-9]+$ $1;
+        default $remote_addr;
+    }
+
     include /etc/nginx/conf.d/*.conf;
 }
 EOF
+
+ORIGIN_VERIFY_SNIPPET="/etc/nginx/snippets/metamorph-origin-verify.conf"
+if [ -n "${ORIGIN_VERIFY_SECRET_ARN:-}" ]; then
+  ORIGIN_VERIFY_SECRET_VAL="$(aws secretsmanager get-secret-value --region "$AWS_REGION" --secret-id "$ORIGIN_VERIFY_SECRET_ARN" --query SecretString --output text)"
+  umask 077
+  cat <<ORIGIN_EOF > "${ORIGIN_VERIFY_SNIPPET}.tmp"
+if (\$http_x_origin_verify != "${ORIGIN_VERIFY_SECRET_VAL}") {
+    return 403;
+}
+ORIGIN_EOF
+  chmod 600 "${ORIGIN_VERIFY_SNIPPET}.tmp"
+  mv "${ORIGIN_VERIFY_SNIPPET}.tmp" "$ORIGIN_VERIFY_SNIPPET"
+else
+  : > "$ORIGIN_VERIFY_SNIPPET"
+fi
 
 cat <<'EOF' > /etc/nginx/snippets/metamorph-proxy.conf
 client_max_body_size 50M;
 
 location / {
+    include /etc/nginx/snippets/metamorph-origin-verify.conf;
     proxy_pass http://metamorph_api;
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection $connection_upgrade;
     proxy_set_header Host $host;
-    proxy_set_header X-Real-IP $remote_addr;
-    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Real-IP $client_real_ip;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $forwarded_proto;
+    # Strip shared origin secret and untrusted third-party geo headers; only CloudFront's
+    # CloudFront-Viewer-Country is authoritative on this origin.
+    proxy_set_header X-Origin-Verify "";
+    proxy_set_header CF-IPCountry "";
+    proxy_set_header X-Vercel-IP-Country "";
+    proxy_set_header Fly-Client-Country "";
+    proxy_set_header X-AppEngine-Country "";
+    proxy_set_header X-Client-Country "";
     proxy_buffering off;
     proxy_read_timeout 3600s;
     proxy_send_timeout 3600s;
@@ -190,26 +219,44 @@ log-file=stdout
 TURNEOF
   chown 65534:65534 "$TURN_CONF_TMP"
   chmod 600 "$TURN_CONF_TMP"
+
+  NEW_TURN_HASH="$(sha256sum "$TURN_CONF_TMP" | awk '{print $1}')"
+  OLD_TURN_HASH="$(sha256sum "$TURN_CONF" 2>/dev/null | awk '{print $1}' || true)"
   mv "$TURN_CONF_TMP" "$TURN_CONF"
 
   COTURN_IMAGE="coturn/coturn:4.6-alpine"
   docker pull "$COTURN_IMAGE"
-  docker rm -f metamorph-coturn >/dev/null 2>&1 || true
-  docker run -d \
-    --name metamorph-coturn \
-    --init \
-    --restart unless-stopped \
-    --network host \
-    --user 65534:65534 \
-    -v "${TURN_CONF}:/etc/coturn/turnserver.conf:ro" \
-    --log-driver awslogs \
-    --log-opt awslogs-region="$AWS_REGION" \
-    --log-opt awslogs-group="$LOG_GROUP_NAME" \
-    --log-opt awslogs-stream="coturn-$(date -u +%Y%m%dT%H%M%SZ)" \
-    "$COTURN_IMAGE" \
-    -c /etc/coturn/turnserver.conf
+  DESIRED_COTURN_IMAGE_ID="$(docker image inspect --format '{{.Id}}' "$COTURN_IMAGE")"
+  RUNNING_COTURN_IMAGE_ID="$(docker inspect --format '{{.Image}}' metamorph-coturn 2>/dev/null || true)"
+  COTURN_RUNNING="$(docker inspect --format '{{.State.Running}}' metamorph-coturn 2>/dev/null || echo false)"
+
+  if [ "$COTURN_RUNNING" = "true" ] \
+    && [ "$NEW_TURN_HASH" = "$OLD_TURN_HASH" ] \
+    && [ "$RUNNING_COTURN_IMAGE_ID" = "$DESIRED_COTURN_IMAGE_ID" ]; then
+    echo "coturn config and image unchanged; keeping running metamorph-coturn container"
+  else
+    docker rm -f metamorph-coturn >/dev/null 2>&1 || true
+    docker run -d \
+      --name metamorph-coturn \
+      --init \
+      --restart unless-stopped \
+      --network host \
+      --user 65534:65534 \
+      -v "${TURN_CONF}:/etc/coturn/turnserver.conf:ro" \
+      --log-driver awslogs \
+      --log-opt awslogs-region="$AWS_REGION" \
+      --log-opt awslogs-group="$LOG_GROUP_NAME" \
+      --log-opt awslogs-stream="coturn-$(date -u +%Y%m%dT%H%M%SZ)" \
+      "$COTURN_IMAGE" \
+      -c /etc/coturn/turnserver.conf
+  fi
 else
   docker rm -f metamorph-coturn >/dev/null 2>&1 || true
+fi
+
+RESOLVED_ALLOWED_ASSET_HOSTS="$(jq -r '.ENGINE_ALLOWED_ASSET_HOSTS // empty' <<< "$APP_SECRET_JSON")"
+if [ -z "$RESOLVED_ALLOWED_ASSET_HOSTS" ] && [ -n "${S3_BUCKET:-}" ]; then
+  RESOLVED_ALLOWED_ASSET_HOSTS="${S3_BUCKET}.s3.${S3_REGION}.amazonaws.com,${S3_BUCKET}.s3.amazonaws.com"
 fi
 
 ENV_TMP="/etc/metamorph/app.env.tmp"
@@ -228,6 +275,7 @@ BETTER_AUTH_SECRET=$BETTER_AUTH_SECRET_VAL
 JWT_ISSUER=$API_PUBLIC_URL
 JWT_AUDIENCE=$API_PUBLIC_URL
 ENGINE_JWT_JWKS_URL=$RESOLVED_JWKS_URL
+ENGINE_ALLOWED_ASSET_HOSTS=$RESOLVED_ALLOWED_ASSET_HOSTS
 S3_BUCKET=$S3_BUCKET
 S3_REGION=$S3_REGION
 COTURN_HOST=$COTURN_HOST_VAL
@@ -239,9 +287,8 @@ ENVEOF
   for key in \
     GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET \
     JWT_EXPIRATION_TIME ENGINE_JWT_PRIVATE_KEY \
-    COTURN_TLS_PORT COTURN_TTL_SECONDS WEBRTC_STUN_URLS \
+    COTURN_TLS_PORT COTURN_TTL_SECONDS COTURN_REGIONAL_HOSTS WEBRTC_STUN_URLS \
     ENGINE_IMAGE_REPO ENGINE_IMAGE_TAG \
-    ENGINE_ALLOWED_ASSET_HOSTS \
     ENGINE_STARTUP_IDLE_TIMEOUT_S ENGINE_DISCONNECT_TIMEOUT_S \
     ORCHESTRATOR_PROVIDERS ORCHESTRATOR_ALLOW_OVERRIDES \
     ORCHESTRATOR_STARTUP_TIMEOUT_S ORCHESTRATOR_READINESS_POLL_INTERVAL_MS \

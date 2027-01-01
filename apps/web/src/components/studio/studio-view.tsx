@@ -16,14 +16,11 @@ import {
   useStopSession,
   useUpdateSessionConfig,
 } from "@/hooks/use-api";
-import { useIsMobileStudio } from "@/hooks/use-is-mobile";
 import { ApiError, getSession, subscribeSessionEvents, type SessionDetail } from "@/lib/api-client";
 import {
   DEFAULT_VIDEO_PRESET,
-  STUDIO_MODES,
   characterSupportsMode,
   composeVideoPrompt,
-  findMatchingPreset,
   formatFriendlyError,
   isCharacterCompatibleWithMode,
   modalitiesFromMode,
@@ -43,10 +40,10 @@ import {
   type EngineStreamPhase,
 } from "@/lib/media/session-engine-client";
 
-import { MobileStudioView } from "./mobile-studio-view";
+import { AudioLevelStore } from "./audio-level-store";
+import { StudioContext, type StudioContextValue } from "./studio-context";
 import { StudioControls, type StudioConfigState } from "./studio-controls";
-import { StudioStage, type StudioViewLayout } from "./studio-stage";
-import type { StudioCapturedMedia } from "./studio-status";
+import { StudioStage } from "./studio-stage";
 
 const DEFAULT_CONFIG: StudioConfigState = {
   mode: "both",
@@ -69,7 +66,6 @@ const SESSION_STATUS_RANK: Record<OrchestratedSessionStatus, number> = {
 };
 
 export function StudioView() {
-  const isMobile = useIsMobileStudio();
   const searchParams = useSearchParams();
   const initialCharacterParam =
     searchParams.get("characterId") ?? searchParams.get("personaId") ?? "";
@@ -98,22 +94,22 @@ export function StudioView() {
   const hydratedSessionIdRef = useRef<string | null>(null);
   const autoConnectedSessionIdRef = useRef<string | null>(null);
   const stoppingSessionIdRef = useRef<string | null>(null);
-  const userPickedOrientationRef = useRef(false);
-  const captureUrlsRef = useRef<Set<string>>(new Set());
 
   const [cameras, setCameras] = useState<MediaDeviceOption[]>([]);
   const [microphones, setMicrophones] = useState<MediaDeviceOption[]>([]);
   const [speakers, setSpeakers] = useState<MediaDeviceOption[]>([]);
   const [selectedCameraId, setSelectedCameraId] = useState("");
-  const [facingMode, setFacingMode] = useState<"user" | "environment">("user");
   const [selectedMicId, setSelectedMicId] = useState("");
   const [selectedSpeakerId, setSelectedSpeakerId] = useState("");
 
   // Live session state
   const [sessionStatus, setSessionStatus] = useState<OrchestratedSessionStatus | null>(null);
   const [streamPhase, setStreamPhase] = useState<EngineStreamPhase>("disconnected");
-  const [inputLevel, setInputLevel] = useState(0);
-  const [outputLevel, setOutputLevel] = useState(0);
+  const audioLevelsRef = useRef<AudioLevelStore | null>(null);
+  if (audioLevelsRef.current === null) {
+    audioLevelsRef.current = new AudioLevelStore();
+  }
+  const audioLevels = audioLevelsRef.current;
   const [speechActive, setSpeechActive] = useState(false);
 
   // Local toggles & recording
@@ -121,11 +117,8 @@ export function StudioView() {
   const [camPaused, setCamPaused] = useState(false);
   const [monitorMuted, setMonitorMuted] = useState(true);
   const [audioProcessing, setAudioProcessing] = useState(false);
-  const [viewLayout] = useState<StudioViewLayout>("pip");
   const [isRecordingOutput, setIsRecordingOutput] = useState(false);
   const [recordingDurationS, setRecordingDurationS] = useState(0);
-  const [captures, setCaptures] = useState<StudioCapturedMedia[]>([]);
-  const [activeReviewCapture, setActiveReviewCapture] = useState<StudioCapturedMedia | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [noticeBanner, setNoticeBanner] = useState<string | null>(null);
 
@@ -151,7 +144,10 @@ export function StudioView() {
     (sessionStatus === "ready" ||
       sessionStatus === "active" ||
       sessionStatus === "disconnect_grace");
-  const { data: engineStatus } = useSessionEngineStatus(activeSessionId, isControllable);
+  // Only poll engine /status when idle/disconnect countdowns can actually be ticking.
+  const shouldPollEngineStatus =
+    Boolean(activeSessionId) && (sessionStatus === "ready" || sessionStatus === "disconnect_grace");
+  const { data: engineStatus } = useSessionEngineStatus(activeSessionId, shouldPollEngineStatus);
 
   // Keep latest values in refs so the SSE/WebRTC lifecycle effect never tears down on toggles/keystrokes
   const activeSessionRef = useRef<SessionDetail | null>(activeSession ?? null);
@@ -180,20 +176,8 @@ export function StudioView() {
   };
 
   const patchConfig = useCallback((patch: Partial<StudioConfigState>) => {
-    if (patch.orientation !== undefined) {
-      userPickedOrientationRef.current = true;
-    }
     setConfig((prev) => ({ ...prev, ...patch }));
   }, []);
-
-  // Default to portrait on mobile viewports when idle unless the user picked an orientation
-  useEffect(() => {
-    if (activeSessionId || userPickedOrientationRef.current) return;
-    setConfig((prev) => {
-      const desired = isMobile ? "portrait" : "landscape";
-      return prev.orientation === desired ? prev : { ...prev, orientation: desired };
-    });
-  }, [isMobile, activeSessionId]);
 
   // Enumerate connected media devices on mount
   useEffect(() => {
@@ -275,7 +259,7 @@ export function StudioView() {
 
       try {
         const videoConstraint = buildCameraConstraints({
-          ...(selectedCameraId ? { deviceId: selectedCameraId } : { facingMode }),
+          ...(selectedCameraId ? { deviceId: selectedCameraId } : {}),
           orientation: config.orientation,
         });
         const stream = await navigator.mediaDevices.getUserMedia({
@@ -317,30 +301,23 @@ export function StudioView() {
     return () => {
       cancelled = true;
     };
-  }, [hasVideo, selectedCameraId, facingMode, config.orientation]);
-
-  // Re-attach existing local preview stream when switching between mobile and desktop surfaces
-  useEffect(() => {
-    if (!hasVideo || !localStreamRef.current || !localVideoRef.current) return;
-    if (localVideoRef.current.srcObject !== localStreamRef.current) {
-      localVideoRef.current.srcObject = localStreamRef.current;
-      void localVideoRef.current.play().catch(() => {});
-    }
-  }, [isMobile, hasVideo]);
+  }, [hasVideo, selectedCameraId, config.orientation]);
 
   // Pre-launch microphone level meter preview
   useEffect(() => {
     if (activeSessionId || !hasVoice || micMuted) {
       micMonitorRef.current?.stop();
       micMonitorRef.current = null;
-      if (!activeSessionId) setInputLevel(0);
+      if (!activeSessionId) audioLevels.setInputLevel(0);
       return;
     }
 
     const monitor = new MicLevelMonitor();
     micMonitorRef.current = monitor;
     void monitor
-      .start(selectedMicId || undefined, setInputLevel, { audioProcessing })
+      .start(selectedMicId || undefined, (rms) => audioLevels.setInputLevel(rms), {
+        audioProcessing,
+      })
       .catch(() => {});
 
     return () => {
@@ -349,7 +326,7 @@ export function StudioView() {
         micMonitorRef.current = null;
       }
     };
-  }, [activeSessionId, hasVoice, micMuted, selectedMicId, audioProcessing]);
+  }, [activeSessionId, hasVoice, micMuted, selectedMicId, audioProcessing, audioLevels]);
 
   const stopOutputRecordingCleanup = useCallback(() => {
     if (recordingTimerRef.current !== null) {
@@ -364,7 +341,6 @@ export function StudioView() {
 
   // Cleanup on unmount and browser tab close
   useEffect(() => {
-    const captureUrls = captureUrlsRef.current;
     const handlePageHide = () => {
       engineClientRef.current?.stop({ keepalive: true });
     };
@@ -377,76 +353,75 @@ export function StudioView() {
       if (localStreamRef.current) {
         for (const t of localStreamRef.current.getTracks()) t.stop();
       }
-      for (const url of captureUrls) {
-        URL.revokeObjectURL(url);
-      }
-      captureUrls.clear();
     };
   }, [stopOutputRecordingCleanup]);
 
-  const connectEngine = useCallback(async (session: SessionDetail) => {
-    if (engineClientRef.current || stoppingSessionIdRef.current === session.id) return;
-    autoConnectedSessionIdRef.current = session.id;
-    micMonitorRef.current?.stop();
-    micMonitorRef.current = null;
+  const connectEngine = useCallback(
+    async (session: SessionDetail) => {
+      if (engineClientRef.current || stoppingSessionIdRef.current === session.id) return;
+      autoConnectedSessionIdRef.current = session.id;
+      micMonitorRef.current?.stop();
+      micMonitorRef.current = null;
 
-    const c = configRef.current;
-    const m = mediaStateRef.current;
+      const c = configRef.current;
+      const m = mediaStateRef.current;
 
-    const client = new RealtimeSessionClient(session, {
-      onPhaseChange: (phase) => {
-        setStreamPhase(phase);
-        if (phase === "streaming") {
-          setErrorBanner(null);
-        }
-      },
-      onInputLevel: setInputLevel,
-      onOutputLevel: setOutputLevel,
-      onSpeechActive: setSpeechActive,
-      onError: (msg) =>
-        setErrorBanner(
-          formatFriendlyError(msg, "Your live connection was interrupted. Please try again."),
-        ),
-      onStopped: (reason) => {
-        engineClientRef.current = null;
-        if (!reason || reason === "Session stopped") {
-          setStreamPhase("disconnected");
-        }
-      },
-    });
-    engineClientRef.current = client;
-
-    try {
-      if (stoppingSessionIdRef.current === session.id) {
-        engineClientRef.current?.stop();
-        engineClientRef.current = null;
-        return;
-      }
-      await client.connect({
-        localVideoEl: localVideoRef.current,
-        remoteVideoEl: remoteVideoRef.current,
-        cameraDeviceId: m.selectedCameraId || undefined,
-        micDeviceId: m.selectedMicId || undefined,
-        speakerDeviceId: m.selectedSpeakerId || undefined,
-        micMuted: m.micMuted,
-        camPaused: m.camPaused,
-        monitorMuted: m.monitorMuted,
-        audioProcessing: m.audioProcessing,
-        initialOverrides: {
-          prompt: session.modalities.includes("video") ? c.prompt.trim() || null : null,
+      const client = new RealtimeSessionClient(session, {
+        onPhaseChange: (phase) => {
+          setStreamPhase(phase);
+          if (phase === "streaming") {
+            setErrorBanner(null);
+          }
+        },
+        onInputLevel: (rms) => audioLevels.setInputLevel(rms),
+        onOutputLevel: (rms) => audioLevels.setOutputLevel(rms),
+        onSpeechActive: setSpeechActive,
+        onError: (msg) =>
+          setErrorBanner(
+            formatFriendlyError(msg, "Your live connection was interrupted. Please try again."),
+          ),
+        onStopped: (reason) => {
+          engineClientRef.current = null;
+          if (!reason || reason === "Session stopped") {
+            setStreamPhase("disconnected");
+          }
         },
       });
-    } catch (err) {
-      engineClientRef.current = null;
-      if (stoppingSessionIdRef.current === session.id) {
-        return;
+      engineClientRef.current = client;
+
+      try {
+        if (stoppingSessionIdRef.current === session.id) {
+          engineClientRef.current?.stop();
+          engineClientRef.current = null;
+          return;
+        }
+        await client.connect({
+          localVideoEl: localVideoRef.current,
+          remoteVideoEl: remoteVideoRef.current,
+          cameraDeviceId: m.selectedCameraId || undefined,
+          micDeviceId: m.selectedMicId || undefined,
+          speakerDeviceId: m.selectedSpeakerId || undefined,
+          micMuted: m.micMuted,
+          camPaused: m.camPaused,
+          monitorMuted: m.monitorMuted,
+          audioProcessing: m.audioProcessing,
+          initialOverrides: {
+            prompt: session.modalities.includes("video") ? c.prompt.trim() || null : null,
+          },
+        });
+      } catch (err) {
+        engineClientRef.current = null;
+        if (stoppingSessionIdRef.current === session.id) {
+          return;
+        }
+        setStreamPhase("error");
+        setErrorBanner(
+          formatFriendlyError(err, "Could not connect to your live studio. Please try again."),
+        );
       }
-      setStreamPhase("error");
-      setErrorBanner(
-        formatFriendlyError(err, "Could not connect to your live studio. Please try again."),
-      );
-    }
-  }, []);
+    },
+    [audioLevels],
+  );
 
   // Key SSE + WS management strictly on activeSessionId (no teardown on toggles/refetch)
   useEffect(() => {
@@ -457,6 +432,7 @@ export function StudioView() {
       stoppingSessionIdRef.current = null;
       setSessionStatus(null);
       setStreamPhase("disconnected");
+      audioLevels.reset();
       stopOutputRecordingCleanup();
       if (engineClientRef.current) {
         engineClientRef.current.stop();
@@ -583,11 +559,10 @@ export function StudioView() {
     }
   }, [activeSessionId, activeSession?.status, connectEngine]);
 
-  // Keep the remote <video> element attached even if it mounts after connect() (e.g. mode sync on reconnect)
-  // or when switching between mobile and desktop studio views.
+  // Keep the remote <video> element attached even if it mounts after connect() (e.g. mode sync on reconnect).
   useEffect(() => {
     engineClientRef.current?.setRemoteVideoElement(hasVideo ? remoteVideoRef.current : null);
-  }, [hasVideo, streamPhase, activeSessionId, isMobile]);
+  }, [hasVideo, streamPhase, activeSessionId]);
 
   async function handleStartSession() {
     if (!canGoLive) return;
@@ -735,87 +710,12 @@ export function StudioView() {
     }
   }
 
-  function handleFlipCamera() {
-    if (cameras.length >= 2) {
-      const currentIdx = cameras.findIndex((cam) => cam.deviceId === selectedCameraId);
-      const nextCam = cameras[(currentIdx + 1) % cameras.length];
-      if (nextCam) {
-        setSelectedCameraId(nextCam.deviceId);
-        const lower = nextCam.label.toLowerCase();
-        if (lower.includes("back") || lower.includes("rear") || lower.includes("environment")) {
-          setFacingMode("environment");
-        } else if (lower.includes("front") || lower.includes("user")) {
-          setFacingMode("user");
-        } else {
-          setFacingMode((prev) => (prev === "user" ? "environment" : "user"));
-        }
-        return;
-      }
-    }
-    setSelectedCameraId("");
-    setFacingMode((prev) => (prev === "user" ? "environment" : "user"));
-  }
-
-  function createCaptureRecord({
-    kind,
-    blob,
-    filename,
-    durationS,
-  }: {
-    kind: "clip" | "photo";
-    blob: Blob;
-    filename: string;
-    durationS: number;
-  }): StudioCapturedMedia {
-    const url = URL.createObjectURL(blob);
-    captureUrlsRef.current.add(url);
-    const activeCharacter = personas.find((p) => p.id === config.personaId);
-    const modeLabel = STUDIO_MODES.find((m) => m.value === config.mode)?.label ?? "Look & Voice";
-    const matchedPreset = findMatchingPreset(config.prompt, activeCharacter?.prompt);
-    return {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      kind,
-      blob,
-      url,
-      filename,
-      mimeType: blob.type || (kind === "photo" ? "image/jpeg" : "video/webm"),
-      durationS,
-      characterName: activeCharacter?.name ?? "Metamorph Studio",
-      modeLabel,
-      presetLabel: hasVideo ? (matchedPreset?.label ?? "") : "",
-    };
-  }
-
-  function handleDiscardCapture(id: string) {
-    setCaptures((prev) => {
-      const target = prev.find((c) => c.id === id);
-      if (target) {
-        URL.revokeObjectURL(target.url);
-        captureUrlsRef.current.delete(target.url);
-      }
-      return prev.filter((c) => c.id !== id);
-    });
-    setActiveReviewCapture((prev) => (prev?.id === id ? null : prev));
-  }
-
   async function handleToggleRecordOutput() {
     if (isRecordingOutput && outputRecorderRef.current) {
-      const capturedDurationS = Math.max(1, recordingDurationS);
       try {
         const { blob, filename } = await outputRecorderRef.current.stop();
         stopOutputRecordingCleanup();
-        if (isMobile) {
-          const capture = createCaptureRecord({
-            kind: "clip",
-            blob,
-            filename,
-            durationS: capturedDurationS,
-          });
-          setCaptures((prev) => [capture, ...prev]);
-          setActiveReviewCapture(capture);
-        } else {
-          downloadBlob(blob, filename);
-        }
+        downloadBlob(blob, filename);
       } catch (err) {
         stopOutputRecordingCleanup();
         setErrorBanner(
@@ -847,17 +747,7 @@ export function StudioView() {
     setErrorBanner(null);
     try {
       const file = await captureVideoSnapshot(remoteVideoRef.current);
-      if (isMobile) {
-        const capture = createCaptureRecord({
-          kind: "photo",
-          blob: file,
-          filename: file.name,
-          durationS: 0,
-        });
-        setCaptures((prev) => [capture, ...prev]);
-      } else {
-        downloadBlob(file, file.name);
-      }
+      downloadBlob(file, file.name);
     } catch (err) {
       setErrorBanner(formatFriendlyError(err, "Could not save a snapshot yet. Try again."));
     }
@@ -902,132 +792,76 @@ export function StudioView() {
     void engineClientRef.current?.setSpeakerDevice(id);
   };
 
-  if (isMobile) {
-    return (
-      <MobileStudioView
-        localVideoRef={localVideoRef}
-        remoteVideoRef={remoteVideoRef}
-        config={config}
-        hasVideo={hasVideo}
-        hasVoice={hasVoice}
-        personas={personas}
-        activeSession={activeSession ?? null}
-        sessionStatus={sessionStatus}
-        engineStatus={engineStatus ?? null}
-        streamPhase={streamPhase}
-        inputLevel={inputLevel}
-        outputLevel={outputLevel}
-        speechActive={speechActive}
-        micMuted={micMuted}
-        camPaused={camPaused}
-        monitorMuted={monitorMuted}
-        audioProcessing={audioProcessing}
-        isRecordingOutput={isRecordingOutput}
-        recordingDurationS={recordingDurationS}
-        facingMode={facingMode}
-        microphones={microphones}
-        speakers={speakers}
-        selectedMicId={selectedMicId}
-        selectedSpeakerId={selectedSpeakerId}
-        isStarting={createSessionMutation.isPending}
-        isStopping={stopSessionMutation.isPending}
-        isApplyingConfig={updateConfigMutation.isPending}
-        canGoLive={canGoLive}
-        preflightHint={preflightHint}
-        errorBanner={errorBanner}
-        noticeBanner={noticeBanner}
-        captures={captures}
-        activeReviewCapture={activeReviewCapture}
-        onDismissError={() => setErrorBanner(null)}
-        onDismissNotice={() => setNoticeBanner(null)}
-        onChangeConfig={patchConfig}
-        onSelectCharacter={(id) => void handleSelectCharacter(id)}
-        onPickStyleSuggestion={handlePickStyleSuggestion}
-        onFlipCamera={handleFlipCamera}
-        onToggleCamPaused={handleToggleCamPaused}
-        onToggleMicMuted={handleToggleMicMuted}
-        onToggleMonitorMuted={handleToggleMonitorMuted}
-        onToggleAudioProcessing={handleToggleAudioProcessing}
-        onSelectMic={handleSelectMic}
-        onSelectSpeaker={handleSelectSpeaker}
-        onToggleRecordOutput={() => void handleToggleRecordOutput()}
-        onCaptureOutputSnapshot={() => void handleCaptureOutputSnapshot()}
-        onStartSession={() => void handleStartSession()}
-        onStopSession={() => void handleStopSession()}
-        onOpenReviewCapture={setActiveReviewCapture}
-        onDiscardCapture={handleDiscardCapture}
-      />
-    );
-  }
+  const studioContextValue: StudioContextValue = {
+    localVideoRef,
+    remoteVideoRef,
+    audioLevels,
+    config,
+    hasVideo,
+    hasVoice,
+    activeSession: activeSession ?? null,
+    sessionStatus,
+    engineStatus: engineStatus ?? null,
+    streamPhase,
+    speechActive,
+    micMuted,
+    camPaused,
+    monitorMuted,
+    isRecordingOutput,
+    recordingDurationS,
+    cameras,
+    microphones,
+    speakers,
+    selectedCameraId,
+    selectedMicId,
+    selectedSpeakerId,
+    isStarting: createSessionMutation.isPending,
+    isStopping: stopSessionMutation.isPending,
+    canGoLive,
+    preflightHint,
+    onSelectCamera: setSelectedCameraId,
+    onToggleCamPaused: handleToggleCamPaused,
+    onToggleMicMuted: handleToggleMicMuted,
+    onToggleMonitorMuted: handleToggleMonitorMuted,
+    onSelectMic: handleSelectMic,
+    onSelectSpeaker: handleSelectSpeaker,
+    onToggleRecordOutput: () => void handleToggleRecordOutput(),
+    onCaptureOutputSnapshot: () => void handleCaptureOutputSnapshot(),
+    onStartSession: () => void handleStartSession(),
+    onStopSession: () => void handleStopSession(),
+  };
 
   return (
-    <div className="flex flex-col gap-6">
-      {noticeBanner ? (
-        <Alert>
-          <AlertDescription>{noticeBanner}</AlertDescription>
-        </Alert>
-      ) : null}
+    <StudioContext.Provider value={studioContextValue}>
+      <div className="flex flex-col gap-6">
+        {noticeBanner ? (
+          <Alert>
+            <AlertDescription>{noticeBanner}</AlertDescription>
+          </Alert>
+        ) : null}
 
-      {errorBanner ? (
-        <Alert variant="destructive">
-          <AlertDescription>{errorBanner}</AlertDescription>
-        </Alert>
-      ) : null}
+        {errorBanner ? (
+          <Alert variant="destructive">
+            <AlertDescription>{errorBanner}</AlertDescription>
+          </Alert>
+        ) : null}
 
-      <div className="grid gap-6 lg:grid-cols-[1fr_360px]">
-        <StudioStage
-          localVideoRef={localVideoRef}
-          remoteVideoRef={remoteVideoRef}
-          hasVideo={hasVideo}
-          hasVoice={hasVoice}
-          orientation={config.orientation}
-          activeSession={activeSession ?? null}
-          sessionStatus={sessionStatus}
-          engineStatus={engineStatus ?? null}
-          streamPhase={streamPhase}
-          inputLevel={inputLevel}
-          outputLevel={outputLevel}
-          speechActive={speechActive}
-          micMuted={micMuted}
-          camPaused={camPaused}
-          monitorMuted={monitorMuted}
-          viewLayout={viewLayout}
-          isRecordingOutput={isRecordingOutput}
-          recordingDurationS={recordingDurationS}
-          cameras={cameras}
-          microphones={microphones}
-          speakers={speakers}
-          selectedCameraId={selectedCameraId}
-          selectedMicId={selectedMicId}
-          selectedSpeakerId={selectedSpeakerId}
-          isStarting={createSessionMutation.isPending}
-          isStopping={stopSessionMutation.isPending}
-          canGoLive={canGoLive}
-          preflightHint={preflightHint}
-          onToggleMicMuted={handleToggleMicMuted}
-          onToggleCamPaused={handleToggleCamPaused}
-          onToggleMonitorMuted={handleToggleMonitorMuted}
-          onToggleRecordOutput={() => void handleToggleRecordOutput()}
-          onCaptureOutputSnapshot={() => void handleCaptureOutputSnapshot()}
-          onSelectCamera={setSelectedCameraId}
-          onSelectMic={handleSelectMic}
-          onSelectSpeaker={handleSelectSpeaker}
-          onStartSession={() => void handleStartSession()}
-          onStopSession={() => void handleStopSession()}
-        />
+        <div className="grid gap-6 lg:grid-cols-[1fr_360px]">
+          <StudioStage />
 
-        <StudioControls
-          config={config}
-          isSessionActive={Boolean(activeSession)}
-          isApplyingConfig={updateConfigMutation.isPending}
-          personas={personas}
-          audioProcessing={audioProcessing}
-          onChange={patchConfig}
-          onSelectCharacter={(id) => void handleSelectCharacter(id)}
-          onPickStyleSuggestion={handlePickStyleSuggestion}
-          onToggleAudioProcessing={handleToggleAudioProcessing}
-        />
+          <StudioControls
+            config={config}
+            isSessionActive={Boolean(activeSession)}
+            isApplyingConfig={updateConfigMutation.isPending}
+            personas={personas}
+            audioProcessing={audioProcessing}
+            onChange={patchConfig}
+            onSelectCharacter={(id) => void handleSelectCharacter(id)}
+            onPickStyleSuggestion={handlePickStyleSuggestion}
+            onToggleAudioProcessing={handleToggleAudioProcessing}
+          />
+        </div>
       </div>
-    </div>
+    </StudioContext.Provider>
   );
 }

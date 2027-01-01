@@ -25,6 +25,18 @@ import {
   resolvePinnedAl2023Arm64Ami,
 } from "./ec2-helpers";
 
+/**
+ * AWS-managed prefix list IDs for `com.amazonaws.global.cloudfront.origin-facing`.
+ * @see https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/LocationsOfEdgeServers.html
+ */
+const CLOUDFRONT_ORIGIN_PREFIX_LISTS: Readonly<Record<string, string>> = {
+  "eu-north-1": "pl-fab65393",
+  "eu-west-1": "pl-4fa04526",
+  "eu-central-1": "pl-a3a144ca",
+  "us-east-1": "pl-3b927c52",
+  "us-west-2": "pl-82a045eb",
+};
+
 interface ComputeStackProps extends cdk.StackProps {
   stage: StageName;
   vpc: ec2.IVpc;
@@ -137,10 +149,24 @@ export class ComputeStack extends cdk.Stack {
       instanceId: serverInstance.instanceId,
     });
 
+    const originVerifySecret = new secretsmanager.Secret(this, "OriginVerifySecret", {
+      description: `Shared CloudFront X-Origin-Verify secret for metamorph ${props.stage}`,
+      generateSecretString: {
+        excludePunctuation: true,
+        passwordLength: 32,
+      },
+      removalPolicy: isProd ? cdk.RemovalPolicy.RETAIN : cdk.RemovalPolicy.DESTROY,
+    });
+
+    const cloudFrontPrefixListId =
+      process.env.CLOUDFRONT_PREFIX_LIST_ID ??
+      CLOUDFRONT_ORIGIN_PREFIX_LISTS[this.region] ??
+      CLOUDFRONT_ORIGIN_PREFIX_LISTS[config.region];
+
     serverInstance.connections.allowFrom(
-      ec2.Peer.anyIpv4(),
+      cloudFrontPrefixListId ? ec2.Peer.prefixList(cloudFrontPrefixListId) : ec2.Peer.anyIpv4(),
       ec2.Port.tcp(80),
-      "Allow HTTP traffic from CloudFront to Nginx",
+      "Allow HTTP traffic from CloudFront origin-facing IPs to Nginx",
     );
     serverInstance.connections.allowFrom(
       ec2.Peer.anyIpv4(),
@@ -175,6 +201,7 @@ export class ComputeStack extends cdk.Stack {
     deployScript.grantRead(serverInstance.role);
     props.database.secret?.grantRead(serverInstance.role);
     appSecrets.grantRead(serverInstance.role);
+    originVerifySecret.grantRead(serverInstance.role);
     logGroup.grantWrite(serverInstance.role);
 
     const ec2DnsSuffix =
@@ -189,11 +216,14 @@ export class ComputeStack extends cdk.Stack {
         origin: new origins.HttpOrigin(originDomain, {
           protocolPolicy: cloudfront.OriginProtocolPolicy.HTTP_ONLY,
           readTimeout: cdk.Duration.seconds(60),
+          customHeaders: {
+            "X-Origin-Verify": originVerifySecret.secretValue.unsafeUnwrap(),
+          },
         }),
         viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
         allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
         cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
-        originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+        originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_AND_CLOUDFRONT_2022,
       },
       priceClass: cloudfront.PriceClass.PRICE_CLASS_100,
     });
@@ -237,6 +267,7 @@ export class ComputeStack extends cdk.Stack {
             `S3_REGION=${config.region}`,
             `DB_SECRET_ARN=${dbSecretArn}`,
             `APP_SECRET_ID=${props.appSecretName}`,
+            `ORIGIN_VERIFY_SECRET_ARN=${originVerifySecret.secretArn}`,
             `LOG_GROUP_NAME=${logGroup.logGroupName}`,
             `COTURN_EXTERNAL_IP=${eip.ref}`,
             "COTURN_PORT=3478",

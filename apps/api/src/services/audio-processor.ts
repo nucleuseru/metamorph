@@ -3,10 +3,11 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { Config, Context, Effect, Layer, Schema } from "effect";
+import { Config, Context, Effect, Layer, Schema, Semaphore } from "effect";
 
 const TARGET_SAMPLE_RATE = "22050";
 const DEFAULT_FFMPEG_TIMEOUT_MS = 30_000;
+const DEFAULT_FFMPEG_CONCURRENCY = 2;
 const WAV_HEADER_BYTES = 44;
 
 export const AUDIO_MIME_EXT: Readonly<Record<string, string>> = {
@@ -147,10 +148,14 @@ const makeAudioProcessor = (options?: {
   readonly ffmpegPath?: string | undefined;
   readonly enabled?: boolean | undefined;
   readonly timeoutMs?: number | undefined;
+  readonly maxConcurrency?: number | undefined;
 }): AudioProcessorShape => {
   const ffmpegPath = options?.ffmpegPath ?? "ffmpeg";
   const enabled = options?.enabled ?? true;
   const timeoutMs = options?.timeoutMs ?? DEFAULT_FFMPEG_TIMEOUT_MS;
+  const semaphore = Semaphore.makeUnsafe(
+    Math.max(1, options?.maxConcurrency ?? DEFAULT_FFMPEG_CONCURRENCY),
+  );
 
   if (!enabled) {
     return {
@@ -160,77 +165,81 @@ const makeAudioProcessor = (options?: {
 
   return {
     convertRefAudioToWav: (input) =>
-      Effect.acquireUseRelease(
-        Effect.tryPromise({
-          try: () => fs.mkdtemp(path.join(os.tmpdir(), "metamorph-audio-")),
-          catch: (cause) =>
-            new AudioProcessingError({
-              message: "Failed to allocate temporary directory for audio processing.",
-              cause,
-            }),
-        }),
-        (tmpDir) =>
-          Effect.gen(function* () {
-            const inExt = resolveSafeInputExtension(input.mimeType, input.filename);
-            const inPath = path.join(tmpDir, `input.${inExt}`);
-            const outPath = path.join(tmpDir, "output.wav");
-
-            yield* Effect.tryPromise({
-              try: () => fs.writeFile(inPath, input.bytes),
-              catch: (cause) =>
-                new AudioProcessingError({
-                  message: "Failed to stage reference audio for processing.",
-                  cause,
-                }),
-            });
-
-            yield* runFfmpeg(
-              ffmpegPath,
-              [
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-nostdin",
-                "-y",
-                "-i",
-                inPath,
-                "-vn",
-                "-sn",
-                "-dn",
-                "-ac",
-                "1",
-                "-ar",
-                TARGET_SAMPLE_RATE,
-                "-c:a",
-                "pcm_s16le",
-                outPath,
-              ],
-              timeoutMs,
-            );
-
-            const outBuffer = yield* Effect.tryPromise({
-              try: () => fs.readFile(outPath),
-              catch: (cause) =>
-                new AudioProcessingError({
-                  message: "Failed to read converted WAV audio output.",
-                  cause,
-                }),
-            });
-
-            if (outBuffer.byteLength <= WAV_HEADER_BYTES) {
-              return yield* new AudioProcessingError({
-                message: "Uploaded reference audio contains no decodable audio samples.",
-              });
-            }
-
-            return {
-              bytes: new Uint8Array(outBuffer),
-              mimeType: "audio/wav",
-              filename: toWavFilename(input.filename),
-            };
+      semaphore.withPermits(1)(
+        Effect.acquireUseRelease(
+          Effect.tryPromise({
+            try: () => fs.mkdtemp(path.join(os.tmpdir(), "metamorph-audio-")),
+            catch: (cause) =>
+              new AudioProcessingError({
+                message: "Failed to allocate temporary directory for audio processing.",
+                cause,
+              }),
           }),
-        (tmpDir) =>
-          Effect.promise(() => fs.rm(tmpDir, { recursive: true, force: true })).pipe(Effect.ignore),
+          (tmpDir) =>
+            Effect.gen(function* () {
+              const inExt = resolveSafeInputExtension(input.mimeType, input.filename);
+              const inPath = path.join(tmpDir, `input.${inExt}`);
+              const outPath = path.join(tmpDir, "output.wav");
+
+              yield* Effect.tryPromise({
+                try: () => fs.writeFile(inPath, input.bytes),
+                catch: (cause) =>
+                  new AudioProcessingError({
+                    message: "Failed to stage reference audio for processing.",
+                    cause,
+                  }),
+              });
+
+              yield* runFfmpeg(
+                ffmpegPath,
+                [
+                  "-hide_banner",
+                  "-loglevel",
+                  "error",
+                  "-nostdin",
+                  "-y",
+                  "-i",
+                  inPath,
+                  "-vn",
+                  "-sn",
+                  "-dn",
+                  "-ac",
+                  "1",
+                  "-ar",
+                  TARGET_SAMPLE_RATE,
+                  "-c:a",
+                  "pcm_s16le",
+                  outPath,
+                ],
+                timeoutMs,
+              );
+
+              const outBuffer = yield* Effect.tryPromise({
+                try: () => fs.readFile(outPath),
+                catch: (cause) =>
+                  new AudioProcessingError({
+                    message: "Failed to read converted WAV audio output.",
+                    cause,
+                  }),
+              });
+
+              if (outBuffer.byteLength <= WAV_HEADER_BYTES) {
+                return yield* new AudioProcessingError({
+                  message: "Uploaded reference audio contains no decodable audio samples.",
+                });
+              }
+
+              return {
+                bytes: new Uint8Array(outBuffer),
+                mimeType: "audio/wav",
+                filename: toWavFilename(input.filename),
+              };
+            }),
+          (tmpDir) =>
+            Effect.promise(() => fs.rm(tmpDir, { recursive: true, force: true })).pipe(
+              Effect.ignore,
+            ),
+        ),
       ),
   };
 };

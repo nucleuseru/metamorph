@@ -1,4 +1,4 @@
-"""EdDSA (Ed25519) JWKS-based JWT authentication for HTTP and WebSocket routes."""
+"""EdDSA (Ed25519) JWKS-based JWT authentication for HTTP and WebRTC routes."""
 
 from __future__ import annotations
 
@@ -17,12 +17,11 @@ JWT_LEEWAY_S = 10
 
 
 class AuthError(Exception):
-    """Authentication or authorization failure with HTTP and WS close codes."""
+    """Authentication or authorization failure with an HTTP status code."""
 
-    def __init__(self, status_code: int, ws_code: int, detail: str) -> None:
+    def __init__(self, status_code: int, detail: str) -> None:
         super().__init__(detail)
         self.status_code = status_code
-        self.ws_code = ws_code
         self.detail = detail
 
 
@@ -70,9 +69,9 @@ class JWTAuthenticator:
     def verify_token(self, token: str) -> JWTClaims:
         """Decode and validate an EdDSA JWT, returning parsed `JWTClaims`."""
         if self._jwk_client is None:
-            raise AuthError(401, 4001, "JWKS verification is not configured on this instance.")
+            raise AuthError(401, "JWKS verification is not configured on this instance.")
         if not token or not token.strip():
-            raise AuthError(401, 4001, "Missing JWT token.")
+            raise AuthError(401, "Missing JWT token.")
         token = token.strip()
 
         decode_kwargs: dict[str, Any] = {
@@ -94,15 +93,15 @@ class JWTAuthenticator:
         try:
             payload: dict[str, Any] = jwt.decode(token, key=signing_key, **decode_kwargs)
         except InvalidTokenError as exc:
-            raise AuthError(401, 4001, f"Invalid JWT: {exc}") from exc
+            raise AuthError(401, f"Invalid JWT: {exc}") from exc
 
         sub = payload.get("sub")
         if not isinstance(sub, str) or not sub.strip():
-            raise AuthError(401, 4001, "JWT missing valid 'sub' claim.")
+            raise AuthError(401, "JWT missing valid 'sub' claim.")
         sub = sub.strip()
 
         if self._bound_user_id is not None and sub != self._bound_user_id:
-            raise AuthError(403, 4003, "Token subject does not match dedicated instance user.")
+            raise AuthError(403, "Token subject does not match dedicated instance user.")
 
         raw_aud = payload.get("aud")
         aud: str | None = None
@@ -129,37 +128,36 @@ class JWTAuthenticator:
     def _resolve_signing_key(self, token: str) -> Any:
         """Pick the verification key from JWKS by `kid`."""
         if self._jwk_client is None:
-            raise AuthError(401, 4001, "JWKS verification is not configured on this instance.")
+            raise AuthError(401, "JWKS verification is not configured on this instance.")
         try:
             return self._jwk_client.get_signing_key_from_jwt(token).key
         except (PyJWKClientError, PyJWKError, InvalidTokenError) as exc:
-            raise AuthError(401, 4001, f"Invalid JWT: {exc}") from exc
+            raise AuthError(401, f"Invalid JWT: {exc}") from exc
 
     def _validate_modalities(self, raw_modalities: object) -> tuple[Modality, ...]:
         enabled = self._settings.enabled_modalities
         if not enabled:
-            raise AuthError(403, 4003, "No modalities are enabled on this instance.")
+            raise AuthError(403, "No modalities are enabled on this instance.")
         if raw_modalities is None:
             return enabled
         if not isinstance(raw_modalities, list) or not raw_modalities:
-            raise AuthError(403, 4003, "JWT 'modalities' claim must be a non-empty list.")
+            raise AuthError(403, "JWT 'modalities' claim must be a non-empty list.")
 
         validated: list[Modality] = []
         for item in raw_modalities:
             if item not in ("voice", "video"):
-                raise AuthError(403, 4003, f"Unsupported modality in JWT: {item!r}")
+                raise AuthError(403, f"Unsupported modality in JWT: {item!r}")
             modality: Modality = "voice" if item == "voice" else "video"
             if modality not in enabled:
                 raise AuthError(
                     403,
-                    4003,
                     f"Modality '{modality}' is not enabled on this instance "
                     f"(enabled={list(enabled)}).",
                 )
             if modality not in validated:
                 validated.append(modality)
         if not validated:
-            raise AuthError(403, 4003, "JWT 'modalities' claim did not match any enabled modality.")
+            raise AuthError(403, "JWT 'modalities' claim did not match any enabled modality.")
         return tuple(validated)
 
 

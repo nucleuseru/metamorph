@@ -612,8 +612,6 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WebRTC Signaling", (
         modalities: ["voice", "video"],
         prompt: "Updated cyberpunk suit",
         refImageAssetId: imgAsset.id,
-        videoConfig: { enabled: true },
-        audioConfig: { enabled: true },
       }),
     });
     assert.equal(personaRes.status, 201);
@@ -674,8 +672,8 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WebRTC Signaling", (
     assert.ok(session.connection.iceServersExpiresAt);
     assert.equal(session.initialConfig.prompt, "Updated cyberpunk suit");
     assert.ok(session.initialConfig.refImageUrl?.includes(imgAsset.id));
-    assert.deepEqual(session.initialConfig.video, { enabled: true });
-    assert.deepEqual(session.initialConfig.audio, { enabled: true });
+    assert.equal(session.initialConfig.video, null);
+    assert.equal(session.initialConfig.audio, null);
 
     // Verify unified EdDSA JWT claims
     const claims = await Effect.runPromise(
@@ -695,23 +693,33 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WebRTC Signaling", (
 
     await waitForReadySession("user-3", session.id);
 
-    // GET /sessions/active and GET /sessions/:id preserve persona video/audio configs
+    // GET /sessions/active and GET /sessions/:id return session state (and includeCredentials=false skips token/ICE minting)
     const activeRes = await fetch(apiUrl("/sessions/active"), {
       headers: { "x-test-user": "user-3" },
     });
     assert.equal(activeRes.status, 200);
     const activeJson = (await activeRes.json()) as typeof session;
     assert.equal(activeJson.status, "ready");
-    assert.deepEqual(activeJson.initialConfig.video, { enabled: true });
-    assert.deepEqual(activeJson.initialConfig.audio, { enabled: true });
+    assert.ok(activeJson.connection.token);
+    assert.equal(activeJson.initialConfig.video, null);
+    assert.equal(activeJson.initialConfig.audio, null);
+
+    const lightActiveRes = await fetch(apiUrl("/sessions/active?includeCredentials=false"), {
+      headers: { "x-test-user": "user-3" },
+    });
+    assert.equal(lightActiveRes.status, 200);
+    const lightActiveJson = (await lightActiveRes.json()) as typeof session;
+    assert.equal(lightActiveJson.status, "ready");
+    assert.equal(lightActiveJson.connection.token, null);
+    assert.equal(lightActiveJson.connection.iceServers.length, 0);
 
     const getRes = await fetch(apiUrl(`/sessions/${session.id}`), {
       headers: { "x-test-user": "user-3" },
     });
     assert.equal(getRes.status, 200);
     const getJson = (await getRes.json()) as typeof session;
-    assert.deepEqual(getJson.initialConfig.video, { enabled: true });
-    assert.deepEqual(getJson.initialConfig.audio, { enabled: true });
+    assert.equal(getJson.initialConfig.video, null);
+    assert.equal(getJson.initialConfig.audio, null);
 
     await fetch(apiUrl(`/sessions/${session.id}`), {
       method: "DELETE",

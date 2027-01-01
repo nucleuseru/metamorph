@@ -30,9 +30,13 @@ import { AppOrchestratorLayer } from "./services/orchestrator.ts";
 import { ObjectStorage } from "./services/storage.ts";
 import { TurnService } from "./services/turn.ts";
 
-const ApiRoutes = HttpApiBuilder.layer(Api, {
-  openapiPath: "/openapi.json",
-}).pipe(
+const docsEnabled =
+  process.env["NODE_ENV"] !== "production" || process.env["ENABLE_API_DOCS"] === "true";
+
+const ApiRoutes = HttpApiBuilder.layer(
+  Api,
+  docsEnabled ? { openapiPath: "/openapi.json" } : undefined,
+).pipe(
   Layer.provide(SystemHandlers),
   Layer.provide(AccountHandlers),
   Layer.provide(AssetsHandlers),
@@ -42,9 +46,11 @@ const ApiRoutes = HttpApiBuilder.layer(Api, {
   Layer.provide(AuthMiddlewareLayer),
 );
 
-const DocsRoute = HttpApiScalar.layer(Api, {
-  path: "/docs",
-});
+const DocsRoute: Layer.Layer<never, never, HttpRouter.HttpRouter> = docsEnabled
+  ? HttpApiScalar.layer(Api, {
+      path: "/docs",
+    })
+  : Layer.empty;
 
 /**
  * All application routes. Leaves service dependencies (`Auth`, `EngineTokenService`,

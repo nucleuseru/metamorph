@@ -1,4 +1,4 @@
-import type { AudioStartConfig, Modality, VideoStartConfig } from "@metamorph/shared";
+import type { Modality } from "@metamorph/shared";
 import { and, desc, eq } from "drizzle-orm";
 import { Clock, Context, Effect, Layer, Ref } from "effect";
 
@@ -21,8 +21,6 @@ export interface PersonaRecord {
   readonly prompt: string | null;
   readonly refImageAssetId: string | null;
   readonly refAudioAssetId: string | null;
-  readonly videoConfig: VideoStartConfig | null;
-  readonly audioConfig: AudioStartConfig | null;
   readonly createdAt: Date;
   readonly updatedAt: Date;
 }
@@ -36,8 +34,6 @@ interface CreatePersonaInput {
   readonly prompt: string | null;
   readonly refImageAssetId: string | null;
   readonly refAudioAssetId: string | null;
-  readonly videoConfig: VideoStartConfig | null;
-  readonly audioConfig: AudioStartConfig | null;
 }
 
 interface UpdatePersonaInput {
@@ -47,8 +43,6 @@ interface UpdatePersonaInput {
   readonly prompt?: string | null | undefined;
   readonly refImageAssetId?: string | null | undefined;
   readonly refAudioAssetId?: string | null | undefined;
-  readonly videoConfig?: VideoStartConfig | null | undefined;
-  readonly audioConfig?: AudioStartConfig | null | undefined;
 }
 
 const buildPersonaPatch = (patch: UpdatePersonaInput) => ({
@@ -58,8 +52,6 @@ const buildPersonaPatch = (patch: UpdatePersonaInput) => ({
   ...(patch.prompt !== undefined ? { prompt: patch.prompt } : {}),
   ...(patch.refImageAssetId !== undefined ? { refImageAssetId: patch.refImageAssetId } : {}),
   ...(patch.refAudioAssetId !== undefined ? { refAudioAssetId: patch.refAudioAssetId } : {}),
-  ...(patch.videoConfig !== undefined ? { videoConfig: patch.videoConfig } : {}),
-  ...(patch.audioConfig !== undefined ? { audioConfig: patch.audioConfig } : {}),
 });
 
 interface PersonaRepositoryShape {
@@ -142,8 +134,6 @@ export class PersonaRepository extends Context.Service<PersonaRepository, Person
               prompt: input.prompt,
               refImageAssetId: input.refImageAssetId,
               refAudioAssetId: input.refAudioAssetId,
-              videoConfig: input.videoConfig,
-              audioConfig: input.audioConfig,
             })
             .returning()
             .pipe(

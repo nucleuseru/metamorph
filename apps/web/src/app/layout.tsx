@@ -32,10 +32,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       lang="en"
       className={cn("dark h-full antialiased", inter.variable, jetbrainsMono.variable)}
     >
-      <body
-        cz-shortcut-listen="true"
-        className="flex min-h-full flex-col bg-background font-sans font-medium text-foreground"
-      >
+      <body className="flex min-h-full flex-col bg-background font-sans font-medium text-foreground">
         <Providers>{children}</Providers>
       </body>
     </html>

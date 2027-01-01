@@ -90,10 +90,10 @@ describe("GPU providers & failover", () => {
         const vastai = yield* makeVastAiProvider({
           apiKey: "vast_test",
           resolveCacheUrl: (key) => {
-            assert.equal(key, "engine-cache/compile/rtx-pro-6000-ws-1248x720.tar.zst");
+            assert.equal(key, "engine-cache/compile/v1-latest-rtx-pro-6000-ws-1248x720.tar.zst");
             return Effect.succeed({
               downloadUrl:
-                "https://s3.example.com/engine-cache/compile/rtx-pro-6000-ws-1248x720.tar.zst",
+                "https://s3.example.com/engine-cache/compile/v1-latest-rtx-pro-6000-ws-1248x720.tar.zst",
             });
           },
         });
@@ -124,7 +124,7 @@ describe("GPU providers & failover", () => {
         assert.equal(provisioned.httpUrl, null);
         assert.equal(
           putAskEnv?.["ENGINE_VIDEO_COMPILE_CACHE_URL"],
-          "https://s3.example.com/engine-cache/compile/rtx-pro-6000-ws-1248x720.tar.zst",
+          "https://s3.example.com/engine-cache/compile/v1-latest-rtx-pro-6000-ws-1248x720.tar.zst",
         );
 
         const status = yield* vastai.getStatus("77711");
@@ -171,10 +171,10 @@ describe("GPU providers & failover", () => {
         const vastai = yield* makeVastAiProvider({
           apiKey: "vast_test",
           resolveCacheUrl: (key) => {
-            assert.equal(key, "engine-cache/compile/rtx-pro-6000-ws-1248x720.tar.zst");
+            assert.equal(key, "engine-cache/compile/v1-latest-rtx-pro-6000-ws-1248x720.tar.zst");
             return Effect.succeed({
               downloadUrl:
-                "https://s3.example.com/engine-cache/compile/rtx-pro-6000-ws-1248x720.tar.zst",
+                "https://s3.example.com/engine-cache/compile/v1-latest-rtx-pro-6000-ws-1248x720.tar.zst",
             });
           },
         });
@@ -271,10 +271,10 @@ describe("GPU providers & failover", () => {
         const vastai = yield* makeVastAiProvider({
           apiKey: "vast_test",
           resolveCacheUrl: (key) => {
-            assert.equal(key, "engine-cache/compile/rtx-pro-6000-s-1248x720.tar.zst");
+            assert.equal(key, "engine-cache/compile/v1-latest-rtx-pro-6000-s-1248x720.tar.zst");
             return Effect.succeed({
               downloadUrl:
-                "https://s3.example.com/engine-cache/compile/rtx-pro-6000-s-1248x720.tar.zst",
+                "https://s3.example.com/engine-cache/compile/v1-latest-rtx-pro-6000-s-1248x720.tar.zst",
             });
           },
         });

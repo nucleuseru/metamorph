@@ -1,15 +1,16 @@
 import {
-  AudioStartConfig,
+  CreateSessionRequest,
   EngineConfigUpdateResponse,
-  IceServerConfig,
-  Modality,
-  OrchestratedSessionStatus,
-  ProviderName,
-  SessionConnectionMode,
+  HotSwapConfigRequest,
+  SessionDetailResponse,
   SessionEngineStatusResponse,
   SessionEvent,
-  VideoOrientation,
-  VideoStartConfig,
+  SessionIceServersResponse,
+  SessionListResponse,
+  SessionTokenRequest,
+  SessionTokenResponse,
+  SessionWebRtcIceRestartRequest,
+  SessionWebRtcOfferRequest,
   WebRtcAnswerResponse,
   WebRtcIceCandidateRequest,
   WebRtcIceRestartResponse,
@@ -29,113 +30,7 @@ import {
   UnprocessableEntity,
 } from "./errors.ts";
 
-const CreateSessionRequest = Schema.Struct({
-  modalities: Schema.optionalKey(Schema.NonEmptyArray(Modality)),
-  orientation: Schema.optionalKey(VideoOrientation),
-  personaId: Schema.optionalKey(Schema.String),
-  prompt: Schema.optionalKey(Schema.String),
-  refImageAssetId: Schema.optionalKey(Schema.String),
-  refAudioAssetId: Schema.optionalKey(Schema.String),
-  refImageUrl: Schema.optionalKey(Schema.String),
-  refAudioUrl: Schema.optionalKey(Schema.String),
-  video: Schema.optionalKey(VideoStartConfig),
-  audio: Schema.optionalKey(AudioStartConfig),
-  providerOverride: Schema.optionalKey(ProviderName),
-  preferredRegions: Schema.optionalKey(Schema.Array(Schema.String)),
-});
-
-const SessionConnectionInfo = Schema.Struct({
-  mode: SessionConnectionMode,
-  signalingUrl: Schema.String,
-  httpUrl: Schema.NullOr(Schema.String),
-  iceServers: Schema.Array(IceServerConfig),
-  iceServersExpiresAt: Schema.NullOr(Schema.String),
-  token: Schema.NullOr(Schema.String),
-  tokenExpiresAt: Schema.NullOr(Schema.String),
-});
-
-const SessionInitialConfig = Schema.Struct({
-  prompt: Schema.NullOr(Schema.String),
-  refImageUrl: Schema.NullOr(Schema.String),
-  refAudioUrl: Schema.NullOr(Schema.String),
-  video: Schema.NullOr(VideoStartConfig),
-  audio: Schema.NullOr(AudioStartConfig),
-});
-
-export const SessionDetailResponse = Schema.Struct({
-  id: Schema.String,
-  userId: Schema.String,
-  personaId: Schema.NullOr(Schema.String),
-  status: OrchestratedSessionStatus,
-  modalities: Schema.Array(Modality),
-  provider: ProviderName,
-  gpuType: Schema.String,
-  image: Schema.String,
-  hourlyRateUsd: Schema.NullOr(Schema.Finite),
-  idleTimeoutS: Schema.Int,
-  disconnectTimeoutS: Schema.Int,
-  maxDurationS: Schema.Int,
-  failureReason: Schema.NullOr(Schema.String),
-  activeSeconds: Schema.Int,
-  estimatedCostUsd: Schema.Finite,
-  readyAt: Schema.NullOr(Schema.String),
-  connectedAt: Schema.NullOr(Schema.String),
-  disconnectedAt: Schema.NullOr(Schema.String),
-  endedAt: Schema.NullOr(Schema.String),
-  createdAt: Schema.String,
-  updatedAt: Schema.String,
-  connection: SessionConnectionInfo,
-  initialConfig: SessionInitialConfig,
-});
-export type SessionDetailResponse = typeof SessionDetailResponse.Type;
-
-const SessionListResponse = Schema.Struct({
-  sessions: Schema.Array(SessionDetailResponse),
-});
-
-const SessionTokenRequest = Schema.Struct({
-  modalities: Schema.optionalKey(Schema.NonEmptyArray(Modality)),
-  ttlSeconds: Schema.optionalKey(Schema.Int),
-});
-
-const SessionTokenResponse = Schema.Struct({
-  token: Schema.String,
-  expiresAt: Schema.String,
-  instanceId: Schema.String,
-  modalities: Schema.Array(Modality),
-});
-
-export const HotSwapConfigRequest = Schema.Struct({
-  personaId: Schema.optionalKey(Schema.String),
-  prompt: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  refImageAssetId: Schema.optionalKey(Schema.String),
-  refAudioAssetId: Schema.optionalKey(Schema.String),
-  refImageUrl: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  refImageBase64: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  clearRefImage: Schema.optionalKey(Schema.Boolean),
-  refAudioUrl: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  refAudioBase64: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  video: Schema.optionalKey(Schema.NullOr(VideoStartConfig)),
-  audio: Schema.optionalKey(Schema.NullOr(AudioStartConfig)),
-});
-export type HotSwapConfigRequest = typeof HotSwapConfigRequest.Type;
-
-const SessionWebRtcOfferRequest = Schema.Struct({
-  sdp: Schema.String,
-  type: Schema.optionalKey(Schema.Literal("offer")),
-  config: Schema.optionalKey(HotSwapConfigRequest),
-});
-
-const SessionWebRtcIceRestartRequest = Schema.Struct({
-  peer_id: Schema.String,
-  sdp: Schema.String,
-  type: Schema.optionalKey(Schema.Literal("offer")),
-});
-
-const SessionIceServersResponse = Schema.Struct({
-  iceServers: Schema.Array(IceServerConfig),
-  expiresAt: Schema.String,
-});
+export { HotSwapConfigRequest, SessionDetailResponse };
 
 export class SessionsGroup extends HttpApiGroup.make("sessions")
   .add(
@@ -156,6 +51,9 @@ export class SessionsGroup extends HttpApiGroup.make("sessions")
   )
   .add(
     HttpApiEndpoint.get("active", "/active", {
+      query: {
+        includeCredentials: Schema.optionalKey(Schema.Boolean),
+      },
       success: Schema.NullOr(SessionDetailResponse),
     }),
   )

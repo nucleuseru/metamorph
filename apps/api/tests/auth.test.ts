@@ -32,9 +32,6 @@ describe("HTTP routes", () => {
     trustedOrigins: ["http://localhost:3000"],
     googleClientId: "google-id",
     googleClientSecret: "google-secret",
-    jwtIssuer: "http://localhost:3001",
-    jwtAudience: "http://localhost:3001",
-    jwtExpirationTime: "15m",
   });
 
   const infraLayer = Layer.mergeAll(
@@ -147,9 +144,6 @@ describe("Cookie attributes for cross-site vs local deployments", () => {
       trustedOrigins: ["https://app.example.com"],
       googleClientId: "google-id",
       googleClientSecret: "google-secret",
-      jwtIssuer: "https://d123.cloudfront.net",
-      jwtAudience: "https://d123.cloudfront.net",
-      jwtExpirationTime: "15m",
     });
     const crossSiteCookies = await requestSignInCookies(
       crossSiteAuth,
@@ -170,9 +164,6 @@ describe("Cookie attributes for cross-site vs local deployments", () => {
       trustedOrigins: ["http://localhost:3000"],
       googleClientId: "google-id",
       googleClientSecret: "google-secret",
-      jwtIssuer: "http://localhost:3001",
-      jwtAudience: "http://localhost:3001",
-      jwtExpirationTime: "15m",
     });
     const localCookies = await requestSignInCookies(
       localAuth,

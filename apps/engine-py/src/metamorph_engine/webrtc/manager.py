@@ -117,6 +117,7 @@ class WebRtcSessionController:
         self._session_manager = session_manager
         self._transport_factory = transport_factory or _default_transport_factory
         self._lock = asyncio.Lock()
+        self._offer_lock = asyncio.Lock()
         self._active: _ActivePeer | None = None
 
     @property
@@ -303,7 +304,10 @@ class WebRtcSessionController:
 
         if msg_type == "auth_refresh":
             try:
-                new_claims = self._authenticator.verify_token(str(payload.get("token") or ""))
+                new_claims = await asyncio.to_thread(
+                    self._authenticator.verify_token,
+                    str(payload.get("token") or ""),
+                )
                 peer.claims = new_claims
                 self._schedule_expiry_watchdog(peer)
                 await peer.transport.send_control(self._auth_ok_payload(new_claims))
@@ -379,6 +383,14 @@ class WebRtcSessionController:
         claims: JWTClaims,
     ) -> WebRtcAnswerResponse:
         """Accept a browser SDP offer, supersede any stale peer, and start streaming."""
+        async with self._offer_lock:
+            return await self._handle_offer_locked(req, claims)
+
+    async def _handle_offer_locked(
+        self,
+        req: WebRtcOfferRequest,
+        claims: JWTClaims,
+    ) -> WebRtcAnswerResponse:
         if self._lifecycle.state == LifecycleState.BOOTING:
             raise WebRtcNotReadyError("Instance is still warming up.")
         if self._lifecycle.state == LifecycleState.SHUTTING_DOWN:
@@ -440,6 +452,7 @@ class WebRtcSessionController:
         lease_id = await self._lifecycle.register_connection(claims.sub, _supersede)
 
         patch = req.config or SessionConfigPatch()
+        stream: EngineStreamSession | None = None
         try:
 
             async def _push_video(frame: VideoFrameOut, pts_ns: int, duration_ns: int) -> None:
@@ -493,8 +506,9 @@ class WebRtcSessionController:
                 audio_out_sample_rate=audio_out_sr,
             )
         except Exception:
-            with contextlib.suppress(Exception):
-                await self._session_manager.stop_stream(None)
+            if stream is not None:
+                with contextlib.suppress(Exception):
+                    await self._session_manager.stop_stream(stream)
             with contextlib.suppress(Exception):
                 await transport.close()
             await self._lifecycle.release_connection(lease_id, reason="webrtc_offer_failed")

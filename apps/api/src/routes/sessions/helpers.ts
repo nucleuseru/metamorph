@@ -8,6 +8,7 @@ import { Config, Effect } from "effect";
 
 import {
   BadGateway,
+  BadRequest,
   Conflict,
   Forbidden,
   NotFound,
@@ -21,11 +22,7 @@ import {
   assertSessionControllable,
   type EngineInstanceRecord,
 } from "../../orchestrator/index.ts";
-import {
-  AssetRepository,
-  PersonaRepository,
-  type PersonaRecord,
-} from "../../repositories/index.ts";
+import { AssetRepository, PersonaRepository } from "../../repositories/index.ts";
 import { EngineTokenService } from "../../services/engine-tokens.ts";
 import { ObjectStorage } from "../../services/storage.ts";
 import { TurnService } from "../../services/turn.ts";
@@ -65,6 +62,85 @@ export const makeSessionHelpers = Effect.gen(function* () {
     Config.orElse(() => Config.String("BETTER_AUTH_URL")),
     Config.withDefault("http://localhost:3001"),
   )).replace(/\/+$/, "");
+
+  const configuredAllowedAssetHosts = yield* Config.String("ENGINE_ALLOWED_ASSET_HOSTS").pipe(
+    Config.withDefault(""),
+  );
+  const configuredS3Bucket = yield* Config.String("S3_BUCKET").pipe(Config.withDefault(""));
+  const configuredS3Region = yield* Config.String("S3_REGION").pipe(Config.withDefault(""));
+
+  const allowedAssetHosts: ReadonlyArray<string> = (() => {
+    const hosts = new Set<string>();
+    for (const raw of configuredAllowedAssetHosts.split(",")) {
+      const normalized = raw.trim().toLowerCase();
+      if (normalized) hosts.add(normalized);
+    }
+    if (configuredS3Bucket.trim()) {
+      const bucket = configuredS3Bucket.trim().toLowerCase();
+      hosts.add(`${bucket}.s3.amazonaws.com`);
+      if (configuredS3Region.trim()) {
+        hosts.add(`${bucket}.s3.${configuredS3Region.trim().toLowerCase()}.amazonaws.com`);
+      }
+    }
+    if (hosts.size > 0) {
+      try {
+        hosts.add(new URL(apiPublicBase).hostname.toLowerCase());
+      } catch {
+        // Ignore malformed local base URL
+      }
+    }
+    return [...hosts];
+  })();
+
+  const BLOCKED_METADATA_HOSTS = new Set([
+    "169.254.169.254",
+    "metadata.google.internal",
+    "metadata.goog",
+    "fd00:ec2::254",
+    "[fd00:ec2::254]",
+    "::ffff:169.254.169.254",
+    "[::ffff:169.254.169.254]",
+    "0.0.0.0",
+  ]);
+
+  const validateAssetUrl = (
+    rawUrl: string | null | undefined,
+    fieldName: string,
+  ): Effect.Effect<void, BadRequest> => {
+    if (!rawUrl) return Effect.void;
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return Effect.fail(new BadRequest({ message: `Invalid URL provided for '${fieldName}'.` }));
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return Effect.fail(
+        new BadRequest({ message: `'${fieldName}' must use http or https scheme.` }),
+      );
+    }
+    const hostname = parsed.hostname.toLowerCase();
+    if (BLOCKED_METADATA_HOSTS.has(hostname) || hostname.startsWith("169.254.")) {
+      return Effect.fail(
+        new BadRequest({ message: `'${fieldName}' targets a blocked network host.` }),
+      );
+    }
+    if (allowedAssetHosts.length > 0) {
+      const allowed = allowedAssetHosts.some((pattern) =>
+        pattern.startsWith("*.")
+          ? hostname.endsWith(pattern.slice(1)) && hostname.length > pattern.length - 1
+          : hostname === pattern,
+      );
+      if (!allowed) {
+        return Effect.fail(
+          new BadRequest({
+            message: `'${fieldName}' host '${hostname}' is not in the allowed asset host list.`,
+          }),
+        );
+      }
+    }
+    return Effect.void;
+  };
 
   const resolveSignedAssetUrl = Effect.fnUntraced(function* (
     userId: string,
@@ -121,37 +197,27 @@ export const makeSessionHelpers = Effect.gen(function* () {
       readonly explicitRefAudioUrl?: string | null | undefined;
     },
   ): Effect.fn.Return<SessionDetailResponse> {
-    const shouldHydratePersonaConfigs =
-      options?.includeToken !== false &&
-      record.personaId !== null &&
-      (options?.video === undefined || options?.audio === undefined);
+    const hydratedVideo = options?.video ?? null;
+    const hydratedAudio = options?.audio ?? null;
 
-    const persona: PersonaRecord | null = shouldHydratePersonaConfigs
-      ? yield* personas
-          .getByIdForUser(record.personaId!, record.userId)
-          .pipe(Effect.orElseSucceed(() => null))
-      : null;
-
-    const hydratedVideo =
-      options?.video !== undefined
-        ? options.video
-        : record.modalities.includes("video")
-          ? (persona?.videoConfig ?? null)
-          : null;
-    const hydratedAudio =
-      options?.audio !== undefined
-        ? options.audio
-        : record.modalities.includes("voice")
-          ? (persona?.audioConfig ?? null)
-          : null;
-
-    const [refImageUrl, refAudioUrl] = yield* Effect.all([
-      resolveOptionalSignedUrl(record.refImageAssetId, record.userId, options?.explicitRefImageUrl),
-      resolveOptionalSignedUrl(record.refAudioAssetId, record.userId, options?.explicitRefAudioUrl),
-    ]);
+    const includeCredentials = options?.includeToken !== false;
+    const [refImageUrl, refAudioUrl] = includeCredentials
+      ? yield* Effect.all([
+          resolveOptionalSignedUrl(
+            record.refImageAssetId,
+            record.userId,
+            options?.explicitRefImageUrl,
+          ),
+          resolveOptionalSignedUrl(
+            record.refAudioAssetId,
+            record.userId,
+            options?.explicitRefAudioUrl,
+          ),
+        ])
+      : [options?.explicitRefImageUrl ?? null, options?.explicitRefAudioUrl ?? null];
 
     const shouldMintCredentials =
-      options?.includeToken !== false && !TERMINAL_SESSION_STATUSES.has(record.status);
+      includeCredentials && !TERMINAL_SESSION_STATUSES.has(record.status);
     const signalingUrl = `${apiPublicBase}/sessions/${encodeURIComponent(record.id)}/webrtc`;
     const clientCountry = shouldMintCredentials ? yield* getClientCountryFromRequest : undefined;
 
@@ -263,18 +329,14 @@ export const makeSessionHelpers = Effect.gen(function* () {
       payload.refImageUrl !== undefined ? payload.refImageUrl : (signedImgUrl ?? undefined);
     const patchRefAudioUrl =
       payload.refAudioUrl !== undefined ? payload.refAudioUrl : (signedAudUrl ?? undefined);
-    const patchVideo =
-      payload.video !== undefined
-        ? payload.video
-        : hasVideo
-          ? (personaRecord?.videoConfig ?? undefined)
-          : undefined;
-    const patchAudio =
-      payload.audio !== undefined
-        ? payload.audio
-        : hasVoice
-          ? (personaRecord?.audioConfig ?? undefined)
-          : undefined;
+    if (payload.refImageUrl !== undefined) {
+      yield* validateAssetUrl(payload.refImageUrl, "refImageUrl");
+    }
+    if (payload.refAudioUrl !== undefined) {
+      yield* validateAssetUrl(payload.refAudioUrl, "refAudioUrl");
+    }
+    const patchVideo = payload.video !== undefined ? payload.video : undefined;
+    const patchAudio = payload.audio !== undefined ? payload.audio : undefined;
 
     const patch: SessionConfigPatch = {
       ...(patchPrompt !== undefined ? { prompt: patchPrompt } : {}),
@@ -315,6 +377,7 @@ export const makeSessionHelpers = Effect.gen(function* () {
       .pipe(Effect.orDie);
 
   return {
+    validateAssetUrl,
     resolveSignedAssetUrl,
     resolveConfigPatch,
     getOwnedSession,

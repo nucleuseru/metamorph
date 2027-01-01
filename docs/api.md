@@ -23,9 +23,8 @@
 - `GET /me` — Current user (`id`, `email`, `name`, `emailVerified`, `image`); requires a Better Auth session (cookie) and returns `401` otherwise
 - `ALL /api/auth/*` — [Better Auth](https://better-auth.com) handler:
   - Google: `POST /api/auth/sign-in/social` with `{ "provider": "google" }` (callback `/api/auth/callback/google`)
-  - Better Auth JWT: `GET /api/auth/token` and `GET /api/auth/jwks`
-- `GET /openapi.json` — Generated OpenAPI specification
-- `GET /docs` — Scalar API documentation UI
+- `GET /openapi.json` — Generated OpenAPI specification (enabled in dev, or in production when `ENABLE_API_DOCS=true`)
+- `GET /docs` — Scalar API documentation UI (enabled in dev, or in production when `ENABLE_API_DOCS=true`)
 
 ### Reference Assets (`/assets`, Authenticated)
 
@@ -36,8 +35,8 @@
 
 ### Personas / Presets (`/personas`, Authenticated)
 
-- `POST /personas` — Create a reusable persona (`name`, `modalities`, `prompt`, `refImageAssetId`, `refAudioAssetId`, `videoConfig`, `audioConfig`).
-- `GET /personas` — List user personas with hydrated signed asset URLs.
+- `POST /personas` — Create a reusable persona (`name`, `modalities`, `prompt`, `refImageAssetId`, `refAudioAssetId`).
+- `GET /personas` — List user personas with batch-hydrated signed asset URLs.
 - `GET /personas/:id` — Get single persona.
 - `PATCH /personas/:id` — Update persona fields/assets.
 - `DELETE /personas/:id` — Delete persona.
@@ -46,7 +45,7 @@
 
 - `POST /sessions` — Provision on-demand dedicated GPU/local engine instances (1 active session per user; `409` on conflict). Accepts `modalities` (`["voice"]`, `["video"]`, or `["voice", "video"]`), optional `orientation` (`"landscape"` `1248x720@16` | `"portrait"` `720x1248@16` on RTX PRO 6000), optional `personaId`, reference assets/URLs, and initial config. Returns session metadata, `connection` info (`mode`: `"webrtc"`, `signalingUrl`, `httpUrl`, `iceServers`, `iceServersExpiresAt`, `token`, `tokenExpiresAt`), and `initialConfig`.
 - `GET /sessions?includeEnded=&limit=` — List user sessions.
-- `GET /sessions/active` — Get the current active session (`null` if none).
+- `GET /sessions/active?includeCredentials=` — Get the current active session (`null` if none); pass `includeCredentials=false` for lightweight status checks that skip JWT/TURN/S3 signing.
 - `GET /sessions/:id` — Get session details and fresh connection token + client ICE servers.
 - `POST /sessions/:id/token` — Mint a fresh instance-scoped EdDSA JWT (`sub`, `aud: instanceId`, `iss`, `modalities`, `exp`) for refreshing `auth_refresh` over the WebRTC DataChannel.
 - `GET /sessions/:id/status` — Proxy live `GET /session/status` telemetry from the running GPU engine.
@@ -71,7 +70,7 @@
   - Generate & apply SQL migrations: `pnpm --filter @metamorph/api db:generate && pnpm --filter @metamorph/api db:migrate`
   - Regenerate Better Auth tables after plugin changes: `pnpm --filter @metamorph/api auth:schema`
 - **Engine JWTs**: [`EngineTokenService`](../apps/api/src/services/engine-tokens.ts) signs EdDSA (Ed25519) JWTs scoped to `aud: instanceId` using `ENGINE_JWT_PRIVATE_KEY` or an auto-generated Ed25519 keypair stored AES-256-GCM encrypted in `engine_signing_key` (derived from `BETTER_AUTH_SECRET`). Engines verify tokens against `ENGINE_JWT_JWKS_URL`.
-- **Orchestrator**: [`apps/api/src/orchestrator`](../apps/api/src/orchestrator) supports **Vast.ai REST v0** and **Local (spawn-on-demand)** providers with ordered failover (`vastai` by default), readiness polling, signed webhook ingestion, and a scoped background orphan/timeout reconciler (`ReconcilerLayer`). Set `ORCHESTRATOR_PROVIDERS=local` in `apps/api/.env` to spawn local `ENGINE_BACKEND=mock` voice/video engines on demand via `uv run` with zero GPU dependencies.
+- **Orchestrator**: [`apps/api/src/orchestrator`](../apps/api/src/orchestrator) supports **Vast.ai REST v0** and **Local (spawn-on-demand)** providers with ordered failover (`vastai` by default), readiness polling, signed webhook ingestion, warm-pool management, Postgres `LISTEN/NOTIFY`-backed SSE events (`OrchestratorEventBus.layerPostgres`), and a Postgres advisory-locked background orphan/timeout reconciler (`ReconcilerLayer`). Set `ORCHESTRATOR_PROVIDERS=local` in `apps/api/.env` to spawn local `ENGINE_BACKEND=mock` voice/video engines on demand via `uv run` with zero GPU dependencies.
 - **TURN Credentials**: [`TurnService`](../apps/api/src/services/turn.ts) mints RFC 8489 HMAC-SHA1 ephemeral `coturn` credentials scoped by session ID and role (`client` vs `engine`) from `COTURN_HOST` / `COTURN_SECRET`. When `COTURN_HOST` is unset (offline local dev), it returns STUN-only or empty `iceServers`.
 - **Tests**: `pnpm --filter @metamorph/api test` (offline: in-memory repositories, ephemeral Ed25519 keys, mocked HTTP engine servers).
 

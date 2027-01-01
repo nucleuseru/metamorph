@@ -7,7 +7,6 @@
 - **Framework**: Next.js `16.4.6` using the App Router under `src/app/` (`next.config.ts`)
 - **React**: `19.3.0`
 - **Styling**: Tailwind CSS `4.3.3` configured with `@tailwindcss/turbopack` in `next.config.ts` and `src/app/globals.css`
-- **Next.js Features**: `cacheComponents: true` and `partialPrefetching: true` enabled in `next.config.ts`
 - **TypeScript**: `apps/web/tsconfig.json` extends `../../tsconfig.base.json` with `@/*` mapped to `./src/*`
 
 ## Tooling & Monorepo Integration

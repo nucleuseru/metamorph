@@ -207,7 +207,7 @@ export class EngineClient extends Context.Service<EngineClient, EngineClientShap
             HttpClientRequest.bearerToken(token),
             HttpClientRequest.acceptJson,
           );
-          const resp = yield* execute(instanceId, "/session/status", req);
+          const resp = yield* execute(instanceId, "/session/status", req, "10 seconds");
           return yield* decodeJsonResponse(instanceId, "/session/status", decodeStatus)(resp);
         },
       );
@@ -221,7 +221,7 @@ export class EngineClient extends Context.Service<EngineClient, EngineClientShap
           HttpClientRequest.acceptJson,
           HttpClientRequest.bodyJsonUnsafe(patch),
         );
-        const resp = yield* execute(instanceId, "/session/config", req);
+        const resp = yield* execute(instanceId, "/session/config", req, "10 seconds");
         return yield* decodeJsonResponse(instanceId, "/session/config", decodeConfigUpdate)(resp);
       });
 
@@ -235,7 +235,7 @@ export class EngineClient extends Context.Service<EngineClient, EngineClientShap
           HttpClientRequest.bearerToken(token),
           HttpClientRequest.acceptJson,
         );
-        const resp = yield* execute(instanceId, "/session/shutdown", req);
+        const resp = yield* execute(instanceId, "/session/shutdown", req, "10 seconds");
         return yield* decodeJsonResponse(instanceId, "/session/shutdown", decodeShutdown)(resp);
       });
 

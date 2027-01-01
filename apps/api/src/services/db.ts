@@ -8,7 +8,8 @@ import { relations } from "../db/schema.ts";
 const PgClientLayer = Layer.unwrap(
   Effect.gen(function* () {
     const url = yield* Config.Redacted("DATABASE_URL");
-    return PgClient.layer({ url });
+    const maxConnections = yield* Config.Int("DB_MAX_CONNECTIONS").pipe(Config.withDefault(5));
+    return PgClient.layer({ url, maxConnections: Math.max(1, maxConnections) });
   }),
 );
 

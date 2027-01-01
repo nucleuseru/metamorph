@@ -8,19 +8,6 @@ export interface StageStatusBadge {
   readonly indicator?: "spinner" | "live-dot";
 }
 
-export interface StudioCapturedMedia {
-  readonly id: string;
-  readonly kind: "clip" | "photo";
-  readonly blob: Blob;
-  readonly url: string;
-  readonly filename: string;
-  readonly mimeType: string;
-  readonly durationS: number;
-  readonly characterName: string;
-  readonly modeLabel: string;
-  readonly presetLabel: string;
-}
-
 export function formatTimer(seconds: number): string {
   const s = Math.max(0, Math.floor(seconds));
   const mins = Math.floor(s / 60);

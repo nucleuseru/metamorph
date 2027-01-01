@@ -1,52 +1,16 @@
-import { AudioStartConfig, Modality, VideoStartConfig } from "@metamorph/shared";
+import {
+  CreatePersonaRequest,
+  PersonaListResponse,
+  PersonaResponse,
+  UpdatePersonaRequest,
+} from "@metamorph/shared";
 import { Schema } from "effect";
 import { HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api";
 
 import { AuthMiddleware } from "../middleware/auth.ts";
 import { BadRequest, NotFound, UnprocessableEntity } from "./errors.ts";
 
-const CreatePersonaRequest = Schema.Struct({
-  name: Schema.NonEmptyString,
-  description: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  modalities: Schema.NonEmptyArray(Modality),
-  prompt: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  refImageAssetId: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  refAudioAssetId: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  videoConfig: Schema.optionalKey(Schema.NullOr(VideoStartConfig)),
-  audioConfig: Schema.optionalKey(Schema.NullOr(AudioStartConfig)),
-});
-
-const UpdatePersonaRequest = Schema.Struct({
-  name: Schema.optionalKey(Schema.NonEmptyString),
-  description: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  modalities: Schema.optionalKey(Schema.NonEmptyArray(Modality)),
-  prompt: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  refImageAssetId: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  refAudioAssetId: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  videoConfig: Schema.optionalKey(Schema.NullOr(VideoStartConfig)),
-  audioConfig: Schema.optionalKey(Schema.NullOr(AudioStartConfig)),
-});
-
-export const PersonaResponse = Schema.Struct({
-  id: Schema.String,
-  name: Schema.String,
-  description: Schema.NullOr(Schema.String),
-  modalities: Schema.Array(Modality),
-  prompt: Schema.NullOr(Schema.String),
-  refImageAssetId: Schema.NullOr(Schema.String),
-  refImageUrl: Schema.NullOr(Schema.String),
-  refAudioAssetId: Schema.NullOr(Schema.String),
-  refAudioUrl: Schema.NullOr(Schema.String),
-  videoConfig: Schema.NullOr(VideoStartConfig),
-  audioConfig: Schema.NullOr(AudioStartConfig),
-  createdAt: Schema.String,
-  updatedAt: Schema.String,
-});
-export type PersonaResponse = typeof PersonaResponse.Type;
-
-const PersonaListResponse = Schema.Struct({
-  personas: Schema.Array(PersonaResponse),
-});
+export { PersonaResponse };
 
 export class PersonasGroup extends HttpApiGroup.make("personas")
   .add(

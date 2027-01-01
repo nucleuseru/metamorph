@@ -95,7 +95,7 @@ class EngineSessionManager:
 
     @property
     def active_stream(self) -> EngineStreamSession | None:
-        """Return the currently running WebSocket stream session, if any."""
+        """Return the currently running WebRTC stream session, if any."""
         return self._active_stream
 
     @property

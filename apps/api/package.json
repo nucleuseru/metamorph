@@ -11,7 +11,7 @@
     "db:generate": "NODE_OPTIONS='-r dotenv/config' pnpm drizzle-kit generate",
     "db:migrate": "NODE_OPTIONS='-r dotenv/config' pnpm drizzle-kit migrate",
     "db:push": "NODE_OPTIONS='-r dotenv/config' pnpm drizzle-kit push",
-    "auth:schema": "NODE_OPTIONS='-r dotenv/config' pnpm dlx auth@latest generate --config src/auth.ts --output src/db/auth-schema.ts",
+    "auth:schema": "NODE_OPTIONS='-r dotenv/config' pnpm dlx auth@latest generate --config src/auth-cli.ts --output src/db/auth-schema.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
