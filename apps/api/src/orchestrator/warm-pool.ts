@@ -61,7 +61,7 @@ export function computeWarmPoolProfileKey(hardware: HardwareSpec): string {
   const gpu = hardware.gpuName?.trim().toLowerCase() || "*";
   const mods = `v${hardware.enableVoice ? 1 : 0}V${hardware.enableVideo ? 1 : 0}`;
   const video = hardware.enableVideo
-    ? `${hardware.videoWidth}x${hardware.videoHeight}->${hardware.videoOutputWidth}x${hardware.videoOutputHeight}@${hardware.videoFps}`
+    ? `${hardware.videoWidth}x${hardware.videoHeight}@${hardware.videoFps}`
     : "novideo";
   return `${hardware.image}|${gpu}|${mods}|${video}`;
 }

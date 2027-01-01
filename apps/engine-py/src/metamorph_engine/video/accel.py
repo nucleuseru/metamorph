@@ -1024,8 +1024,6 @@ def _patch_pipeline_latent_stats(torch_mod: Any) -> None:
 
 def _patch_streaming_session(
     torch_mod: Any,
-    *,
-    upscaler: Any = None,
 ) -> None:
     """Hook `JoyOmniV2VStreamingSession` for static CUDA graphs, GPU YUV, and zero-PIL ingress."""
     try:
@@ -1036,7 +1034,6 @@ def _patch_streaming_session(
     sess_cls = getattr(stream_mod, "JoyOmniV2VStreamingSession", None)
     if sess_cls is None:
         return
-    sess_cls._metamorph_upscaler = upscaler
     if getattr(stream_mod, "_metamorph_patched", False):
         return
 
@@ -1127,36 +1124,17 @@ def _patch_streaming_session(
     def _pack_h264_decoded(
         self: Any,
         decoded_pixels: Any,
-        *,
-        is_chunk_start: bool = False,
     ) -> list[Any]:
         post_device = self.postprocess_device
         dev_type = getattr(torch_mod.device(post_device), "type", "cpu")
         x = decoded_pixels.to(device=post_device)
-        upscaler = getattr(sess_cls, "_metamorph_upscaler", None)
-        if dev_type == "cuda":
-            upscaler_dtype = getattr(upscaler, "dtype", None) if upscaler is not None else None
-            if upscaler_dtype is not None:
-                target_dtype = upscaler_dtype
-            elif x.dtype in (torch_mod.float16, getattr(torch_mod, "bfloat16", torch_mod.float16)):
-                target_dtype = x.dtype
-            else:
-                target_dtype = torch_mod.float16
-            if x.dtype != target_dtype:
-                x = x.to(target_dtype)
-        elif x.dtype != torch_mod.float32:
-            x = x.to(torch_mod.float32)
+        # Always convert raw xVAE pixels to float32 before [-1, 1] -> [0, 255] -> BT.709 I420
+        # packing (even on CUDA) to prevent BF16 skin-tone banding.
+        if x.dtype != torch_mod.float32:
+            x = x.float()
 
-        rgb_01 = x[0].mul(0.5).add_(0.5).clamp_(0.0, 1.0).permute(1, 0, 2, 3)
-        if upscaler is not None:
-            try:
-                rgb_01 = upscaler.upscale(rgb_01, is_chunk_start=is_chunk_start)
-            except TypeError:
-                rgb_01 = upscaler.upscale(rgb_01)
-        rgb_f = rgb_01.mul_(255.0).clamp_(0.0, 255.0)
-        t_frames, _, height, width = rgb_f.shape
-        # Always compute BT.709 RGB->YUV in float32 (even on CUDA) to prevent BF16 skin banding.
-        rgb_calc = rgb_f.float()
+        rgb_calc = x[0].mul(127.5).add_(127.5).clamp_(0.0, 255.0).permute(1, 0, 2, 3)
+        t_frames, _, height, width = rgb_calc.shape
         r, g, b = rgb_calc[:, 0], rgb_calc[:, 1], rgb_calc[:, 2]
         # ITU-R BT.709 limited-range (Studio Swing: Y in [16, 235], Cb/Cr in [16, 240])
         # matching ingress `_yuv_chunk_to_rgb` and GStreamer `colorimetry=bt709`.
@@ -1222,7 +1200,7 @@ def _patch_streaming_session(
         )
         with no_grad_ctx:
             if not self.runtime.lossless_output and self.settings.output_codec == "h264":
-                return _pack_h264_decoded(self, decoded_pixels, is_chunk_start=True)
+                return _pack_h264_decoded(self, decoded_pixels)
 
             post_device = self.postprocess_device
             dev_type = getattr(torch_mod.device(post_device), "type", "cpu")
@@ -1578,7 +1556,6 @@ def _patch_streaming_session(
                             packed_one = _pack_h264_decoded(
                                 self,
                                 decoded.decoded_pixels[:, :, : max(1, valid_n)],
-                                is_chunk_start=True,
                             )
                         _release_critical_event(self, decoded.job)
                         self._finish_chunk_profile(decoded.job.profile, decoded.job.total_started)
@@ -1609,7 +1586,6 @@ def _patch_streaming_session(
                             first_packed = _pack_h264_decoded(
                                 self,
                                 decoded.decoded_pixels[:, :, 0:1],
-                                is_chunk_start=True,
                             )
                         partial_res = stream_mod.StreamingChunkResult(
                             jpegs=first_packed,
@@ -1627,7 +1603,6 @@ def _patch_streaming_session(
                             rest_packed = _pack_h264_decoded(
                                 self,
                                 decoded.decoded_pixels[:, :, 1:valid_n],
-                                is_chunk_start=False,
                             )
                         self._finish_chunk_profile(decoded.job.profile, decoded.job.total_started)
                         self._log_chunk_profile(
@@ -2247,10 +2222,7 @@ def _patch_vae_rng_guard(torch_mod: Any) -> None:
     dist_cls._metamorph_rng_guard_patched = True
 
 
-def install_joyai_runtime_hooks(
-    *,
-    upscaler: Any = None,
-) -> None:
+def install_joyai_runtime_hooks() -> None:
     """Install all zero-quality-loss JoyAI acceleration hooks idempotently."""
     with _HOOK_LOCK:
         try:
@@ -2265,7 +2237,4 @@ def install_joyai_runtime_hooks(
         _patch_pipeline_latent_stats(torch_mod)
         _patch_vae_rng_guard(torch_mod)
         _patch_load_dit(torch_mod)
-        _patch_streaming_session(
-            torch_mod,
-            upscaler=upscaler,
-        )
+        _patch_streaming_session(torch_mod)

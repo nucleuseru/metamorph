@@ -39,8 +39,6 @@ describe("Hardware sizing and engine env generation", () => {
     assert.equal(videoStd.diskGb, 70);
     assert.equal(videoStd.videoWidth, 1248);
     assert.equal(videoStd.videoHeight, 720);
-    assert.equal(videoStd.videoOutputWidth, 1280);
-    assert.equal(videoStd.videoOutputHeight, 720);
     assert.equal(videoStd.videoFps, 16);
     assert.equal(videoStd.enableVoice, false);
     assert.equal(videoStd.enableVideo, true);
@@ -150,7 +148,7 @@ describe("Hardware sizing and engine env generation", () => {
     assert.equal(voiceEnv["HF_TOKEN"], undefined);
   });
 
-  test("flips native 720p inference and output dimensions for portrait orientation", () => {
+  test("flips native 720p dimensions for portrait orientation without output upscaling", () => {
     const landscapeHw = resolveHardwareProfile({
       modalities: ["voice", "video"],
       quality: "standard",
@@ -159,8 +157,6 @@ describe("Hardware sizing and engine env generation", () => {
     });
     assert.equal(landscapeHw.videoWidth, 1248);
     assert.equal(landscapeHw.videoHeight, 720);
-    assert.equal(landscapeHw.videoOutputWidth, 1280);
-    assert.equal(landscapeHw.videoOutputHeight, 720);
     assert.equal(landscapeHw.videoFps, 16);
 
     const portraitHw = resolveHardwareProfile({
@@ -171,8 +167,6 @@ describe("Hardware sizing and engine env generation", () => {
     });
     assert.equal(portraitHw.videoWidth, 720);
     assert.equal(portraitHw.videoHeight, 1248);
-    assert.equal(portraitHw.videoOutputWidth, 720);
-    assert.equal(portraitHw.videoOutputHeight, 1280);
     assert.equal(portraitHw.videoFps, 16);
 
     const portraitEnv = buildEngineEnv({
@@ -185,8 +179,8 @@ describe("Hardware sizing and engine env generation", () => {
     });
     assert.equal(portraitEnv["ENGINE_VIDEO_WIDTH"], "720");
     assert.equal(portraitEnv["ENGINE_VIDEO_HEIGHT"], "1248");
-    assert.equal(portraitEnv["ENGINE_VIDEO_OUTPUT_WIDTH"], "720");
-    assert.equal(portraitEnv["ENGINE_VIDEO_OUTPUT_HEIGHT"], "1280");
+    assert.equal(portraitEnv["ENGINE_VIDEO_OUTPUT_WIDTH"], undefined);
+    assert.equal(portraitEnv["ENGINE_VIDEO_OUTPUT_HEIGHT"], undefined);
     assert.equal(portraitEnv["ENGINE_VIDEO_FPS"], "16");
   });
 

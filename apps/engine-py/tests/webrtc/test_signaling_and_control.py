@@ -380,16 +380,9 @@ def test_low_latency_engine_settings_defaults() -> None:
     settings = EngineSettings(_env_file=None)  # type: ignore[call-arg]
     assert settings.video_width == 1248
     assert settings.video_height == 720
-    assert settings.video_output_width == 1280
-    assert settings.video_output_height == 720
     assert settings.video_fps == 16
     assert settings.video_scheduler_shift == pytest.approx(5.159)
     assert settings.video_settle_frames == 12
-    assert settings.video_upscale is True
-    assert settings.video_upscaler_temporal_stabilize is True
-    assert settings.video_upscaler_seam_smooth is True
-    assert settings.video_upscaler_cas_strength == pytest.approx(0.55)
-    assert settings.video_upscaler_grain_sigma == pytest.approx(0.6)
     assert settings.video_output_bitrate == 6_000_000
     assert settings.webrtc_min_video_bitrate == 1_500_000
     assert settings.voice_diffusion_steps == 15

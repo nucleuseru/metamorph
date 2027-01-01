@@ -162,10 +162,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         self._dc_pending: list[str] = []
 
         self._video_in_size: tuple[int, int] = (settings.video_width, settings.video_height)
-        self._video_out_size: tuple[int, int] = (
-            settings.video_output_width,
-            settings.video_output_height,
-        )
+        self._video_out_size: tuple[int, int] = (settings.video_width, settings.video_height)
         self._video_fps = settings.video_fps
         self._audio_in_sample_rate = settings.voice_sample_rate
         self._audio_out_sample_rate = (

@@ -15,7 +15,6 @@ from metamorph_engine.video.cache import (
     _pack_and_upload_compile_cache,
     _resolve_video_compile_mode,
 )
-from metamorph_engine.video.upscaler import compute_aspect_crop_box
 
 
 def test_compile_cache_tar_zst_roundtrip(tmp_path: Path) -> None:
@@ -83,27 +82,6 @@ def test_compile_cache_tar_zst_roundtrip(tmp_path: Path) -> None:
         thread.join(timeout=2.0)
 
 
-def test_compute_aspect_crop_box() -> None:
-    # 840x480 -> 2x SR (1680x960) -> center-crop to 16:9 (1680x944) for 1280x720
-    top, left, crop_h, crop_w = compute_aspect_crop_box(1680, 960, 1280, 720)
-    assert (top, left, crop_h, crop_w) == (8, 0, 944, 1680)
-
-    # Portrait 480x840 -> 2x SR (960x1680) -> center-crop to 9:16 (944x1680) for 720x1280
-    assert compute_aspect_crop_box(960, 1680, 720, 1280) == (0, 8, 1680, 944)
-
-    # Exact 16:9 768x432 -> 2x SR (1536x864) -> zero crop for 1280x720 (and portrait 864x1536)
-    assert compute_aspect_crop_box(1536, 864, 1280, 720) == (0, 0, 864, 1536)
-    assert compute_aspect_crop_box(864, 1536, 720, 1280) == (0, 0, 1536, 864)
-
-    # Exact aspect match is a no-op
-    assert compute_aspect_crop_box(1280, 720, 1280, 720) == (0, 0, 720, 1280)
-
-    with pytest.raises(ValueError, match="positive"):
-        compute_aspect_crop_box(0, 480, 1280, 720)
-    with pytest.raises(ValueError, match="positive"):
-        compute_aspect_crop_box(840, 480, 1280, -1)
-
-
 def test_joyai_runtime_hooks_and_patch_assets_present(monkeypatch: pytest.MonkeyPatch) -> None:
     """All video acceleration hooks run cleanly and patch/script assets exist."""
     from metamorph_engine.video import accel as video_accel
@@ -129,7 +107,7 @@ def test_joyai_runtime_hooks_and_patch_assets_present(monkeypatch: pytest.Monkey
         lambda name: SimpleNamespace() if name == "torch" else None,
     )
 
-    video_accel.install_joyai_runtime_hooks(upscaler=None)
+    video_accel.install_joyai_runtime_hooks()
     assert called == [
         "_patch_sgl_fused_ops",
         "_patch_fp8_gelu_fusion",
@@ -385,7 +363,7 @@ def test_video_accel_frame0_streaming_and_partial_aware_inflight_accounting(
     )
 
     monkeypatch.setitem(sys.modules, "xvideo.serving.joyomni_streaming", fake_stream_mod)
-    video_accel._patch_streaming_session(fake_torch, upscaler=None)
+    video_accel._patch_streaming_session(fake_torch)
 
     # Exercise patched _postprocess_worker + partial-aware wait_async_result / _drain_async_results
     sess: Any = _FakeSess()
@@ -552,7 +530,7 @@ def test_bt709_egress_packing_roundtrips_skin_and_foliage_colors(
     )
 
     monkeypatch.setitem(sys.modules, "xvideo.serving.joyomni_streaming", fake_stream_mod)
-    video_accel._patch_streaming_session(fake_torch, upscaler=None)
+    video_accel._patch_streaming_session(fake_torch)
 
     sess: Any = _DummySess()
     sess.postprocess_device = "cpu"
@@ -580,8 +558,10 @@ def test_bt709_egress_packing_roundtrips_skin_and_foliage_colors(
         assert abs(g_rec - rgb_expected[1]) <= 2.5
         assert abs(b_rec - rgb_expected[2]) <= 2.5
 
-    # Verify CUDA path also casts to float32 before BT.709 RGB->YUV packing (never BF16 banding)
+    # Verify CUDA path casts BF16 -> float32 BEFORE [-1, 1] -> [0, 255] -> BT.709 packing
+    # and preserves raw landscape and portrait dimensions without cropping or resizing.
     cuda_float_calls: list[str] = []
+    cuda_mul_dtypes: list[str] = []
 
     class _CudaBf16Arr(_Arr):
         def __init__(self, arr: np.ndarray, dtype: str = "bfloat16") -> None:
@@ -599,6 +579,7 @@ def test_bt709_egress_packing_roundtrips_skin_and_foliage_colors(
             return _CudaBf16Arr(self._arr, dtype="float32")
 
         def mul(self, v: builtins.float) -> _CudaBf16Arr:
+            cuda_mul_dtypes.append(self.dtype)
             return _CudaBf16Arr(self._arr * v, dtype=self.dtype)
 
         def permute(self, *dims: int) -> _CudaBf16Arr:
@@ -611,9 +592,16 @@ def test_bt709_egress_packing_roundtrips_skin_and_foliage_colors(
     sess_cuda.postprocess_device = "cuda"
     sess_cuda.settings = SimpleNamespace(output_codec="h264")
     sess_cuda.runtime = SimpleNamespace(lossless_output=False)
-    cuda_pixels = np.full((1, 3, 1, 4, 4), 0.5, dtype=np.float32)
-    sess_cuda._pack_decoded_pixels(_CudaBf16Arr(cuda_pixels, dtype="bfloat16"), chunk_idx=0)
+    for raw_h, raw_w in ((8, 16), (16, 8)):
+        cuda_pixels = np.full((1, 3, 1, raw_h, raw_w), 0.5, dtype=np.float32)
+        packed_cuda = sess_cuda._pack_decoded_pixels(
+            _CudaBf16Arr(cuda_pixels, dtype="bfloat16"), chunk_idx=0
+        )
+        assert len(packed_cuda) == 1
+        assert (packed_cuda[0].width, packed_cuda[0].height) == (raw_w, raw_h)
+        assert packed_cuda[0].planes.shape == (raw_h * 3 // 2, raw_w)
     assert "bfloat16" in cuda_float_calls
+    assert cuda_mul_dtypes == ["float32", "float32"]
 
 
 def test_apply_scheduler_shift_and_startup_settle_gate() -> None:

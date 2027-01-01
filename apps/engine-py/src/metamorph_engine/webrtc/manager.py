@@ -465,11 +465,7 @@ class WebRtcSessionController:
                 if v_cfg is not None
                 else (self._settings.video_width, self._settings.video_height)
             )
-            video_out_size = (
-                (self._settings.video_output_width, self._settings.video_output_height)
-                if self._settings.video_upscale and self._settings.backend == "gpu"
-                else video_in_size
-            )
+            video_out_size = video_in_size
             video_fps = v_cfg.fps if v_cfg is not None else self._settings.video_fps
             video_bitrate = (
                 v_cfg.output_bitrate if v_cfg is not None else self._settings.video_output_bitrate

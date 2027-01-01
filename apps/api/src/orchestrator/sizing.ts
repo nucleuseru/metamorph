@@ -20,8 +20,6 @@ export interface HardwareSpec {
   readonly gpuNames?: ReadonlyArray<string> | undefined;
   readonly videoWidth: number;
   readonly videoHeight: number;
-  readonly videoOutputWidth: number;
-  readonly videoOutputHeight: number;
   readonly videoFps: number;
   readonly enableVoice: boolean;
   readonly enableVideo: boolean;
@@ -46,8 +44,6 @@ export function resolveHardwareProfile(input: ResolveHardwareInput): HardwareSpe
   const baseH = 720;
   const videoWidth = isPortrait ? baseH : baseW;
   const videoHeight = isPortrait ? baseW : baseH;
-  const videoOutputWidth = isPortrait ? 720 : 1280;
-  const videoOutputHeight = isPortrait ? 1280 : 720;
   const videoFps = 16;
 
   let minVramGb = 96;
@@ -92,8 +88,6 @@ export function resolveHardwareProfile(input: ResolveHardwareInput): HardwareSpe
     gpuNames,
     videoWidth,
     videoHeight,
-    videoOutputWidth,
-    videoOutputHeight,
     videoFps,
     enableVoice,
     enableVideo,
@@ -141,8 +135,6 @@ export function buildEngineEnv(input: BuildEngineEnvInput): Record<string, strin
   if (input.hardware.enableVideo) {
     env["ENGINE_VIDEO_WIDTH"] = String(input.hardware.videoWidth);
     env["ENGINE_VIDEO_HEIGHT"] = String(input.hardware.videoHeight);
-    env["ENGINE_VIDEO_OUTPUT_WIDTH"] = String(input.hardware.videoOutputWidth);
-    env["ENGINE_VIDEO_OUTPUT_HEIGHT"] = String(input.hardware.videoOutputHeight);
     env["ENGINE_VIDEO_FPS"] = String(input.hardware.videoFps);
   }
 

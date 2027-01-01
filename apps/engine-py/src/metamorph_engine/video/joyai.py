@@ -34,7 +34,6 @@ from metamorph_engine.video.base import (
     VideoSession,
     VideoSessionConfig,
 )
-from metamorph_engine.video.upscaler import TemporalVideoPostProcessor
 
 logger = logging.getLogger("metamorph_engine.video.joyai")
 
@@ -401,7 +400,6 @@ class JoyAIVideoSession(VideoSession):
         config: VideoSessionConfig,
         ref_image: Image.Image | None,
     ) -> None:
-        self._pipeline.reset_upscaler_state()
         mods = self._pipeline.require_modules()
         runtime = mods.runtime
         streaming_mod = mods.streaming
@@ -676,7 +674,6 @@ class JoyAIVideoPipeline(VideoPipeline):
         self.chunk_frames = 8
         self.infer_lock = threading.Lock()
         self._modules: _JoyAIModules | None = None
-        self._upscaler: TemporalVideoPostProcessor | None = None
         self._prepared: _PreparedVideoAssets | None = None
 
     def require_modules(self) -> _JoyAIModules:
@@ -684,11 +681,6 @@ class JoyAIVideoPipeline(VideoPipeline):
         if self._modules is None:
             raise RuntimeError("JoyAI video pipeline is not loaded; call warmup() first.")
         return self._modules
-
-    def reset_upscaler_state(self) -> None:
-        """Clear stateful cross-frame upscaler buffers between sessions or hot-swaps."""
-        if self._upscaler is not None:
-            self._upscaler.reset_temporal_state()
 
     def prepare(self) -> _PreparedVideoAssets:
         """Resolve vendor path, seed compile cache, and download checkpoints without CUDA work."""
@@ -776,22 +768,7 @@ class JoyAIVideoPipeline(VideoPipeline):
             snap(self.settings.video_width, 24) if callable(snap) else self.settings.video_width
         )
 
-        if self.settings.video_upscale:
-            self._upscaler = TemporalVideoPostProcessor(
-                target_width=self.settings.video_output_width,
-                target_height=self.settings.video_output_height,
-                device=self.settings.device,
-                temporal_stabilize=self.settings.video_upscaler_temporal_stabilize,
-                seam_smooth=self.settings.video_upscaler_seam_smooth,
-                cas_strength=self.settings.video_upscaler_cas_strength,
-                grain_sigma=self.settings.video_upscaler_grain_sigma,
-            )
-        else:
-            self._upscaler = None
-
-        install_joyai_runtime_hooks(
-            upscaler=self._upscaler,
-        )
+        install_joyai_runtime_hooks()
 
         if not self.settings.warmup_on_startup:
             os.environ.setdefault("JOYOMNI_SKIP_LOAD_WARMUP", "1")
@@ -849,7 +826,6 @@ class JoyAIVideoPipeline(VideoPipeline):
             )
 
         _apply_scheduler_shift(runtime, self.settings.video_scheduler_shift)
-        self.reset_upscaler_state()
         logger.info("JoyAI runtime loaded and warmed up in %.1fs", time.monotonic() - t0)
 
         if upload_url and not prepared.cache_seeded and effective_compile_mode != "none":
