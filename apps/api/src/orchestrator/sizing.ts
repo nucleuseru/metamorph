@@ -2,6 +2,13 @@ import type { Modality, QualityTier, VideoOrientation } from "@metamorph/shared"
 
 import type { OrchestratorConfigShape } from "./config.ts";
 
+const RTX_PRO_6000_GPU_NAMES = [
+  "RTX PRO 6000 WS",
+  "RTX PRO 6000 S",
+  "RTX PRO 6000 Max-Q",
+  "RTX PRO 6000",
+] as const;
+
 export interface HardwareSpec {
   readonly image: string;
   readonly minVramGb: number;
@@ -10,6 +17,7 @@ export interface HardwareSpec {
   readonly minCudaVersion: string;
   readonly diskGb: number;
   readonly gpuName?: string | undefined;
+  readonly gpuNames?: ReadonlyArray<string> | undefined;
   readonly videoWidth: number;
   readonly videoHeight: number;
   readonly videoOutputWidth: number;
@@ -28,41 +36,47 @@ export interface ResolveHardwareInput {
   readonly imageOverride?: string | undefined;
 }
 
-/** Maps requested modalities and quality tier to container target, GPU requirements, and defaults. */
+/** Maps requested modalities and orientation to container target, GPU requirements, and defaults. */
 export function resolveHardwareProfile(input: ResolveHardwareInput): HardwareSpec {
   const enableVoice = input.modalities.includes("voice");
   const enableVideo = input.modalities.includes("video");
 
-  const isHigh = input.quality === "high";
   const isPortrait = input.orientation === "portrait";
-  const baseW = isHigh ? 1248 : 840;
-  const baseH = isHigh ? 720 : 480;
+  const baseW = 1248;
+  const baseH = 720;
   const videoWidth = isPortrait ? baseH : baseW;
   const videoHeight = isPortrait ? baseW : baseH;
   const videoOutputWidth = isPortrait ? 720 : 1280;
   const videoOutputHeight = isPortrait ? 1280 : 720;
-  const videoFps = 24;
+  const videoFps = 16;
 
-  let minVramGb = 32;
+  let minVramGb = 96;
   let maxVramGb: number | undefined;
-  let minComputeCap = 890;
+  let minComputeCap = 1200;
   let diskGb = 70;
   let gpuName: string | undefined;
+  let gpuNames: ReadonlyArray<string> | undefined;
 
   if (!enableVideo) {
     minVramGb = 4;
     maxVramGb = input.gpuTypeOverride ? undefined : 24;
     minComputeCap = 800;
     diskGb = 15;
-  } else {
+  } else if (input.gpuTypeOverride) {
     minVramGb = 32;
     minComputeCap = 890;
     diskGb = 70;
-    gpuName = "RTX 5090";
+  } else {
+    minVramGb = 96;
+    minComputeCap = 1200;
+    diskGb = 70;
+    gpuName = "RTX PRO 6000";
+    gpuNames = RTX_PRO_6000_GPU_NAMES;
   }
 
   if (input.gpuTypeOverride) {
     gpuName = input.gpuTypeOverride;
+    gpuNames = undefined;
   }
 
   const image = input.imageOverride ?? `${input.config.imageRepo}:${input.config.imageTag}`;
@@ -75,6 +89,7 @@ export function resolveHardwareProfile(input: ResolveHardwareInput): HardwareSpe
     minCudaVersion: "12.8",
     diskGb,
     gpuName,
+    gpuNames,
     videoWidth,
     videoHeight,
     videoOutputWidth,

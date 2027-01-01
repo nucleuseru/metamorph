@@ -799,15 +799,15 @@ describe("RealtimeSessionClient (native WebRTC + DataChannel)", () => {
     assert.equal(videoEl3.srcObject, null);
   });
 
-  test("applies crisp 720p24 uplink capture, maintain-resolution without motion hint, 10ms Opus SDP, jitterBufferTarget, and jitterBufferDelay stats", async () => {
+  test("applies crisp 720p16 uplink capture, maintain-resolution without motion hint, 10ms Opus SDP, jitterBufferTarget, and jitterBufferDelay stats", async () => {
     const { buildCameraConstraints, preferLowLatencyOpusInSdp } =
       await import("../../src/lib/media/session-engine-client.ts");
 
-    // 1) Camera constraints helper: landscape 1280x720@24, portrait 720x1280@24, custom device
+    // 1) Camera constraints helper: landscape 1280x720@16, portrait 720x1280@16, custom device
     const land = buildCameraConstraints({ orientation: "landscape", facingMode: "user" });
     assert.deepEqual(land.width, { ideal: 1280 });
     assert.deepEqual(land.height, { ideal: 720 });
-    assert.deepEqual(land.frameRate, { ideal: 24, max: 24 });
+    assert.deepEqual(land.frameRate, { ideal: 16, max: 16 });
     assert.deepEqual(land.facingMode, { ideal: "user" });
 
     const port = buildCameraConstraints({ orientation: "portrait", deviceId: "cam-9" });

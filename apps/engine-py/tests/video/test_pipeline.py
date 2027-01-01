@@ -540,6 +540,7 @@ def test_bt709_egress_packing_roundtrips_skin_and_foliage_colors(
         bfloat16="bfloat16",
         uint8="uint8",
         no_grad=contextlib.nullcontext,
+        empty=lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("no pinned mem in fake")),
         cat=lambda items, dim=0: _Arr(np.concatenate([i._arr for i in items], axis=dim)),
         is_tensor=lambda _x: False,
         nn=types.SimpleNamespace(
@@ -579,26 +580,77 @@ def test_bt709_egress_packing_roundtrips_skin_and_foliage_colors(
         assert abs(g_rec - rgb_expected[1]) <= 2.5
         assert abs(b_rec - rgb_expected[2]) <= 2.5
 
+    # Verify CUDA path also casts to float32 before BT.709 RGB->YUV packing (never BF16 banding)
+    cuda_float_calls: list[str] = []
+
+    class _CudaBf16Arr(_Arr):
+        def __init__(self, arr: np.ndarray, dtype: str = "bfloat16") -> None:
+            super().__init__(arr)
+            self.dtype = dtype
+
+        def to(self, *args: Any, **kwargs: Any) -> _CudaBf16Arr:
+            dt = kwargs.get("dtype", args[0] if args else None)
+            if dt in ("float32", "float16", "bfloat16", "uint8"):
+                return _CudaBf16Arr(self._arr, dtype=str(dt))
+            return self
+
+        def float(self) -> _CudaBf16Arr:
+            cuda_float_calls.append(self.dtype)
+            return _CudaBf16Arr(self._arr, dtype="float32")
+
+        def mul(self, v: builtins.float) -> _CudaBf16Arr:
+            return _CudaBf16Arr(self._arr * v, dtype=self.dtype)
+
+        def permute(self, *dims: int) -> _CudaBf16Arr:
+            return _CudaBf16Arr(self._arr.transpose(*dims), dtype=self.dtype)
+
+        def __getitem__(self, item: Any) -> _CudaBf16Arr:
+            return _CudaBf16Arr(self._arr[item], dtype=self.dtype)
+
+    sess_cuda: Any = _DummySess()
+    sess_cuda.postprocess_device = "cuda"
+    sess_cuda.settings = SimpleNamespace(output_codec="h264")
+    sess_cuda.runtime = SimpleNamespace(lossless_output=False)
+    cuda_pixels = np.full((1, 3, 1, 4, 4), 0.5, dtype=np.float32)
+    sess_cuda._pack_decoded_pixels(_CudaBf16Arr(cuda_pixels, dtype="bfloat16"), chunk_idx=0)
+    assert "bfloat16" in cuda_float_calls
+
 
 def test_apply_scheduler_shift_and_startup_settle_gate() -> None:
-    """Scheduler shift=3.5 rebuilds scheduler + clears graphs; settle gate guards chunk 0."""
+    """Scheduler shift=5.159 is no-op on default; overrides preserve kwargs & clear graphs."""
     import numpy as np
     from metamorph_engine.video.base import VideoFrameIn, VideoSessionConfig
     from metamorph_engine.video.joyai import JoyAIVideoSession, _apply_scheduler_shift
 
     class _FakeScheduler:
-        def __init__(self, *, num_train_timesteps: int = 1000, shift: float = 5.159) -> None:
+        def __init__(
+            self,
+            *,
+            num_train_timesteps: int = 1000,
+            shift: float = 5.159,
+            reverse: bool = True,
+            solver: str = "euler",
+        ) -> None:
             self.config = SimpleNamespace(
                 num_train_timesteps=num_train_timesteps,
                 shift=shift,
+                reverse=reverse,
+                solver=solver,
             )
 
     rt = SimpleNamespace(
         pipeline=SimpleNamespace(scheduler=_FakeScheduler(shift=5.159)),
         graph_runners={"old-key": object()},
     )
+    # Default 5.159 hits early no-op return and preserves graph_runners
+    assert _apply_scheduler_shift(rt, 5.159) is False
+    assert len(rt.graph_runners) == 1
+
+    # Custom override rebuilds scheduler preserving reverse/solver and clears graph_runners
     assert _apply_scheduler_shift(rt, 3.5) is True
     assert rt.pipeline.scheduler.config.shift == pytest.approx(3.5)
+    assert rt.pipeline.scheduler.config.reverse is True
+    assert rt.pipeline.scheduler.config.solver == "euler"
     assert rt.graph_runners == {}
     # No-op when shift already matches
     assert _apply_scheduler_shift(rt, 3.5) is False

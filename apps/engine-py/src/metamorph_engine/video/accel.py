@@ -1155,7 +1155,8 @@ def _patch_streaming_session(
                 rgb_01 = upscaler.upscale(rgb_01)
         rgb_f = rgb_01.mul_(255.0).clamp_(0.0, 255.0)
         t_frames, _, height, width = rgb_f.shape
-        rgb_calc = rgb_f if dev_type == "cuda" else rgb_f.float()
+        # Always compute BT.709 RGB->YUV in float32 (even on CUDA) to prevent BF16 skin banding.
+        rgb_calc = rgb_f.float()
         r, g, b = rgb_calc[:, 0], rgb_calc[:, 1], rgb_calc[:, 2]
         # ITU-R BT.709 limited-range (Studio Swing: Y in [16, 235], Cb/Cr in [16, 240])
         # matching ingress `_yuv_chunk_to_rgb` and GStreamer `colorimetry=bt709`.
@@ -1165,13 +1166,7 @@ def _patch_streaming_session(
             .clamp(16, 235)
             .to(torch_mod.uint8)
         )
-        if dev_type == "cuda":
-            try:
-                rgb_half = f_mod.avg_pool2d(rgb_calc, kernel_size=2, stride=2)
-            except (TypeError, RuntimeError):
-                rgb_half = f_mod.avg_pool2d(rgb_calc.float(), kernel_size=2, stride=2)
-        else:
-            rgb_half = f_mod.avg_pool2d(rgb_calc.float(), kernel_size=2, stride=2)
+        rgb_half = f_mod.avg_pool2d(rgb_calc, kernel_size=2, stride=2)
         r2, g2, b2 = rgb_half[:, 0], rgb_half[:, 1], rgb_half[:, 2]
         u_plane = (
             (-0.100644 * r2 - 0.338572 * g2 + 0.439216 * b2 + 128.0)

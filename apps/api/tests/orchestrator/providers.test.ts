@@ -53,7 +53,7 @@ describe("GPU providers & failover", () => {
         }
         return new Response(
           JSON.stringify({
-            offers: [{ id: 901, gpu_name: "RTX 5090", gpu_ram: 32000, dph_total: 0.85 }],
+            offers: [{ id: 901, gpu_name: "RTX PRO 6000 WS", gpu_ram: 97887, dph_total: 1.85 }],
           }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
@@ -90,9 +90,10 @@ describe("GPU providers & failover", () => {
         const vastai = yield* makeVastAiProvider({
           apiKey: "vast_test",
           resolveCacheUrl: (key) => {
-            assert.equal(key, "engine-cache/compile/rtx-5090.tar.zst");
+            assert.equal(key, "engine-cache/compile/rtx-pro-6000-ws-1248x720.tar.zst");
             return Effect.succeed({
-              downloadUrl: "https://s3.example.com/engine-cache/compile/rtx-5090.tar.zst",
+              downloadUrl:
+                "https://s3.example.com/engine-cache/compile/rtx-pro-6000-ws-1248x720.tar.zst",
             });
           },
         });
@@ -112,18 +113,20 @@ describe("GPU providers & failover", () => {
           env: {},
         });
 
-        assert.deepEqual(searchBodies[0]?.["gpu_name"], { eq: "RTX 5090" });
+        assert.deepEqual(searchBodies[0]?.["gpu_name"], {
+          in: ["RTX PRO 6000 WS", "RTX PRO 6000 S", "RTX PRO 6000 Max-Q", "RTX PRO 6000"],
+        });
         assert.ok(searchBodies[0]?.["compute_cap"]);
         assert.ok(searchBodies[0]?.["inet_down"]);
         assert.ok(searchBodies[0]?.["cpu_ram"]);
         assert.equal(provisioned.provider, "vastai");
         assert.equal(provisioned.providerInstanceId, "77711");
-        assert.equal(provisioned.hourlyRateUsd, 0.85);
+        assert.equal(provisioned.hourlyRateUsd, 1.85);
         assert.equal(provisioned.tlsSupported, false);
         assert.equal(provisioned.httpUrl, null);
         assert.equal(
           putAskEnv?.["ENGINE_VIDEO_COMPILE_CACHE_URL"],
-          "https://s3.example.com/engine-cache/compile/rtx-5090.tar.zst",
+          "https://s3.example.com/engine-cache/compile/rtx-pro-6000-ws-1248x720.tar.zst",
         );
 
         const status = yield* vastai.getStatus("77711");
@@ -170,9 +173,10 @@ describe("GPU providers & failover", () => {
         const vastai = yield* makeVastAiProvider({
           apiKey: "vast_test",
           resolveCacheUrl: (key) => {
-            assert.equal(key, "engine-cache/compile/rtx-5090.tar.zst");
+            assert.equal(key, "engine-cache/compile/rtx-pro-6000-ws-1248x720.tar.zst");
             return Effect.succeed({
-              downloadUrl: "https://s3.example.com/engine-cache/compile/rtx-5090.tar.zst",
+              downloadUrl:
+                "https://s3.example.com/engine-cache/compile/rtx-pro-6000-ws-1248x720.tar.zst",
             });
           },
         });
@@ -236,7 +240,7 @@ describe("GPU providers & failover", () => {
         if (bundleCalls === 1) {
           return new Response(
             JSON.stringify({
-              offers: [{ id: 901, gpu_name: "RTX 5090", gpu_ram: 32000, dph_total: 0.9 }],
+              offers: [{ id: 901, gpu_name: "RTX PRO 6000 S", gpu_ram: 97887, dph_total: 1.9 }],
             }),
             { status: 200, headers: { "content-type": "application/json" } },
           );
@@ -249,7 +253,7 @@ describe("GPU providers & failover", () => {
         }
         return new Response(
           JSON.stringify({
-            offers: [{ id: 903, gpu_name: "RTX 5090", gpu_ram: 32000, dph_total: 0.95 }],
+            offers: [{ id: 903, gpu_name: "RTX PRO 6000 S", gpu_ram: 97887, dph_total: 1.95 }],
           }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
@@ -271,9 +275,10 @@ describe("GPU providers & failover", () => {
         const vastai = yield* makeVastAiProvider({
           apiKey: "vast_test",
           resolveCacheUrl: (key) => {
-            assert.equal(key, "engine-cache/compile/rtx-5090.tar.zst");
+            assert.equal(key, "engine-cache/compile/rtx-pro-6000-s-1248x720.tar.zst");
             return Effect.succeed({
-              downloadUrl: "https://s3.example.com/engine-cache/compile/rtx-5090.tar.zst",
+              downloadUrl:
+                "https://s3.example.com/engine-cache/compile/rtx-pro-6000-s-1248x720.tar.zst",
             });
           },
         });
@@ -522,7 +527,7 @@ describe("GPU providers & failover", () => {
     );
   });
 
-  test("Vast.ai skips offers on the same machine_id after 409 and strictly targets RTX 5090 for high video", async () => {
+  test("Vast.ai skips offers on the same machine_id after 409 and strictly targets RTX PRO 6000 for 720p video", async () => {
     const searchBodies: Array<Record<string, unknown>> = [];
     const rentedOfferIds: Array<string> = [];
     const clientLayer = makeEffectMockHttpClient(({ method, url, bodyText }) => {
@@ -536,9 +541,9 @@ describe("GPU providers & failover", () => {
               {
                 id: 1001,
                 machine_id: 55,
-                gpu_name: "RTX 5090",
-                gpu_ram: 32607,
-                dph_total: 0.78,
+                gpu_name: "RTX PRO 6000 WS",
+                gpu_ram: 97887,
+                dph_total: 1.78,
                 inet_down: 2000,
                 inet_up: 500,
                 disk_bw: 2500,
@@ -547,9 +552,9 @@ describe("GPU providers & failover", () => {
               {
                 id: 1002,
                 machine_id: 55,
-                gpu_name: "RTX 5090",
-                gpu_ram: 32607,
-                dph_total: 0.79,
+                gpu_name: "RTX PRO 6000 WS",
+                gpu_ram: 97887,
+                dph_total: 1.79,
                 inet_down: 2000,
                 inet_up: 500,
                 disk_bw: 2500,
@@ -558,9 +563,9 @@ describe("GPU providers & failover", () => {
               {
                 id: 1003,
                 machine_id: 77,
-                gpu_name: "RTX 5090",
-                gpu_ram: 32607,
-                dph_total: 0.85,
+                gpu_name: "RTX PRO 6000 S",
+                gpu_ram: 97887,
+                dph_total: 1.85,
                 inet_down: 1800,
                 inet_up: 450,
                 disk_bw: 2000,
@@ -604,15 +609,17 @@ describe("GPU providers & failover", () => {
           env: {},
         });
 
-        assert.deepEqual(searchBodies[0]?.["gpu_name"], { eq: "RTX 5090" });
-        assert.deepEqual(searchBodies[0]?.["gpu_ram"], { gte: 32000 });
+        assert.deepEqual(searchBodies[0]?.["gpu_name"], {
+          in: ["RTX PRO 6000 WS", "RTX PRO 6000 S", "RTX PRO 6000 Max-Q", "RTX PRO 6000"],
+        });
+        assert.deepEqual(searchBodies[0]?.["gpu_ram"], { gte: 96000 });
         assert.deepEqual(rentedOfferIds, ["1001", "1003"]);
         assert.equal(provisioned.providerInstanceId, "55503");
       }).pipe(Effect.provide(clientLayer)),
     );
   });
 
-  test("Vast.ai fails with NoCapacityError when no RTX 5090 is available (no fallback to other GPUs)", async () => {
+  test("Vast.ai fails with NoCapacityError when no RTX PRO 6000 is available (no fallback to other GPUs)", async () => {
     const searchBodies: Array<Record<string, unknown>> = [];
     const clientLayer = makeEffectMockHttpClient(({ method, url, bodyText }) => {
       if (method === "POST" && url.endsWith("/bundles/")) {
@@ -638,7 +645,7 @@ describe("GPU providers & failover", () => {
 
         const outcome = yield* Effect.result(
           vastai.provision({
-            instanceId: "inst-no-5090",
+            instanceId: "inst-no-pro6000",
             userId: "user-1",
             modalities: ["video"],
             quality: "standard",
@@ -649,10 +656,12 @@ describe("GPU providers & failover", () => {
 
         assert.equal(outcome._tag, "Failure");
         assert.equal(outcome.failure._tag, "NoCapacityError");
-        assert.match(outcome.failure.message, /RTX 5090/);
+        assert.match(outcome.failure.message, /RTX PRO 6000/);
         assert.ok(searchBodies.length >= 2);
         for (const body of searchBodies) {
-          assert.deepEqual(body["gpu_name"], { eq: "RTX 5090" });
+          assert.deepEqual(body["gpu_name"], {
+            in: ["RTX PRO 6000 WS", "RTX PRO 6000 S", "RTX PRO 6000 Max-Q", "RTX PRO 6000"],
+          });
         }
       }).pipe(Effect.provide(clientLayer)),
     );

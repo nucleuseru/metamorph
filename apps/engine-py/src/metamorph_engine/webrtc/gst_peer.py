@@ -28,6 +28,7 @@ from metamorph_engine.webrtc.abr import (
 )
 from metamorph_engine.webrtc.codecs import (
     apply_opus_ptime_to_sdp,
+    apply_video_bitrate_to_sdp,
     create_h264_decoder,
     create_video_encoder,
     embed_ice_candidates_in_sdp,
@@ -192,6 +193,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         self._video_egress_ssrc: int | None = None
         self._audio_egress_ssrc: int | None = None
         self._video_push_err_logged = False
+        self._video_bitrate = self._settings.video_output_bitrate
 
     def _allocate_egress_ssrc(self) -> int:
         """Allocate a unique non-zero 32-bit RTP SSRC for an egress payloader/capsfilter.
@@ -526,6 +528,8 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
             logger.error("Failed creating GStreamer video ingress elements for %s", encoding)
             return
 
+        set_enum_property_any(scale, "method", ("lanczos", 3))
+
         if crop is not None:
             gst.util_set_object_arg(crop, "aspect-ratio", f"{w_in}/{h_in}")
             elems.extend([conv, crop, scale, capsf, appsink])
@@ -800,6 +804,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         self._video_in_size = video_in_size
         self._video_out_size = video_out_size
         self._video_fps = video_fps
+        self._video_bitrate = video_bitrate
         self._audio_in_sample_rate = audio_in_sample_rate
         self._audio_out_sample_rate = audio_out_sample_rate
 
@@ -965,6 +970,12 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
             answer_sdp = apply_opus_ptime_to_sdp(
                 answer_sdp, int(self._settings.webrtc_opus_frame_size_ms)
             )
+        if self._enable_video:
+            min_kbps = max(250, min(1000, self._settings.webrtc_min_video_bitrate // 1000))
+            start_kbps = max(min_kbps, min(2500, self._video_bitrate // 2000))
+            answer_sdp = apply_video_bitrate_to_sdp(
+                answer_sdp, start_kbps=start_kbps, min_kbps=min_kbps
+            )
         return answer_sdp
 
     async def add_ice_candidate(self, sdp_mline_index: int, candidate: str) -> None:
@@ -1017,6 +1028,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
                 )
         elif self._video_push_err_logged:
             self._video_push_err_logged = False
+        self._video_bitrate = self._settings.video_output_bitrate
 
     async def push_audio(
         self,
@@ -1229,6 +1241,12 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         if self._enable_audio:
             answer_sdp = apply_opus_ptime_to_sdp(
                 answer_sdp, int(self._settings.webrtc_opus_frame_size_ms)
+            )
+        if self._enable_video:
+            min_kbps = max(250, min(1000, self._settings.webrtc_min_video_bitrate // 1000))
+            start_kbps = max(min_kbps, min(2500, self._video_bitrate // 2000))
+            answer_sdp = apply_video_bitrate_to_sdp(
+                answer_sdp, start_kbps=start_kbps, min_kbps=min_kbps
             )
         return answer_sdp
 

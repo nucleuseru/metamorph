@@ -310,17 +310,86 @@ def test_apply_opus_ptime_to_sdp_configures_low_latency_framing() -> None:
     assert apply_opus_ptime_to_sdp(video_only, ptime_ms=10) == video_only
 
 
+def test_apply_video_bitrate_to_sdp_and_nvenc_settings() -> None:
+    from metamorph_engine.webrtc.codecs import apply_video_bitrate_to_sdp, create_video_encoder
+
+    sdp = (
+        "v=0\r\n"
+        "m=video 9 UDP/TLS/RTP/SAVPF 102\r\n"
+        "a=rtpmap:102 H264/90000\r\n"
+        "a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1f\r\n"
+        "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+        "a=rtpmap:111 opus/48000/2\r\n"
+    )
+    updated = apply_video_bitrate_to_sdp(sdp, start_kbps=2500, min_kbps=1000)
+    assert (
+        "a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1f;"
+        "x-google-start-bitrate=2500;x-google-min-bitrate=1000\r\n"
+    ) in updated
+
+    no_fmtp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\n"
+    added = apply_video_bitrate_to_sdp(no_fmtp, start_kbps=2500, min_kbps=1000)
+    assert "a=fmtp:102 x-google-start-bitrate=2500;x-google-min-bitrate=1000\r\n" in added
+
+    audio_only = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n"
+    assert apply_video_bitrate_to_sdp(audio_only, start_kbps=2500, min_kbps=1000) == audio_only
+
+    props: dict[str, object] = {}
+
+    class _FakeElem:
+        def find_property(self, name: str) -> object:
+            return (
+                object()
+                if name
+                in (
+                    "bitrate",
+                    "gop-size",
+                    "bframes",
+                    "zerolatency",
+                    "repeat-sequence-header",
+                    "spatial-aq",
+                    "aq-strength",
+                    "preset",
+                    "rc-mode",
+                )
+                else None
+            )
+
+        def set_property(self, name: str, val: object) -> None:
+            props[name] = val
+
+    fake_gst = SimpleNamespace(ElementFactory=SimpleNamespace(make=lambda _f, _n=None: _FakeElem()))
+    with patch("metamorph_engine.webrtc.codecs.probe_nvenc_h264", return_value=True):
+        _enc, name = create_video_encoder(
+            fake_gst,
+            codec="H264",
+            use_nvenc=True,
+            bitrate_bps=6_000_000,
+            fps=16,
+            h264_profile="high",
+        )
+    assert name == "nvh264enc"
+    assert props["gop-size"] == 32
+    assert props["spatial-aq"] is True
+    assert props["aq-strength"] == 8
+
+
 def test_low_latency_engine_settings_defaults() -> None:
     from metamorph_engine.config import EngineSettings
 
     settings = EngineSettings(_env_file=None)  # type: ignore[call-arg]
-    assert settings.video_width == 840
-    assert settings.video_height == 480
-    assert settings.video_fps == 24
-    assert settings.video_scheduler_shift == pytest.approx(3.5)
+    assert settings.video_width == 1248
+    assert settings.video_height == 720
+    assert settings.video_output_width == 1280
+    assert settings.video_output_height == 720
+    assert settings.video_fps == 16
+    assert settings.video_scheduler_shift == pytest.approx(5.159)
     assert settings.video_settle_frames == 12
+    assert settings.video_upscale is True
     assert settings.video_upscaler_temporal_stabilize is True
     assert settings.video_upscaler_seam_smooth is True
+    assert settings.video_upscaler_cas_strength == pytest.approx(0.55)
+    assert settings.video_upscaler_grain_sigma == pytest.approx(0.6)
     assert settings.video_output_bitrate == 6_000_000
     assert settings.webrtc_min_video_bitrate == 1_500_000
     assert settings.voice_diffusion_steps == 15

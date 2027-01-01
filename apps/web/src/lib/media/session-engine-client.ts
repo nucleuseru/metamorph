@@ -75,7 +75,7 @@ const MAX_ICE_RESTARTS_PER_PEER = 2;
 const NETWORK_STATS_INTERVAL_MS = 1_500;
 const DEFAULT_CAPTURE_WIDTH = 1280;
 const DEFAULT_CAPTURE_HEIGHT = 720;
-const DEFAULT_CAPTURE_FPS = 24;
+const DEFAULT_CAPTURE_FPS = 16;
 const OUTBOUND_VIDEO_MAX_BITRATE_BPS = 4_000_000;
 const DEFAULT_OPUS_PTIME_MS = 10;
 const AUDIO_JITTER_BUFFER_TARGET_MS = 20;
@@ -935,7 +935,7 @@ export class RealtimeSessionClient {
       typeof videoCfg.height === "number" && videoCfg.height > 0 ? videoCfg.height : undefined;
     const isPortrait = cfgW !== undefined && cfgH !== undefined && cfgH > cfgW;
     // Request at least standard 720p (1280x720 or 720x1280) so UVC cameras never fall back to
-    // 4:3 640x480 and double-crop/upscale into JoyAI's 480p xVAE.
+    // 4:3 640x480 and double-crop/upscale into JoyAI's 720p xVAE.
     const floorW = isPortrait ? DEFAULT_CAPTURE_HEIGHT : DEFAULT_CAPTURE_WIDTH;
     const floorH = isPortrait ? DEFAULT_CAPTURE_WIDTH : DEFAULT_CAPTURE_HEIGHT;
     const width = cfgW !== undefined ? Math.max(cfgW, floorW) : floorW;

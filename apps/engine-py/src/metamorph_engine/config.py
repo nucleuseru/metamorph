@@ -116,17 +116,18 @@ class EngineSettings(BaseSettings):
     voice_model_dir: str = "/models"
 
     # Video pipeline (JoyAI-Video-Edit RV2V/V2V)
-    video_width: int = Field(default=840, ge=64, le=4096)
-    video_height: int = Field(default=480, ge=64, le=4096)
-    video_fps: int = Field(default=24, ge=1, le=120)
+    video_width: int = Field(default=1248, ge=64, le=4096)
+    video_height: int = Field(default=720, ge=64, le=4096)
+    video_fps: int = Field(default=16, ge=1, le=120)
     video_upscale: bool = True
     video_output_width: int = Field(default=1280, ge=64, le=4096)
     video_output_height: int = Field(default=720, ge=64, le=4096)
-    video_upscaler_model_path: str = "/models/span_x2.safetensors"
     video_upscaler_temporal_stabilize: bool = True
     video_upscaler_seam_smooth: bool = True
+    video_upscaler_cas_strength: float = Field(default=0.55, ge=0.0, le=1.0)
+    video_upscaler_grain_sigma: float = Field(default=0.6, ge=0.0, le=5.0)
     video_num_inference_steps: int = Field(default=2, ge=1, le=50)
-    video_scheduler_shift: float = Field(default=3.5, gt=0.0, le=20.0)
+    video_scheduler_shift: float = Field(default=5.159, gt=0.0, le=20.0)
     video_settle_frames: int = Field(default=12, ge=0, le=120)
     video_seed: int = 42
     video_output_quality: int = Field(default=75, ge=1, le=100)

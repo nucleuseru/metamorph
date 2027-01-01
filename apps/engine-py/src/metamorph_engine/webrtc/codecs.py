@@ -221,6 +221,80 @@ def apply_opus_ptime_to_sdp(sdp_text: str, ptime_ms: int) -> str:
     return f"{joined}\r\n" if had_trailing_nl else joined
 
 
+def apply_video_bitrate_to_sdp(
+    sdp_text: str,
+    *,
+    start_kbps: int = 2500,
+    min_kbps: int = 1000,
+) -> str:
+    """Annotate H.264/VP8 video `a=fmtp` lines with Google WebRTC start/min bitrate hints."""
+    if start_kbps <= 0 or "m=video" not in sdp_text:
+        return sdp_text
+
+    eff_min = max(250, min(min_kbps, start_kbps))
+    lines = sdp_text.replace("\r\n", "\n").split("\n")
+    had_trailing_nl = bool(lines and lines[-1] == "")
+    if had_trailing_nl:
+        lines = lines[:-1]
+
+    sections: list[list[str]] = []
+    cur: list[str] = []
+    for line in lines:
+        if line.startswith("m=") and cur:
+            sections.append(cur)
+            cur = [line]
+        else:
+            cur.append(line)
+    if cur:
+        sections.append(cur)
+
+    updated_lines: list[str] = []
+    for sec in sections:
+        if not sec or not sec[0].startswith("m=video "):
+            updated_lines.extend(sec)
+            continue
+
+        video_pts: set[int] = set()
+        for line in sec[1:]:
+            m_rtp = _RTPMAP_RE.match(line)
+            if m_rtp and m_rtp.group(2).upper() in ("H264", "VP8"):
+                video_pts.add(int(m_rtp.group(1)))
+
+        if not video_pts:
+            updated_lines.extend(sec)
+            continue
+
+        new_sec: list[str] = []
+        fmtp_seen_pts: set[int] = set()
+        for line in sec:
+            m_fmtp = _FMTP_RE.match(line)
+            if m_fmtp and int(m_fmtp.group(1)) in video_pts:
+                pt = int(m_fmtp.group(1))
+                fmtp_seen_pts.add(pt)
+                raw_params = [p.strip() for p in m_fmtp.group(2).split(";") if p.strip()]
+                filtered = [
+                    p
+                    for p in raw_params
+                    if not p.lower().startswith(
+                        ("x-google-start-bitrate=", "x-google-min-bitrate=")
+                    )
+                ]
+                filtered.append(f"x-google-start-bitrate={start_kbps}")
+                filtered.append(f"x-google-min-bitrate={eff_min}")
+                new_sec.append(f"a=fmtp:{pt} {';'.join(filtered)}")
+                continue
+            new_sec.append(line)
+
+        for pt in sorted(video_pts - fmtp_seen_pts):
+            new_sec.append(
+                f"a=fmtp:{pt} x-google-start-bitrate={start_kbps};x-google-min-bitrate={eff_min}"
+            )
+        updated_lines.extend(new_sec)
+
+    joined = "\r\n".join(updated_lines)
+    return f"{joined}\r\n" if had_trailing_nl else joined
+
+
 def parse_offer_sdp_codecs(sdp_text: str) -> OfferMediaInfo:
     """Parse remote browser SDP offer to pick matching video (H264/VP8) and Opus payload types."""
     sections: list[tuple[str, list[str]]] = []
@@ -403,7 +477,7 @@ def create_video_encoder(
 ) -> tuple[Any, str]:
     """Create a low-latency GStreamer H.264 (nvh264enc / x264enc) or VP8 encoder."""
     bitrate_kbps = max(250, bitrate_bps // 1000)
-    gop = max(8, fps)
+    gop = max(16, fps * 2)
 
     if codec == "VP8":
         enc = gst.ElementFactory.make("vp8enc", "video-enc")
@@ -424,6 +498,8 @@ def create_video_encoder(
             set_if_property(enc, "bframes", 0)
             set_if_property(enc, "zerolatency", True)
             set_if_property(enc, "repeat-sequence-header", True)
+            set_if_property(enc, "spatial-aq", True)
+            set_if_property(enc, "aq-strength", 8)
             set_enum_property_any(
                 enc, "preset", ("low-latency-hq", "low-latency", "low-latency-hp", "p1", 4)
             )

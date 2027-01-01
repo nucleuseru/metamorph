@@ -44,9 +44,9 @@ class VideoSessionConfig:
     prompt: str = (
         "Keep the person and scene temporally consistent while applying the requested edit."
     )
-    width: int = 840
-    height: int = 480
-    fps: int = 24
+    width: int = 1248
+    height: int = 720
+    fps: int = 16
     num_inference_steps: int = 2
     seed: int = 42
     output_quality: int = 75

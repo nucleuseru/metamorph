@@ -34,7 +34,7 @@ from metamorph_engine.video.base import (
     VideoSession,
     VideoSessionConfig,
 )
-from metamorph_engine.video.upscaler import SpanVideoUpscaler
+from metamorph_engine.video.upscaler import TemporalVideoPostProcessor
 
 logger = logging.getLogger("metamorph_engine.video.joyai")
 
@@ -63,14 +63,24 @@ def _apply_scheduler_shift(runtime: Any, shift: float) -> bool:
     num_train_timesteps = (
         int(getattr(cfg, "num_train_timesteps", 1000)) if cfg is not None else 1000
     )
+    sched_kwargs: dict[str, Any] = {
+        "num_train_timesteps": num_train_timesteps,
+        "shift": float(shift),
+    }
+    if cfg is not None:
+        if hasattr(cfg, "reverse"):
+            sched_kwargs["reverse"] = cfg.reverse
+        if hasattr(cfg, "solver"):
+            sched_kwargs["solver"] = cfg.solver
     sched_cls = type(scheduler)
     try:
-        new_scheduler = sched_cls(num_train_timesteps=num_train_timesteps, shift=float(shift))
+        new_scheduler = sched_cls(**sched_kwargs)
     except Exception:
-        sched_mod = importlib.import_module("xvideo.models.scheduler")
-        new_scheduler = sched_mod.FlowMatchDiscreteScheduler(
-            num_train_timesteps=num_train_timesteps, shift=float(shift)
-        )
+        try:
+            new_scheduler = sched_cls(num_train_timesteps=num_train_timesteps, shift=float(shift))
+        except Exception:
+            sched_mod = importlib.import_module("xvideo.models.scheduler")
+            new_scheduler = sched_mod.FlowMatchDiscreteScheduler(**sched_kwargs)
     pipeline.scheduler = new_scheduler
     runners = getattr(runtime, "graph_runners", None)
     if isinstance(runners, dict) and runners:
@@ -666,7 +676,7 @@ class JoyAIVideoPipeline(VideoPipeline):
         self.chunk_frames = 8
         self.infer_lock = threading.Lock()
         self._modules: _JoyAIModules | None = None
-        self._upscaler: SpanVideoUpscaler | None = None
+        self._upscaler: TemporalVideoPostProcessor | None = None
         self._prepared: _PreparedVideoAssets | None = None
 
     def require_modules(self) -> _JoyAIModules:
@@ -766,17 +776,15 @@ class JoyAIVideoPipeline(VideoPipeline):
             snap(self.settings.video_width, 24) if callable(snap) else self.settings.video_width
         )
 
-        if self.settings.video_upscale and (
-            warmup_w < self.settings.video_output_width
-            or warmup_h < self.settings.video_output_height
-        ):
-            self._upscaler = SpanVideoUpscaler(
-                model_path=self.settings.video_upscaler_model_path,
+        if self.settings.video_upscale:
+            self._upscaler = TemporalVideoPostProcessor(
                 target_width=self.settings.video_output_width,
                 target_height=self.settings.video_output_height,
                 device=self.settings.device,
                 temporal_stabilize=self.settings.video_upscaler_temporal_stabilize,
                 seam_smooth=self.settings.video_upscaler_seam_smooth,
+                cas_strength=self.settings.video_upscaler_cas_strength,
+                grain_sigma=self.settings.video_upscaler_grain_sigma,
             )
         else:
             self._upscaler = None

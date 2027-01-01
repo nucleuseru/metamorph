@@ -5,7 +5,7 @@ import { defaultOrchestratorConfig } from "../../src/orchestrator/config.ts";
 import { buildEngineEnv, resolveHardwareProfile } from "../../src/orchestrator/sizing.ts";
 
 describe("Hardware sizing and engine env generation", () => {
-  test("uses single unified engine image while sizing RTX 5090 for video and smaller Ampere GPUs for voice", () => {
+  test("uses single unified engine image while sizing RTX PRO 6000 for 720p video and smaller Ampere GPUs for voice", () => {
     const voiceStd = resolveHardwareProfile({
       modalities: ["voice"],
       quality: "standard",
@@ -15,6 +15,7 @@ describe("Hardware sizing and engine env generation", () => {
     assert.equal(voiceStd.enableVoice, true);
     assert.equal(voiceStd.enableVideo, false);
     assert.equal(voiceStd.gpuName, undefined);
+    assert.equal(voiceStd.gpuNames, undefined);
     assert.equal(voiceStd.minVramGb, 4);
     assert.equal(voiceStd.maxVramGb, 24);
     assert.equal(voiceStd.minComputeCap, 800);
@@ -25,10 +26,22 @@ describe("Hardware sizing and engine env generation", () => {
       config: defaultOrchestratorConfig,
     });
     assert.equal(videoStd.image, "metamorph-engine:latest");
-    assert.equal(videoStd.gpuName, "RTX 5090");
-    assert.equal(videoStd.minVramGb, 32);
+    assert.equal(videoStd.gpuName, "RTX PRO 6000");
+    assert.deepEqual(videoStd.gpuNames, [
+      "RTX PRO 6000 WS",
+      "RTX PRO 6000 S",
+      "RTX PRO 6000 Max-Q",
+      "RTX PRO 6000",
+    ]);
+    assert.equal(videoStd.minVramGb, 96);
+    assert.equal(videoStd.minComputeCap, 1200);
     assert.equal(videoStd.maxVramGb, undefined);
     assert.equal(videoStd.diskGb, 70);
+    assert.equal(videoStd.videoWidth, 1248);
+    assert.equal(videoStd.videoHeight, 720);
+    assert.equal(videoStd.videoOutputWidth, 1280);
+    assert.equal(videoStd.videoOutputHeight, 720);
+    assert.equal(videoStd.videoFps, 16);
     assert.equal(videoStd.enableVoice, false);
     assert.equal(videoStd.enableVideo, true);
     assert.ok(videoStd.minVramGb > voiceStd.minVramGb);
@@ -40,12 +53,15 @@ describe("Hardware sizing and engine env generation", () => {
       config: defaultOrchestratorConfig,
     });
     assert.equal(dualHighDefault.image, "metamorph-engine:latest");
-    assert.equal(dualHighDefault.gpuName, "RTX 5090");
-    assert.equal(dualHighDefault.minVramGb, 32);
+    assert.equal(dualHighDefault.gpuName, "RTX PRO 6000");
+    assert.deepEqual(dualHighDefault.gpuNames, videoStd.gpuNames);
+    assert.equal(dualHighDefault.minVramGb, 96);
+    assert.equal(dualHighDefault.minComputeCap, 1200);
+    assert.equal(dualHighDefault.videoWidth, 1248);
+    assert.equal(dualHighDefault.videoHeight, 720);
+    assert.equal(dualHighDefault.videoFps, 16);
     assert.equal(dualHighDefault.enableVoice, true);
     assert.equal(dualHighDefault.enableVideo, true);
-    assert.ok(dualHighDefault.videoWidth > videoStd.videoWidth);
-    assert.ok(dualHighDefault.videoHeight > videoStd.videoHeight);
 
     const dualHighOverride = resolveHardwareProfile({
       modalities: ["voice", "video"],
@@ -55,7 +71,9 @@ describe("Hardware sizing and engine env generation", () => {
     });
     assert.equal(dualHighOverride.image, "metamorph-engine:latest");
     assert.equal(dualHighOverride.gpuName, "H100 SXM");
+    assert.equal(dualHighOverride.gpuNames, undefined);
     assert.equal(dualHighOverride.minVramGb, 32);
+    assert.equal(dualHighOverride.minComputeCap, 890);
   });
 
   test("populates JWKS-only ENGINE_* environment variables isolated per modality", () => {
@@ -132,18 +150,18 @@ describe("Hardware sizing and engine env generation", () => {
     assert.equal(voiceEnv["HF_TOKEN"], undefined);
   });
 
-  test("flips inference and 720p output dimensions for portrait orientation", () => {
+  test("flips native 720p inference and output dimensions for portrait orientation", () => {
     const landscapeHw = resolveHardwareProfile({
       modalities: ["voice", "video"],
       quality: "standard",
       orientation: "landscape",
       config: defaultOrchestratorConfig,
     });
-    assert.equal(landscapeHw.videoWidth, 840);
-    assert.equal(landscapeHw.videoHeight, 480);
+    assert.equal(landscapeHw.videoWidth, 1248);
+    assert.equal(landscapeHw.videoHeight, 720);
     assert.equal(landscapeHw.videoOutputWidth, 1280);
     assert.equal(landscapeHw.videoOutputHeight, 720);
-    assert.equal(landscapeHw.videoFps, 24);
+    assert.equal(landscapeHw.videoFps, 16);
 
     const portraitHw = resolveHardwareProfile({
       modalities: ["voice", "video"],
@@ -151,11 +169,11 @@ describe("Hardware sizing and engine env generation", () => {
       orientation: "portrait",
       config: defaultOrchestratorConfig,
     });
-    assert.equal(portraitHw.videoWidth, 480);
-    assert.equal(portraitHw.videoHeight, 840);
+    assert.equal(portraitHw.videoWidth, 720);
+    assert.equal(portraitHw.videoHeight, 1248);
     assert.equal(portraitHw.videoOutputWidth, 720);
     assert.equal(portraitHw.videoOutputHeight, 1280);
-    assert.equal(portraitHw.videoFps, 24);
+    assert.equal(portraitHw.videoFps, 16);
 
     const portraitEnv = buildEngineEnv({
       instanceId: "inst-portrait",
@@ -165,11 +183,11 @@ describe("Hardware sizing and engine env generation", () => {
       idleTimeoutS: 120,
       disconnectTimeoutS: 30,
     });
-    assert.equal(portraitEnv["ENGINE_VIDEO_WIDTH"], "480");
-    assert.equal(portraitEnv["ENGINE_VIDEO_HEIGHT"], "840");
+    assert.equal(portraitEnv["ENGINE_VIDEO_WIDTH"], "720");
+    assert.equal(portraitEnv["ENGINE_VIDEO_HEIGHT"], "1248");
     assert.equal(portraitEnv["ENGINE_VIDEO_OUTPUT_WIDTH"], "720");
     assert.equal(portraitEnv["ENGINE_VIDEO_OUTPUT_HEIGHT"], "1280");
-    assert.equal(portraitEnv["ENGINE_VIDEO_FPS"], "24");
+    assert.equal(portraitEnv["ENGINE_VIDEO_FPS"], "16");
   });
 
   test("omits user-specific env vars when building poolable container env", () => {

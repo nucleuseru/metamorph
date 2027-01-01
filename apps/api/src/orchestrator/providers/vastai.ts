@@ -443,7 +443,9 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
     if (minComputeCap > 0) {
       baseSearchQuery["compute_cap"] = { gte: minComputeCap };
     }
-    if (request.hardware.gpuName) {
+    if (request.hardware.gpuNames && request.hardware.gpuNames.length > 0) {
+      baseSearchQuery["gpu_name"] = { in: [...request.hardware.gpuNames] };
+    } else if (request.hardware.gpuName) {
       baseSearchQuery["gpu_name"] = { eq: request.hardware.gpuName };
     }
     if (config.maxPricePerHrUsd !== undefined) {
@@ -665,8 +667,9 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
         const offerEnv = { ...envMap };
         if (enableVideo && config.resolveCacheUrl && !offerEnv["ENGINE_VIDEO_COMPILE_CACHE_URL"]) {
           const gpuSlug = normalizeGpuCacheSlug(offer.gpu_name ?? "unknown");
+          const resSlug = `${request.hardware.videoWidth}x${request.hardware.videoHeight}`;
           const compileRes = yield* config.resolveCacheUrl(
-            `engine-cache/compile/${gpuSlug}.tar.zst`,
+            `engine-cache/compile/${gpuSlug}-${resSlug}.tar.zst`,
             "application/zstd",
           );
           if (compileRes.downloadUrl) {
