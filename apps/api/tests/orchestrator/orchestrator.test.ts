@@ -102,7 +102,6 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
         const session = yield* orchestrator.provisionSession({
           userId: "user-1",
           modalities: ["voice", "video"],
-          quality: "standard",
           instanceId: "inst-1",
         });
 
@@ -124,7 +123,6 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
           .provisionSession({
             userId: "user-1",
             modalities: ["voice"],
-            quality: "standard",
           })
           .pipe(Effect.flip);
         assert.equal(conflict._tag, "ActiveSessionConflictError");
@@ -271,7 +269,6 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
         const session = yield* orchestrator.provisionSession({
           userId: "user-fail",
           modalities: ["voice", "video"],
-          quality: "standard",
           instanceId: "inst-fail",
         });
 
@@ -422,7 +419,6 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
         const session = yield* orchestrator.provisionSession({
           userId: "user-fast",
           modalities: ["voice"],
-          quality: "standard",
           instanceId: "inst-fast",
         });
 
@@ -542,7 +538,6 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
           personaId: null,
           status: "active",
           modalities: ["voice"],
-          quality: "standard",
           provider: "vastai",
           providerInstanceId: "pod-expired",
           gpuType: "RTX 5090",
@@ -638,7 +633,6 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
           return yield* orchestrator.provisionSession({
             userId: "user-rollback",
             modalities: ["voice"],
-            quality: "standard",
             instanceId: "inst-rollback",
           });
         }),
@@ -689,7 +683,6 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
           personaId: null,
           status: "warming",
           modalities: ["video", "voice"],
-          quality: "high",
           provider: "vastai",
           providerInstanceId: "pod-logs",
           gpuType: "RTX 5090",
@@ -809,7 +802,6 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
         const okSession = yield* orchestrator.provisionSession({
           userId: "user-tel-1",
           modalities: ["voice"],
-          quality: "standard",
           instanceId: "inst-tel-ok",
         });
         assert.equal(okSession.providerMachineId, "1501");
@@ -837,7 +829,6 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
         const failSession = yield* orchestrator.provisionSession({
           userId: "user-tel-2",
           modalities: ["voice"],
-          quality: "standard",
           instanceId: "inst-tel-fail",
         });
 
@@ -970,7 +961,6 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
         const s1 = yield* orchestrator.provisionSession({
           userId: "user-warm-1",
           modalities: ["voice", "video"],
-          quality: "standard",
           instanceId: "sess-warm-1",
           initialPrompt: "user-1 secret prompt",
         });
@@ -1001,7 +991,6 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
         const s2 = yield* orchestrator.provisionSession({
           userId: "user-warm-2",
           modalities: ["voice", "video"],
-          quality: "standard",
           instanceId: "sess-warm-2",
         });
         assert.equal(provisionCount, 1);
@@ -1041,7 +1030,6 @@ describe("EngineOrchestrator lifecycle, webhooks, conflicts, and reconciliation"
         const s3 = yield* orchestrator.provisionSession({
           userId: "user-warm-3",
           modalities: ["voice", "video"],
-          quality: "standard",
           instanceId: "sess-warm-3",
         });
         assert.deepEqual(terminatedIds, ["vast-pod-1"]);

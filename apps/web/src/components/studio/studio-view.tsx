@@ -598,7 +598,6 @@ export function StudioView() {
     try {
       await createSessionMutation.mutateAsync({
         modalities,
-        quality: "standard",
         ...(hasVideo ? { orientation: config.orientation } : {}),
         ...(config.personaId ? { personaId: config.personaId } : {}),
         ...(hasVideo && config.prompt.trim() ? { prompt: config.prompt.trim() } : {}),

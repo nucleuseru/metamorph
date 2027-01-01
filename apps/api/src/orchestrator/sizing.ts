@@ -1,4 +1,4 @@
-import type { Modality, QualityTier, VideoOrientation } from "@metamorph/shared";
+import type { Modality, VideoOrientation } from "@metamorph/shared";
 
 import type { OrchestratorConfigShape } from "./config.ts";
 
@@ -18,6 +18,7 @@ export interface HardwareSpec {
   readonly diskGb: number;
   readonly gpuName?: string | undefined;
   readonly gpuNames?: ReadonlyArray<string> | undefined;
+  readonly videoOrientation: VideoOrientation;
   readonly videoWidth: number;
   readonly videoHeight: number;
   readonly videoFps: number;
@@ -27,10 +28,8 @@ export interface HardwareSpec {
 
 export interface ResolveHardwareInput {
   readonly modalities: ReadonlyArray<Modality>;
-  readonly quality: QualityTier;
   readonly orientation?: VideoOrientation | undefined;
   readonly config: OrchestratorConfigShape;
-  readonly gpuTypeOverride?: string | undefined;
   readonly imageOverride?: string | undefined;
 }
 
@@ -39,7 +38,9 @@ export function resolveHardwareProfile(input: ResolveHardwareInput): HardwareSpe
   const enableVoice = input.modalities.includes("voice");
   const enableVideo = input.modalities.includes("video");
 
-  const isPortrait = input.orientation === "portrait";
+  const videoOrientation: VideoOrientation =
+    input.orientation === "portrait" ? "portrait" : "landscape";
+  const isPortrait = videoOrientation === "portrait";
   const baseW = 1248;
   const baseH = 720;
   const videoWidth = isPortrait ? baseH : baseW;
@@ -55,24 +56,15 @@ export function resolveHardwareProfile(input: ResolveHardwareInput): HardwareSpe
 
   if (!enableVideo) {
     minVramGb = 4;
-    maxVramGb = input.gpuTypeOverride ? undefined : 24;
+    maxVramGb = 24;
     minComputeCap = 800;
     diskGb = 15;
-  } else if (input.gpuTypeOverride) {
-    minVramGb = 32;
-    minComputeCap = 890;
-    diskGb = 70;
   } else {
     minVramGb = 96;
     minComputeCap = 1200;
     diskGb = 70;
     gpuName = "RTX PRO 6000";
     gpuNames = RTX_PRO_6000_GPU_NAMES;
-  }
-
-  if (input.gpuTypeOverride) {
-    gpuName = input.gpuTypeOverride;
-    gpuNames = undefined;
   }
 
   const image = input.imageOverride ?? `${input.config.imageRepo}:${input.config.imageTag}`;
@@ -86,6 +78,7 @@ export function resolveHardwareProfile(input: ResolveHardwareInput): HardwareSpe
     diskGb,
     gpuName,
     gpuNames,
+    videoOrientation,
     videoWidth,
     videoHeight,
     videoFps,
@@ -133,9 +126,7 @@ export function buildEngineEnv(input: BuildEngineEnvInput): Record<string, strin
   }
 
   if (input.hardware.enableVideo) {
-    env["ENGINE_VIDEO_WIDTH"] = String(input.hardware.videoWidth);
-    env["ENGINE_VIDEO_HEIGHT"] = String(input.hardware.videoHeight);
-    env["ENGINE_VIDEO_FPS"] = String(input.hardware.videoFps);
+    env["ENGINE_VIDEO_ORIENTATION"] = input.hardware.videoOrientation;
   }
 
   if (input.config.jwtIssuer) {
@@ -155,9 +146,6 @@ export function buildEngineEnv(input: BuildEngineEnvInput): Record<string, strin
   }
   if (input.config.hfToken && input.hardware.enableVideo) {
     env["HF_TOKEN"] = input.config.hfToken;
-  }
-  if (input.config.videoCompileMode && input.hardware.enableVideo) {
-    env["ENGINE_VIDEO_COMPILE_MODE"] = input.config.videoCompileMode;
   }
   if (!poolable && input.initialPrompt && input.hardware.enableVideo) {
     env["ENGINE_INITIAL_PROMPT"] = input.initialPrompt;

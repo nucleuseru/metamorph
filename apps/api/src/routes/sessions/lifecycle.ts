@@ -44,12 +44,9 @@ export const makeSessionLifecycleHandlers = (
           const { user } = yield* CurrentSession;
           const clientCountry = yield* getClientCountryFromRequest;
 
-          if (
-            (payload.providerOverride !== undefined || payload.gpuTypeOverride !== undefined) &&
-            !orchestratorConfig.allowOverrides
-          ) {
+          if (payload.providerOverride !== undefined && !orchestratorConfig.allowOverrides) {
             return yield* new Forbidden({
-              message: "Provider and GPU overrides are disabled on this server.",
+              message: "Provider overrides are disabled on this server.",
             });
           }
 
@@ -91,7 +88,6 @@ export const makeSessionLifecycleHandlers = (
           const initialRefAudioUrl = hasVoice ? (payload.refAudioUrl ?? signedAudUrl) : null;
           const initialPrompt = hasVideo ? (payload.prompt ?? personaRecord?.prompt ?? null) : null;
 
-          const quality = payload.quality ?? "standard";
           const explicitRegions = normalizeRegionList(payload.preferredRegions);
           const preferredRegions =
             explicitRegions.length > 0
@@ -104,7 +100,6 @@ export const makeSessionLifecycleHandlers = (
             .provisionSession({
               userId: user.id,
               modalities: resolvedModalities,
-              quality,
               orientation: payload.orientation,
               personaId: personaRecord?.id ?? null,
               initialPrompt,
@@ -113,7 +108,6 @@ export const makeSessionLifecycleHandlers = (
               refImageAssetId,
               refAudioAssetId,
               providerOverride: payload.providerOverride,
-              gpuTypeOverride: payload.gpuTypeOverride,
               ...(preferredRegions && preferredRegions.length > 0 ? { preferredRegions } : {}),
             })
             .pipe(

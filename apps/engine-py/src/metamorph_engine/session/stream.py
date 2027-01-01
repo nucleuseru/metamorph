@@ -30,15 +30,26 @@ from metamorph_engine.video.base import (
     VideoSessionConfig,
 )
 from metamorph_engine.voice.base import (
+    VOICE_BLOCK_TIME_S,
+    VOICE_SAMPLE_RATE,
     AudioChunkIn,
     AudioChunkOut,
     AudioSessionConfig,
     VoicePipeline,
     VoiceSession,
 )
-from metamorph_engine.webrtc.av_sync import AUDIO_PUSH_CB, VIDEO_PUSH_CB, EngineAVSyncAligner
+from metamorph_engine.webrtc.av_sync import (
+    AUDIO_PUSH_CB,
+    AV_SYNC_MAX_HOLD_MS,
+    AV_SYNC_SAFETY_MARGIN_MS,
+    VIDEO_PUSH_CB,
+    EngineAVSyncAligner,
+)
+from metamorph_engine.webrtc.gst_peer import WEBRTC_OPUS_FRAME_SIZE_MS
 
 logger = logging.getLogger("metamorph_engine.session.stream")
+
+STATS_INTERVAL_S = 1.0
 
 
 class ModalityForbiddenError(PermissionError):
@@ -99,10 +110,8 @@ class EngineStreamSession:
             else None
         )
 
-        block_time_s = (
-            voice_config.block_time_s if voice_config is not None else settings.voice_block_time_s
-        )
-        audio_chunks_per_s = 1000.0 / float(settings.webrtc_opus_frame_size_ms)
+        block_time_s = voice_config.block_time_s if voice_config is not None else VOICE_BLOCK_TIME_S
+        audio_chunks_per_s = 1000.0 / float(WEBRTC_OPUS_FRAME_SIZE_MS)
         self._voice_block_chunks = max(16, round(block_time_s * audio_chunks_per_s))
         self._voice_in_q: asyncio.Queue[AudioChunkIn | None] = asyncio.Queue(
             maxsize=self._voice_block_chunks + 12
@@ -138,10 +147,10 @@ class EngineStreamSession:
             audio_enabled=self.voice_active,
             video_fps=video_config.fps if video_config is not None else settings.video_fps,
             video_chunk_frames=video_chunk_frames,
-            audio_slice_ms=settings.webrtc_opus_frame_size_ms,
-            enabled=settings.av_sync_enabled,
-            safety_margin_ms=settings.av_sync_safety_margin_ms,
-            max_hold_ms=settings.av_sync_max_hold_ms,
+            audio_slice_ms=WEBRTC_OPUS_FRAME_SIZE_MS,
+            enabled=True,
+            safety_margin_ms=AV_SYNC_SAFETY_MARGIN_MS,
+            max_hold_ms=AV_SYNC_MAX_HOLD_MS,
         )
 
         self._last_speech_active: bool | None = None
@@ -246,11 +255,10 @@ class EngineStreamSession:
         loop = asyncio.get_running_loop()
 
         if ref_audio is not None and self._voice_session is not None and self._voice_executor:
-            sr = self._settings.voice_sample_rate
             v_sess = self._voice_session
             await loop.run_in_executor(
                 self._voice_executor,
-                lambda: v_sess.update_reference_audio(ref_audio, sr),
+                lambda: v_sess.update_reference_audio(ref_audio, VOICE_SAMPLE_RATE),
             )
 
         if voice_config is not None and self._voice_session is not None and self._voice_executor:
@@ -500,7 +508,7 @@ class EngineStreamSession:
                 await self._send_control_cb({"type": "error", "message": f"Video error: {exc}"})
 
     async def _telemetry_loop(self) -> None:
-        interval = self._settings.stats_interval_s
+        interval = STATS_INTERVAL_S
         last_log_s = time.monotonic()
         prev_in_vid = 0
         prev_out_vid = 0

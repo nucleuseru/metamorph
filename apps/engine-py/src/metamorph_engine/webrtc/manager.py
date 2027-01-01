@@ -15,7 +15,7 @@ import numpy as np
 from pydantic import ValidationError
 
 from metamorph_engine.config import EngineSettings
-from metamorph_engine.server.auth import AuthError, JWTAuthenticator, JWTClaims
+from metamorph_engine.server.auth import JWT_LEEWAY_S, AuthError, JWTAuthenticator, JWTClaims
 from metamorph_engine.server.lifecycle import (
     InstanceLifecycleManager,
     LifecycleConflictError,
@@ -37,16 +37,25 @@ from metamorph_engine.session import (
     EngineStreamSession,
     ModalityForbiddenError,
 )
-from metamorph_engine.video.base import VideoFrameIn, VideoFrameOut
-from metamorph_engine.voice.base import AudioChunkIn
+from metamorph_engine.video.base import VIDEO_OUTPUT_BITRATE, VideoFrameIn, VideoFrameOut
+from metamorph_engine.voice.base import (
+    VOICE_OUTPUT_SAMPLE_RATE,
+    VOICE_SAMPLE_RATE,
+    AudioChunkIn,
+)
 from metamorph_engine.webrtc.abr import AdaptiveBitrateController, NetworkFeedback
 from metamorph_engine.webrtc.gst_peer import (
+    WEBRTC_MIN_VIDEO_BITRATE,
+    WEBRTC_OPUS_FEC_LOSS_PCT,
     GstWebRtcPeerTransport,
     PeerCallbacks,
     WebRtcPeerTransport,
 )
 
 logger = logging.getLogger("metamorph_engine.webrtc.manager")
+
+WEBRTC_HEARTBEAT_TIMEOUT_S = 20.0
+WEBRTC_ABR_POLL_INTERVAL_S = 1.0
 
 TransportFactory = Callable[
     [str, EngineSettings, PeerCallbacks, asyncio.AbstractEventLoop], WebRtcPeerTransport
@@ -139,9 +148,9 @@ class WebRtcSessionController:
         if peer.expiry_task is not None and not peer.expiry_task.done():
             peer.expiry_task.cancel()
             peer.expiry_task = None
-        if not self._settings.enforce_token_expiry or not peer.claims.exp:
+        if not peer.claims.exp:
             return
-        delay_s = max(0.0, peer.claims.exp + self._settings.jwt_leeway_s - time.time())
+        delay_s = max(0.0, peer.claims.exp + JWT_LEEWAY_S - time.time())
         expected_exp = peer.claims.exp
 
         async def _watchdog() -> None:
@@ -166,7 +175,7 @@ class WebRtcSessionController:
         )
 
     def _schedule_heartbeat_watchdog(self, peer: _ActivePeer) -> None:
-        timeout_s = self._settings.webrtc_heartbeat_timeout_s
+        timeout_s = WEBRTC_HEARTBEAT_TIMEOUT_S
 
         async def _heartbeat() -> None:
             try:
@@ -213,9 +222,7 @@ class WebRtcSessionController:
             peer.transport.update_audio_fec(decision.opus_fec_loss_pct)
 
     def _schedule_abr_loop(self, peer: _ActivePeer) -> None:
-        if not self._settings.webrtc_abr_enabled:
-            return
-        interval_s = self._settings.webrtc_abr_poll_interval_s
+        interval_s = WEBRTC_ABR_POLL_INTERVAL_S
 
         async def _poll_stats() -> None:
             try:
@@ -340,12 +347,6 @@ class WebRtcSessionController:
                     patch,
                     authorized_modalities=peer.claims.modalities,
                 )
-                if patch.video is not None and patch.video.output_quality is not None:
-                    # Map 1-100 quality to proportional bitrate scaling around configured default
-                    scale = max(0.35, min(1.5, patch.video.output_quality / 75.0))
-                    new_max = round(self._settings.video_output_bitrate * scale)
-                    clamped = peer.abr.set_max_bitrate(new_max)
-                    peer.transport.update_video_bitrate(clamped)
                 peer.transport.request_keyframe()
                 await peer.transport.send_control({"type": "config_updated", **res.model_dump()})
             except ModalityForbiddenError as exc:
@@ -467,19 +468,15 @@ class WebRtcSessionController:
             )
             video_out_size = video_in_size
             video_fps = v_cfg.fps if v_cfg is not None else self._settings.video_fps
-            video_bitrate = (
-                v_cfg.output_bitrate if v_cfg is not None else self._settings.video_output_bitrate
-            )
-            audio_in_sr = (
-                a_cfg.input_sample_rate if a_cfg is not None else self._settings.voice_sample_rate
-            )
+            video_bitrate = v_cfg.output_bitrate if v_cfg is not None else VIDEO_OUTPUT_BITRATE
+            audio_in_sr = a_cfg.input_sample_rate if a_cfg is not None else VOICE_SAMPLE_RATE
             audio_out_sr = (
                 a_cfg.output_sample_rate
                 if a_cfg is not None
                 else (
-                    self._settings.voice_output_sample_rate
-                    if self._settings.voice_enhance and self._settings.backend == "gpu"
-                    else self._settings.voice_sample_rate
+                    VOICE_OUTPUT_SAMPLE_RATE
+                    if self._settings.backend == "gpu"
+                    else VOICE_SAMPLE_RATE
                 )
             )
 
@@ -505,10 +502,10 @@ class WebRtcSessionController:
 
         abr = AdaptiveBitrateController(
             initial_bitrate_bps=video_bitrate,
-            min_bitrate_bps=self._settings.webrtc_min_video_bitrate,
+            min_bitrate_bps=WEBRTC_MIN_VIDEO_BITRATE,
             max_bitrate_bps=video_bitrate,
-            baseline_opus_loss_pct=self._settings.webrtc_opus_fec_loss_pct,
-            enabled=self._settings.webrtc_abr_enabled,
+            baseline_opus_loss_pct=WEBRTC_OPUS_FEC_LOSS_PCT,
+            enabled=True,
         )
         active_peer = _ActivePeer(
             peer_id=peer_id,

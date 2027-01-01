@@ -18,7 +18,6 @@ export interface OrchestratorConfigShape {
   readonly jwtJwksUrl: string | undefined;
   readonly allowedAssetHosts: string | undefined;
   readonly hfToken: string | undefined;
-  readonly videoCompileMode: string | undefined;
 }
 
 const cleanOpt = (opt: Option.Option<string>): string | undefined => {
@@ -45,7 +44,6 @@ export const defaultOrchestratorConfig: OrchestratorConfigShape = {
   jwtJwksUrl: undefined,
   allowedAssetHosts: undefined,
   hfToken: undefined,
-  videoCompileMode: undefined,
 };
 
 export class OrchestratorConfig extends Context.Service<
@@ -111,7 +109,6 @@ export class OrchestratorConfig extends Context.Service<
         Config.String("ENGINE_ALLOWED_ASSET_HOSTS"),
       );
       const hfTokenOpt = yield* Config.option(Config.Redacted("HF_TOKEN"));
-      const videoCompileModeOpt = yield* Config.option(Config.String("ENGINE_VIDEO_COMPILE_MODE"));
 
       const apiPublicUrl = cleanOpt(apiPublicUrlOpt)?.replace(/\/+$/, "");
       const betterAuthUrl = cleanOpt(betterAuthUrlOpt)?.replace(/\/+$/, "");
@@ -143,7 +140,6 @@ export class OrchestratorConfig extends Context.Service<
         jwtJwksUrl,
         allowedAssetHosts: cleanOpt(allowedAssetHostsOpt),
         hfToken: hfTokenRaw === "" ? undefined : hfTokenRaw,
-        videoCompileMode: cleanOpt(videoCompileModeOpt),
       });
     }),
   );

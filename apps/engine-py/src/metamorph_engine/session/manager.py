@@ -7,7 +7,6 @@ import inspect
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
 from typing import Any
 
 import numpy as np
@@ -15,13 +14,11 @@ from PIL import Image
 
 from metamorph_engine.config import EngineSettings
 from metamorph_engine.server.protocol import (
-    AudioStartConfig,
     BootstrapStatus,
     ConfigUpdateResponse,
     Modality,
     SessionConfigPatch,
     SyncTelemetry,
-    VideoStartConfig,
 )
 from metamorph_engine.session.assets import AssetError, AssetLoader
 from metamorph_engine.session.stream import (
@@ -30,8 +27,18 @@ from metamorph_engine.session.stream import (
     ModalityForbiddenError,
 )
 from metamorph_engine.session.telemetry import zero_sync_telemetry
-from metamorph_engine.video.base import VideoPipeline, VideoSessionConfig
-from metamorph_engine.voice.base import AudioSessionConfig, VoicePipeline
+from metamorph_engine.video.base import (
+    VIDEO_OUTPUT_BITRATE,
+    VIDEO_SETTLE_FRAMES,
+    VideoPipeline,
+    VideoSessionConfig,
+)
+from metamorph_engine.voice.base import (
+    VOICE_OUTPUT_SAMPLE_RATE,
+    VOICE_SAMPLE_RATE,
+    AudioSessionConfig,
+    VoicePipeline,
+)
 from metamorph_engine.webrtc.av_sync import AUDIO_PUSH_CB, VIDEO_PUSH_CB
 
 logger = logging.getLogger("metamorph_engine.session.manager")
@@ -80,8 +87,6 @@ class EngineSessionManager:
         self._has_custom_prompt: bool = bool(settings.initial_prompt)
         self._staged_ref_image: Image.Image | None = None
         self._staged_ref_audio: np.ndarray | None = None
-        self._staged_video_updates: dict[str, Any] = {}
-        self._staged_audio_updates: dict[str, Any] = {}
         self._initial_ref_image_bootstrapped = False
         self._initial_ref_audio_bootstrapped = False
 
@@ -133,7 +138,7 @@ class EngineSessionManager:
                 return None
             try:
                 return await self._asset_loader.load_ref_audio(
-                    target_sr=self._settings.voice_sample_rate,
+                    target_sr=VOICE_SAMPLE_RATE,
                     url=self._settings.initial_ref_audio_url,
                 )
             except Exception as exc:
@@ -162,7 +167,7 @@ class EngineSessionManager:
             await asyncio.to_thread(
                 self._voice_pipeline.set_reference_audio,
                 prefetched_audio,
-                self._settings.voice_sample_rate,
+                VOICE_SAMPLE_RATE,
             )
             self._initial_ref_audio_bootstrapped = True
 
@@ -202,14 +207,14 @@ class EngineSessionManager:
             and self._voice_pipeline is not None
         ):
             audio = await self._asset_loader.load_ref_audio(
-                target_sr=self._settings.voice_sample_rate,
+                target_sr=VOICE_SAMPLE_RATE,
                 url=self._settings.initial_ref_audio_url,
             )
             self._staged_ref_audio = audio
             await asyncio.to_thread(
                 self._voice_pipeline.set_reference_audio,
                 audio,
-                self._settings.voice_sample_rate,
+                VOICE_SAMPLE_RATE,
             )
             self._initial_ref_audio_bootstrapped = True
 
@@ -234,56 +239,26 @@ class EngineSessionManager:
             return self._active_stream.sync_telemetry()
         return zero_sync_telemetry()
 
-    @staticmethod
-    def _extract_patch_updates(cfg: VideoStartConfig | AudioStartConfig) -> dict[str, Any]:
-        return {
-            name: getattr(cfg, name)
-            for name in cfg.model_fields_set
-            if name != "enabled" and getattr(cfg, name) is not None
-        }
-
     def _default_voice_output_sr(self) -> int:
-        if self._settings.voice_enhance and self._settings.backend == "gpu":
-            return self._settings.voice_output_sample_rate
-        return self._settings.voice_sample_rate
+        if self._settings.backend == "gpu":
+            return VOICE_OUTPUT_SAMPLE_RATE
+        return VOICE_SAMPLE_RATE
 
-    def _build_audio_config(self, override: AudioStartConfig | None) -> AudioSessionConfig:
-        base = AudioSessionConfig(
-            input_sample_rate=self._settings.voice_sample_rate,
+    def _build_audio_config(self) -> AudioSessionConfig:
+        return AudioSessionConfig(
+            input_sample_rate=VOICE_SAMPLE_RATE,
             output_sample_rate=self._default_voice_output_sr(),
-            diffusion_steps=self._settings.voice_diffusion_steps,
-            cfg_rate=self._settings.voice_cfg_rate,
-            block_time_s=self._settings.voice_block_time_s,
-            vad_threshold=self._settings.voice_vad_threshold,
         )
-        merged: dict[str, Any] = dict(self._staged_audio_updates)
-        if override is not None:
-            merged.update(self._extract_patch_updates(override))
-        if merged:
-            base = replace(base, **merged)
-        return base
 
-    def _build_video_config(self, override: VideoStartConfig | None) -> VideoSessionConfig:
-        base = VideoSessionConfig(
+    def _build_video_config(self) -> VideoSessionConfig:
+        return VideoSessionConfig(
             prompt=self._staged_prompt,
             width=self._settings.video_width,
             height=self._settings.video_height,
             fps=self._settings.video_fps,
-            num_inference_steps=self._settings.video_num_inference_steps,
-            seed=self._settings.video_seed,
-            output_quality=self._settings.video_output_quality,
-            output_bitrate=self._settings.video_output_bitrate,
-            settle_frames=(
-                self._settings.video_settle_frames if self._settings.backend == "gpu" else 0
-            ),
+            output_bitrate=VIDEO_OUTPUT_BITRATE,
+            settle_frames=VIDEO_SETTLE_FRAMES if self._settings.backend == "gpu" else 0,
         )
-        if self._staged_video_updates:
-            base = replace(base, **self._staged_video_updates)
-        if override is not None:
-            updates = self._extract_patch_updates(override)
-            if updates:
-                base = replace(base, **updates)
-        return base
 
     async def apply_config_patch(
         self,
@@ -348,7 +323,7 @@ class EngineSessionManager:
             or patch.ref_audio_base64 is not None
         ):
             new_ref_audio = await self._asset_loader.load_ref_audio(
-                target_sr=self._settings.voice_sample_rate,
+                target_sr=VOICE_SAMPLE_RATE,
                 url=patch.ref_audio_url,
                 b64=patch.ref_audio_base64,
                 raw_bytes=ref_audio_bytes,
@@ -364,8 +339,6 @@ class EngineSessionManager:
                     self._has_custom_prompt = True
             if update_ref_image:
                 self._staged_ref_image = new_ref_image
-            if patch.video is not None:
-                self._staged_video_updates.update(self._extract_patch_updates(patch.video))
 
             if new_ref_audio is not None:
                 self._staged_ref_audio = new_ref_audio
@@ -378,22 +351,20 @@ class EngineSessionManager:
                     await asyncio.to_thread(
                         self._voice_pipeline.set_reference_audio,
                         new_ref_audio,
-                        self._settings.voice_sample_rate,
+                        VOICE_SAMPLE_RATE,
                     )
-            if patch.audio is not None:
-                self._staged_audio_updates.update(self._extract_patch_updates(patch.audio))
 
             hot_swapped = False
             if hot_swap_active and self._active_stream is not None:
                 await self._active_stream.hot_swap(
                     voice_config=(
-                        self._build_audio_config(patch.audio)
+                        self._build_audio_config()
                         if (patch.audio is not None and self._active_stream.voice_active)
                         else None
                     ),
                     ref_audio=new_ref_audio,
                     video_config=(
-                        self._build_video_config(patch.video)
+                        self._build_video_config()
                         if (
                             (
                                 patch.prompt is not None
@@ -456,8 +427,8 @@ class EngineSessionManager:
                 settings=self._settings,
                 voice_pipeline=self._voice_pipeline if want_voice else None,
                 video_pipeline=self._video_pipeline if want_video else None,
-                voice_config=self._build_audio_config(patch.audio) if want_voice else None,
-                video_config=self._build_video_config(patch.video) if want_video else None,
+                voice_config=self._build_audio_config() if want_voice else None,
+                video_config=self._build_video_config() if want_video else None,
                 ref_image=self._staged_ref_image if want_video else None,
                 on_video_out=on_video_out,
                 on_audio_out=on_audio_out,

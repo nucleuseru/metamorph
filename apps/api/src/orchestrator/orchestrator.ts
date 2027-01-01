@@ -3,7 +3,6 @@ import {
   type Modality,
   type OrchestratedSessionStatus,
   type ProviderName,
-  type QualityTier,
   type SessionEvent,
   type VideoOrientation,
 } from "@metamorph/shared";
@@ -33,7 +32,6 @@ import { parseEngineLogBatch, parseWebhookEvent, verifyWebhookSignature } from "
 export interface ProvisionSessionInput {
   readonly userId: string;
   readonly modalities: ReadonlyArray<Modality>;
-  readonly quality: QualityTier;
   readonly orientation?: VideoOrientation | undefined;
   readonly personaId?: string | null | undefined;
   readonly initialPrompt?: string | null | undefined;
@@ -42,7 +40,6 @@ export interface ProvisionSessionInput {
   readonly refImageAssetId?: string | null | undefined;
   readonly refAudioAssetId?: string | null | undefined;
   readonly providerOverride?: ProviderName | undefined;
-  readonly gpuTypeOverride?: string | undefined;
   readonly imageOverride?: string | undefined;
   readonly instanceId?: string | undefined;
   readonly preferredRegions?: ReadonlyArray<string> | undefined;
@@ -569,10 +566,8 @@ export class EngineOrchestrator extends Context.Service<
 
         const hardware = resolveHardwareProfile({
           modalities: uniqueModalities,
-          quality: input.quality,
           orientation: input.orientation,
           config,
-          gpuTypeOverride: config.allowOverrides ? input.gpuTypeOverride : undefined,
           imageOverride: config.allowOverrides ? input.imageOverride : undefined,
         });
 
@@ -691,7 +686,6 @@ export class EngineOrchestrator extends Context.Service<
               instanceId: sessionId,
               userId: input.userId,
               modalities: uniqueModalities,
-              quality: input.quality,
               hardware,
               env,
               ...(input.preferredRegions !== undefined
@@ -724,7 +718,6 @@ export class EngineOrchestrator extends Context.Service<
             personaId: input.personaId ?? null,
             status: "provisioning",
             modalities: uniqueModalities,
-            quality: input.quality,
             provider: provisionedProvider,
             providerInstanceId: provisionedInstanceId,
             providerMachineId: provisionedMachineId,

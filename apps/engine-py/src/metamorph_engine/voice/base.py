@@ -9,18 +9,27 @@ import numpy as np
 
 from metamorph_engine.server.protocol import FrameFlags
 
+VOICE_SAMPLE_RATE = 22050
+VOICE_OUTPUT_SAMPLE_RATE = 48000
+VOICE_LAVASR_CUTOFF_HZ = 8000
+VOICE_DIFFUSION_STEPS = 15
+VOICE_BLOCK_TIME_S = 0.2
+VOICE_MAX_PROMPT_LENGTH_S = 5.0
+VOICE_EXTRA_CONTEXT_LEFT_S = 3.0
+VOICE_CFG_RATE = 0.7
+VOICE_VAD_THRESHOLD = 0.5
+
 
 @dataclass(frozen=True, slots=True)
 class AudioSessionConfig:
     """Resolved runtime parameters for a voice conversion stream."""
 
-    input_sample_rate: int = 22050
-    output_sample_rate: int = 22050
-    diffusion_steps: int = 15
-    cfg_rate: float = 0.7
-    block_time_s: float = 0.2
-    vad_threshold: float = 0.5
-    passthrough: bool = False
+    input_sample_rate: int = VOICE_SAMPLE_RATE
+    output_sample_rate: int = VOICE_OUTPUT_SAMPLE_RATE
+    diffusion_steps: int = VOICE_DIFFUSION_STEPS
+    cfg_rate: float = VOICE_CFG_RATE
+    block_time_s: float = VOICE_BLOCK_TIME_S
+    vad_threshold: float = VOICE_VAD_THRESHOLD
 
 
 @dataclass(frozen=True, slots=True)

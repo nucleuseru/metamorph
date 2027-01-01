@@ -61,8 +61,8 @@
   },
   "apps/api/drizzle/20261124161834_amused_whirlwind/migration.sql": {
     "mtime": 1798213212.5602221,
-    "seen": 1798820463.2004356,
-    "ast_hash": "",
+    "seen": 1798832429.794668,
+    "ast_hash": "eb427e94dcbe2bffb501ed22344e91f3",
     "semantic_hash": ""
   },
   "apps/api/drizzle/20261124161834_amused_whirlwind/snapshot.json": {
@@ -73,8 +73,8 @@
   },
   "apps/api/drizzle/20261124170605_exotic_queen_noir/migration.sql": {
     "mtime": 1798213212.560289,
-    "seen": 1798820463.2004418,
-    "ast_hash": "",
+    "seen": 1798832429.7946737,
+    "ast_hash": "076b377f439822e5f36583f15c83047e",
     "semantic_hash": ""
   },
   "apps/api/drizzle/20261124170605_exotic_queen_noir/snapshot.json": {
@@ -85,8 +85,8 @@
   },
   "apps/api/drizzle/20261204215012_nostalgic_mentallo/migration.sql": {
     "mtime": 1798213212.5604568,
-    "seen": 1798820463.200447,
-    "ast_hash": "",
+    "seen": 1798832429.7946787,
+    "ast_hash": "d7e329aebd89423ce43e83eefde38c61",
     "semantic_hash": ""
   },
   "apps/api/drizzle/20261204215012_nostalgic_mentallo/snapshot.json": {
@@ -97,8 +97,8 @@
   },
   "apps/api/drizzle/20261208185320_drop_engine_session_instances/migration.sql": {
     "mtime": 1798213212.5605505,
-    "seen": 1798820463.2004523,
-    "ast_hash": "",
+    "seen": 1798832429.7946837,
+    "ast_hash": "894ab7b93860c17817e2bb620a940739",
     "semantic_hash": ""
   },
   "apps/api/drizzle/20261208185320_drop_engine_session_instances/snapshot.json": {
@@ -109,8 +109,8 @@
   },
   "apps/api/drizzle/20261215153506_drop_engine_session_ws_url/migration.sql": {
     "mtime": 1798213212.5606503,
-    "seen": 1798820463.2004569,
-    "ast_hash": "",
+    "seen": 1798832429.7946885,
+    "ast_hash": "790f39fffa52624622b1240e7e54fa02",
     "semantic_hash": ""
   },
   "apps/api/drizzle/20261215153506_drop_engine_session_ws_url/snapshot.json": {
@@ -121,8 +121,8 @@
   },
   "apps/api/drizzle/20261217023148_add_provider_machine_stats/migration.sql": {
     "mtime": 1798213212.5607238,
-    "seen": 1798820463.2004614,
-    "ast_hash": "",
+    "seen": 1798832429.7946928,
+    "ast_hash": "623a4aa3e345fafc41cd606fd4d0db38",
     "semantic_hash": ""
   },
   "apps/api/drizzle/20261217023148_add_provider_machine_stats/snapshot.json": {
@@ -133,8 +133,8 @@
   },
   "apps/api/drizzle/20261217024416_add_warm_pool_instance/migration.sql": {
     "mtime": 1798213212.5607982,
-    "seen": 1798820463.2004662,
-    "ast_hash": "",
+    "seen": 1798832429.7946975,
+    "ast_hash": "46a4cf1a4e2b05be88d0fa54ee672653",
     "semantic_hash": ""
   },
   "apps/api/drizzle/20261217024416_add_warm_pool_instance/snapshot.json": {
@@ -145,8 +145,8 @@
   },
   "apps/api/drizzle/20261217031934_broken_ricochet/migration.sql": {
     "mtime": 1798213212.5608816,
-    "seen": 1798820463.200471,
-    "ast_hash": "",
+    "seen": 1798832429.7947018,
+    "ast_hash": "05538314f08bee5905da4bdae3cf94c9",
     "semantic_hash": ""
   },
   "apps/api/drizzle/20261217031934_broken_ricochet/snapshot.json": {

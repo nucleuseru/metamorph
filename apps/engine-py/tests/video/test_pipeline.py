@@ -54,9 +54,7 @@ def test_compile_cache_tar_zst_roundtrip(tmp_path: Path) -> None:
         (src_cache / "torchinductor").mkdir(parents=True)
         (src_cache / "torchinductor" / "kernel.bin").write_bytes(b"compiled-kernel-bytes")
 
-        assert (
-            _resolve_video_compile_mode("auto", cache_dir=src_cache) == "max-autotune-no-cudagraphs"
-        )
+        assert _resolve_video_compile_mode(cache_dir=src_cache) == "max-autotune-no-cudagraphs"
 
         url = f"http://127.0.0.1:{port}/cache.tar.zst"
         assert _pack_and_upload_compile_cache(src_cache, url, "max-autotune-no-cudagraphs") is True
@@ -64,8 +62,8 @@ def test_compile_cache_tar_zst_roundtrip(tmp_path: Path) -> None:
         assert len(stored["/cache.tar.zst"]) > 0
 
         dst_cache = tmp_path / "dst-cache"
-        assert _resolve_video_compile_mode("auto", cache_dir=dst_cache) == "default"
-        assert _resolve_video_compile_mode("auto", cache_dir=dst_cache, build_for_upload=True) == (
+        assert _resolve_video_compile_mode(cache_dir=dst_cache) == "default"
+        assert _resolve_video_compile_mode(cache_dir=dst_cache, build_for_upload=True) == (
             "max-autotune-no-cudagraphs"
         )
         assert _configure_and_seed_compile_cache(dst_cache, url) is True
@@ -73,9 +71,7 @@ def test_compile_cache_tar_zst_roundtrip(tmp_path: Path) -> None:
         assert (dst_cache / _CACHE_MODE_MARKER).read_text(encoding="utf-8").strip() == (
             "max-autotune-no-cudagraphs"
         )
-        assert _resolve_video_compile_mode("auto", cache_dir=dst_cache) == (
-            "max-autotune-no-cudagraphs"
-        )
+        assert _resolve_video_compile_mode(cache_dir=dst_cache) == "max-autotune-no-cudagraphs"
     finally:
         server.shutdown()
         server.server_close()
@@ -121,7 +117,6 @@ def test_joyai_runtime_hooks_and_patch_assets_present(monkeypatch: pytest.Monkey
 
     engine_root = Path(__file__).resolve().parents[2]
     assert (engine_root / "patches" / "joyomni_ops-broadcast-norm.patch").is_file()
-    assert (engine_root / "scripts" / "quantize_dit_fp8.py").is_file()
 
 
 def test_joyai_inflight_cap_and_split_chunk_flags() -> None:

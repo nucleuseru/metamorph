@@ -19,7 +19,6 @@ def build_video_test_settings(**overrides: Any) -> EngineSettings:
         "jwt_jwks_url": "https://api.example.test/.well-known/engine-jwks.json",
         "startup_idle_timeout_s": 10.0,
         "disconnect_timeout_s": 5.0,
-        "stats_interval_s": 0.2,
     }
     defaults.update(overrides)
     return EngineSettings(**defaults)

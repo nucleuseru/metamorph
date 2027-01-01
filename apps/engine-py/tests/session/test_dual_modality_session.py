@@ -19,8 +19,6 @@ from metamorph_engine.voice.mock import SimulatedVoicePipeline
 
 
 def _create_dual_app(**setting_overrides: object):
-    setting_overrides.setdefault("stats_interval_s", 10.0)
-    setting_overrides.setdefault("av_sync_enabled", False)
     settings = build_engine_test_settings(
         enable_voice=True,
         enable_video=True,
@@ -73,7 +71,7 @@ def test_dual_modality_webrtc_streaming_and_hotswap(jwks_signer: Ed25519PrivateK
                 "sdp": SAMPLE_OFFER_SDP,
                 "config": {
                     "prompt": "cyberpunk armor",
-                    "video": {"enabled": True, "width": 64, "height": 48, "fps": 24},
+                    "video": {"enabled": True},
                     "audio": {"enabled": True},
                 },
             },
@@ -82,8 +80,9 @@ def test_dual_modality_webrtc_streaming_and_hotswap(jwks_signer: Ed25519PrivateK
         ans = offer_resp.json()
         assert ans["voice_active"] is True
         assert ans["video_active"] is True
-        assert ans["video_config"]["width"] == 64
-        assert ans["video_config"]["height"] == 48
+        assert ans["video_config"]["width"] == 1248
+        assert ans["video_config"]["height"] == 720
+        assert ans["video_config"]["fps"] == 16
         assert ans["audio_config"]["sample_rate"] == 48000
 
         peer = app.state.test_webrtc_hub.latest

@@ -2,9 +2,6 @@ import { Schema } from "effect";
 
 import { EngineConfigUpdateResponse, EngineSessionStatusResponse } from "./engine-schemas.ts";
 
-export const QualityTier = Schema.Literals(["standard", "high"]);
-export type QualityTier = typeof QualityTier.Type;
-
 export const VideoOrientation = Schema.Literals(["landscape", "portrait"]);
 export type VideoOrientation = typeof VideoOrientation.Type;
 

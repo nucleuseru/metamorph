@@ -222,7 +222,6 @@ function makeSession(modalities: Array<"voice" | "video"> = ["voice", "video"]):
     personaId: null,
     status: "ready",
     modalities,
-    quality: "standard",
     provider: "local",
     gpuType: "local-cpu-sim",
     image: "metamorph-engine:latest",
@@ -259,8 +258,8 @@ function makeSession(modalities: Array<"voice" | "video"> = ["voice", "video"]):
       prompt: "cyberpunk jacket",
       refImageUrl: "https://cdn.example.com/ref.jpg",
       refAudioUrl: "https://cdn.example.com/ref.wav",
-      video: { fps: 24 },
-      audio: { diffusion_steps: 10 },
+      video: { enabled: true },
+      audio: { enabled: true },
     },
   };
 }
@@ -856,7 +855,7 @@ describe("RealtimeSessionClient (native WebRTC + DataChannel)", () => {
       ...session,
       initialConfig: {
         ...session.initialConfig,
-        video: { width: 840, height: 480, fps: 24 },
+        video: { enabled: true },
       },
     };
 
@@ -934,13 +933,13 @@ describe("RealtimeSessionClient (native WebRTC + DataChannel)", () => {
     assert.ok(sentOffers[0]!.includes("a=ptime:10"));
     assert.ok(sentOffers[0]!.includes("minptime=10"));
 
-    // Camera capture upgrades 840x480 session floor to 1280x720@24, avoids motion contentHint,
+    // Camera capture uses locked 1280x720@16, avoids motion contentHint,
     // raises uplink maxBitrate to 4 Mbps, and sets degradationPreference = "maintain-resolution"
     const videoCapture = capturedConstraints.find((c) => Boolean(c.video))
       ?.video as MediaTrackConstraints;
     assert.deepEqual(videoCapture.width, { ideal: 1280 });
     assert.deepEqual(videoCapture.height, { ideal: 720 });
-    assert.deepEqual(videoCapture.frameRate, { ideal: 24, max: 24 });
+    assert.deepEqual(videoCapture.frameRate, { ideal: 16, max: 16 });
     const audioCapture = capturedConstraints.find((c) => Boolean(c.audio))
       ?.audio as MediaTrackConstraints;
     assert.equal(audioCapture.echoCancellation, false);
@@ -949,7 +948,7 @@ describe("RealtimeSessionClient (native WebRTC + DataChannel)", () => {
     const videoTrack = createdTracks.find((t) => t.kind === "video");
     assert.notEqual(videoTrack?.contentHint, "motion");
     const videoSender = pc.senders.find((s) => s.track?.kind === "video");
-    assert.equal(videoSender?.params.encodings[0]?.maxFramerate, 24);
+    assert.equal(videoSender?.params.encodings[0]?.maxFramerate, 16);
     assert.equal(videoSender?.params.encodings[0]?.maxBitrate, 4_000_000);
     assert.equal(
       (videoSender?.params as RTCRtpSendParameters | undefined)?.degradationPreference,

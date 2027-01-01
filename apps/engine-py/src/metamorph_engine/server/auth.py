@@ -12,6 +12,9 @@ from pydantic import BaseModel
 from metamorph_engine.config import EngineSettings
 from metamorph_engine.server.protocol import Modality
 
+JWT_JWKS_CACHE_TTL_S = 300
+JWT_LEEWAY_S = 10
+
 
 class AuthError(Exception):
     """Authentication or authorization failure with HTTP and WS close codes."""
@@ -50,7 +53,7 @@ class JWTAuthenticator:
             self._jwk_client = jwt.PyJWKClient(
                 settings.jwt_jwks_url,
                 cache_keys=True,
-                lifespan=settings.jwt_jwks_cache_ttl_s,
+                lifespan=JWT_JWKS_CACHE_TTL_S,
             )
         self._bound_user_id: str | None = settings.user_id
 
@@ -72,13 +75,12 @@ class JWTAuthenticator:
             raise AuthError(401, 4001, "Missing JWT token.")
         token = token.strip()
 
-        required = ["sub", "exp"] if self._settings.enforce_token_expiry else ["sub"]
         decode_kwargs: dict[str, Any] = {
             "algorithms": ["EdDSA"],
-            "leeway": self._settings.jwt_leeway_s,
+            "leeway": JWT_LEEWAY_S,
             "options": {
-                "require": required,
-                "verify_exp": self._settings.enforce_token_expiry,
+                "require": ["sub", "exp"],
+                "verify_exp": True,
             },
         }
         if self._settings.jwt_audience:

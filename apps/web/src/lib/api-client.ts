@@ -6,7 +6,6 @@ import type {
   Modality,
   OrchestratedSessionStatus,
   ProviderName,
-  QualityTier,
   SessionConnectionMode,
   SessionEngineStatusResponse,
   SessionEvent,
@@ -129,7 +128,6 @@ export interface SessionDetail {
   readonly personaId: string | null;
   readonly status: OrchestratedSessionStatus;
   readonly modalities: ReadonlyArray<Modality>;
-  readonly quality: QualityTier;
   readonly provider: ProviderName;
   readonly gpuType: string;
   readonly image: string;
@@ -152,7 +150,6 @@ export interface SessionDetail {
 
 export interface CreateSessionInput {
   readonly modalities?: ReadonlyArray<Modality>;
-  readonly quality?: QualityTier;
   readonly orientation?: VideoOrientation;
   readonly personaId?: string;
   readonly prompt?: string;
@@ -163,7 +160,6 @@ export interface CreateSessionInput {
   readonly video?: VideoStartConfig;
   readonly audio?: AudioStartConfig;
   readonly providerOverride?: ProviderName;
-  readonly gpuTypeOverride?: string;
   readonly preferredRegions?: ReadonlyArray<string>;
 }
 

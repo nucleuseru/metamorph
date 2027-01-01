@@ -20,6 +20,9 @@ if TYPE_CHECKING:
 type VIDEO_PUSH_CB = Callable[[VideoFrameOut, int, int], Awaitable[None]]
 type AUDIO_PUSH_CB = Callable[[np.ndarray, int, int, int], Awaitable[None]]
 
+AV_SYNC_SAFETY_MARGIN_MS = 20.0
+AV_SYNC_MAX_HOLD_MS = 1_500.0
+
 
 @dataclass(slots=True)
 class _HeldVideo:
@@ -57,12 +60,12 @@ class EngineAVSyncAligner:
         on_audio_ready: AUDIO_PUSH_CB | None = None,
         video_enabled: bool = False,
         audio_enabled: bool = False,
-        video_fps: int = 24,
+        video_fps: int = 16,
         video_chunk_frames: int = 8,
         audio_slice_ms: int = 10,
         enabled: bool = True,
-        safety_margin_ms: float = 20.0,
-        max_hold_ms: float = 1_500.0,
+        safety_margin_ms: float = AV_SYNC_SAFETY_MARGIN_MS,
+        max_hold_ms: float = AV_SYNC_MAX_HOLD_MS,
         jitter_multiplier: float = 2.0,
         slew_up_ms_per_s: float = 300.0,
         slew_down_ms_per_s: float = 60.0,

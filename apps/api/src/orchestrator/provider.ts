@@ -1,4 +1,4 @@
-import type { Modality, ProviderName, QualityTier } from "@metamorph/shared";
+import type { Modality, ProviderName } from "@metamorph/shared";
 import { Context, Effect, Layer, Schema } from "effect";
 import type { HttpClientResponse } from "effect/http";
 
@@ -78,7 +78,6 @@ export interface ProvisionRequest {
   readonly instanceId: string;
   readonly userId: string;
   readonly modalities: ReadonlyArray<Modality>;
-  readonly quality: QualityTier;
   readonly hardware: HardwareSpec;
   readonly env: Readonly<Record<string, string>>;
   readonly preferredRegions?: ReadonlyArray<string> | undefined;
@@ -182,7 +181,6 @@ export function makeProviderRegistry(providers: ReadonlyArray<GpuProvider>): Pro
       if (providers.length === 0) {
         return yield* new NoCapacityError({
           modality: request.hardware.enableVideo ? "video" : "voice",
-          quality: request.quality,
           attemptedProviders: [],
           message: "No GPU providers are configured.",
         });
@@ -209,7 +207,6 @@ export function makeProviderRegistry(providers: ReadonlyArray<GpuProvider>): Pro
 
       return yield* new NoCapacityError({
         modality: request.hardware.enableVideo ? "video" : "voice",
-        quality: request.quality,
         attemptedProviders: attempted,
         message:
           lastFailure?.message ??

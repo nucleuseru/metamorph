@@ -44,7 +44,7 @@
 
 ### Real-Time Sessions & Engine Control (`/sessions`, Authenticated)
 
-- `POST /sessions` — Provision on-demand dedicated GPU/local engine instances (1 active session per user; `409` on conflict). Accepts `modalities` (`["voice"]`, `["video"]`, or `["voice", "video"]`), `quality` (`"standard"` 480p24 | `"high"` 720p24), optional `personaId`, reference assets/URLs, and initial config overrides. Returns session metadata, `connection` info (`mode`: `"webrtc"`, `signalingUrl`, `httpUrl`, `iceServers`, `iceServersExpiresAt`, `token`, `tokenExpiresAt`), and `initialConfig`.
+- `POST /sessions` — Provision on-demand dedicated GPU/local engine instances (1 active session per user; `409` on conflict). Accepts `modalities` (`["voice"]`, `["video"]`, or `["voice", "video"]`), optional `orientation` (`"landscape"` `1248x720@16` | `"portrait"` `720x1248@16` on RTX PRO 6000), optional `personaId`, reference assets/URLs, and initial config. Returns session metadata, `connection` info (`mode`: `"webrtc"`, `signalingUrl`, `httpUrl`, `iceServers`, `iceServersExpiresAt`, `token`, `tokenExpiresAt`), and `initialConfig`.
 - `GET /sessions?includeEnded=&limit=` — List user sessions.
 - `GET /sessions/active` — Get the current active session (`null` if none).
 - `GET /sessions/:id` — Get session details and fresh connection token + client ICE servers.

@@ -19,8 +19,12 @@ import numpy as np
 
 from metamorph_engine.config import EngineSettings
 from metamorph_engine.server.protocol import FrameFlags, IceServerConfig
-from metamorph_engine.video.base import VideoFrameIn, VideoFrameOut
-from metamorph_engine.voice.base import AudioChunkIn
+from metamorph_engine.video.base import VIDEO_OUTPUT_BITRATE, VideoFrameIn, VideoFrameOut
+from metamorph_engine.voice.base import (
+    VOICE_OUTPUT_SAMPLE_RATE,
+    VOICE_SAMPLE_RATE,
+    AudioChunkIn,
+)
 from metamorph_engine.webrtc.abr import (
     NetworkFeedback,
     extract_gst_stats_entries,
@@ -44,6 +48,14 @@ from metamorph_engine.webrtc.codecs import (
 from metamorph_engine.webrtc.runtime import GstRuntime
 
 logger = logging.getLogger("metamorph_engine.webrtc.gst_peer")
+
+WEBRTC_ICE_GATHER_TIMEOUT_S = 1.5
+WEBRTC_DISCONNECT_GRACE_S = 10.0
+WEBRTC_AUDIO_BITRATE = 128_000
+WEBRTC_JITTER_BUFFER_MS = 40
+WEBRTC_OPUS_FRAME_SIZE_MS = 10
+WEBRTC_OPUS_FEC_LOSS_PCT = 10
+WEBRTC_MIN_VIDEO_BITRATE = 1_500_000
 
 
 @dataclass(slots=True)
@@ -164,11 +176,9 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         self._video_in_size: tuple[int, int] = (settings.video_width, settings.video_height)
         self._video_out_size: tuple[int, int] = (settings.video_width, settings.video_height)
         self._video_fps = settings.video_fps
-        self._audio_in_sample_rate = settings.voice_sample_rate
+        self._audio_in_sample_rate = VOICE_SAMPLE_RATE
         self._audio_out_sample_rate = (
-            settings.voice_output_sample_rate
-            if settings.voice_enhance and settings.backend == "gpu"
-            else settings.voice_sample_rate
+            VOICE_OUTPUT_SAMPLE_RATE if settings.backend == "gpu" else VOICE_SAMPLE_RATE
         )
         self._enable_video = False
         self._enable_audio = False
@@ -190,7 +200,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         self._video_egress_ssrc: int | None = None
         self._audio_egress_ssrc: int | None = None
         self._video_push_err_logged = False
-        self._video_bitrate = self._settings.video_output_bitrate
+        self._video_bitrate = VIDEO_OUTPUT_BITRATE
 
     def _allocate_egress_ssrc(self) -> int:
         """Allocate a unique non-zero 32-bit RTP SSRC for an egress payloader/capsfilter.
@@ -244,10 +254,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
 
     def _configure_ice_servers(self, webrtc: Any, ice_servers: list[IceServerConfig]) -> None:
         set_enum_property_any(webrtc, "bundle-policy", ("max-bundle", 3))
-        if self._settings.webrtc_ice_transport_policy == "relay":
-            set_enum_property_any(webrtc, "ice-transport-policy", ("relay", 1))
-        else:
-            set_enum_property_any(webrtc, "ice-transport-policy", ("all", 0))
+        set_enum_property_any(webrtc, "ice-transport-policy", ("all", 0))
 
         stun_set = False
         for server in ice_servers:
@@ -298,7 +305,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         appsrc.set_property("caps", raw_caps)
         self._egress_video_caps_size = (width, height)
 
-        use_nvenc = self._settings.video_use_nvenc and self._settings.backend == "gpu"
+        use_nvenc = self._settings.backend == "gpu"
         enc, enc_name = create_video_encoder(
             gst,
             codec=codec,
@@ -416,10 +423,10 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         opusenc = gst.ElementFactory.make("opusenc", "audio-enc")
         if opusenc is None:
             raise RuntimeError("GStreamer element 'opusenc' is unavailable.")
-        set_if_property(opusenc, "bitrate", self._settings.webrtc_audio_bitrate)
+        set_if_property(opusenc, "bitrate", WEBRTC_AUDIO_BITRATE)
         set_if_property(opusenc, "inband-fec", True)
-        set_if_property(opusenc, "packet-loss-percentage", self._settings.webrtc_opus_fec_loss_pct)
-        frame_ms = int(self._settings.webrtc_opus_frame_size_ms)
+        set_if_property(opusenc, "packet-loss-percentage", WEBRTC_OPUS_FEC_LOSS_PCT)
+        frame_ms = WEBRTC_OPUS_FRAME_SIZE_MS
         set_enum_property_any(opusenc, "frame-size", (str(frame_ms), frame_ms))
         set_enum_property_any(opusenc, "audio-type", ("generic", 2049))
         set_enum_property_any(opusenc, "bandwidth", ("fullband", 1105))
@@ -500,7 +507,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         if encoding == "H264":
             depay = gst.ElementFactory.make("rtph264depay", f"vdepay-{tag}")
             parser = gst.ElementFactory.make("h264parse", f"vparse-{tag}")
-            use_nvdec = self._settings.video_use_nvenc and self._settings.backend == "gpu"
+            use_nvdec = self._settings.backend == "gpu"
             dec, _ = create_h264_decoder(gst, use_nvdec=use_nvdec)
             elems.extend([depay, parser, dec])
         elif encoding == "VP8":
@@ -755,7 +762,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
             elif state == ice_enum.DISCONNECTED:
                 if self._disconnect_timer is None:
                     self._disconnect_timer = self._loop.call_later(
-                        self._settings.webrtc_disconnect_grace_s,
+                        WEBRTC_DISCONNECT_GRACE_S,
                         lambda: self._trigger_disconnect("ice_disconnected_timeout"),
                     )
             elif state in (ice_enum.FAILED, ice_enum.CLOSED):
@@ -815,7 +822,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
             raise RuntimeError("Failed creating GStreamer pipeline or webrtcbin.")
 
         self._configure_ice_servers(webrtc, ice_servers)
-        set_if_property(webrtc, "latency", self._settings.webrtc_jitter_buffer_ms)
+        set_if_property(webrtc, "latency", WEBRTC_JITTER_BUFFER_MS)
         set_if_property(webrtc, "reuse-source-pads", True)
         pipeline.add(webrtc)
 
@@ -955,7 +962,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(
                     self._gather_done_fut,
-                    timeout=self._settings.webrtc_ice_gather_timeout_s,
+                    timeout=WEBRTC_ICE_GATHER_TIMEOUT_S,
                 )
 
         local_desc = webrtc.get_property("local-description")
@@ -964,11 +971,9 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
             candidates = list(self._gathered_candidates)
         answer_sdp = embed_ice_candidates_in_sdp(base_sdp, candidates)
         if self._enable_audio:
-            answer_sdp = apply_opus_ptime_to_sdp(
-                answer_sdp, int(self._settings.webrtc_opus_frame_size_ms)
-            )
+            answer_sdp = apply_opus_ptime_to_sdp(answer_sdp, WEBRTC_OPUS_FRAME_SIZE_MS)
         if self._enable_video:
-            min_kbps = max(250, min(1000, self._settings.webrtc_min_video_bitrate // 1000))
+            min_kbps = max(250, min(1000, WEBRTC_MIN_VIDEO_BITRATE // 1000))
             start_kbps = max(min_kbps, min(2500, self._video_bitrate // 2000))
             answer_sdp = apply_video_bitrate_to_sdp(
                 answer_sdp, start_kbps=start_kbps, min_kbps=min_kbps
@@ -1025,7 +1030,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
                 )
         elif self._video_push_err_logged:
             self._video_push_err_logged = False
-        self._video_bitrate = self._settings.video_output_bitrate
+        self._video_bitrate = VIDEO_OUTPUT_BITRATE
 
     async def push_audio(
         self,
@@ -1226,7 +1231,7 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(
                     self._gather_done_fut,
-                    timeout=self._settings.webrtc_ice_gather_timeout_s,
+                    timeout=WEBRTC_ICE_GATHER_TIMEOUT_S,
                 )
 
         local_desc = webrtc.get_property("local-description")
@@ -1236,11 +1241,9 @@ class GstWebRtcPeerTransport(WebRtcPeerTransport):
         self.request_keyframe()
         answer_sdp = embed_ice_candidates_in_sdp(base_sdp, candidates)
         if self._enable_audio:
-            answer_sdp = apply_opus_ptime_to_sdp(
-                answer_sdp, int(self._settings.webrtc_opus_frame_size_ms)
-            )
+            answer_sdp = apply_opus_ptime_to_sdp(answer_sdp, WEBRTC_OPUS_FRAME_SIZE_MS)
         if self._enable_video:
-            min_kbps = max(250, min(1000, self._settings.webrtc_min_video_bitrate // 1000))
+            min_kbps = max(250, min(1000, WEBRTC_MIN_VIDEO_BITRATE // 1000))
             start_kbps = max(min_kbps, min(2500, self._video_bitrate // 2000))
             answer_sdp = apply_video_bitrate_to_sdp(
                 answer_sdp, start_kbps=start_kbps, min_kbps=min_kbps

@@ -37,10 +37,8 @@ function makeRequest(
     instanceId,
     userId: "user-1",
     modalities,
-    quality: "standard",
     hardware: resolveHardwareProfile({
       modalities,
-      quality: "standard",
       config: defaultOrchestratorConfig,
     }),
     env: {

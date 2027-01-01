@@ -55,12 +55,6 @@ async def test_gst_webrtc_end_to_end_h264_opus_datachannel_loopback() -> None:
         backend="mock",
         enable_voice=True,
         enable_video=True,
-        video_width=160,
-        video_height=120,
-        video_fps=15,
-        video_use_nvenc=False,
-        av_sync_enabled=False,
-        webrtc_ice_gather_timeout_s=2.0,
     )
     asset_loader = AssetLoader(settings)
     manager = EngineSessionManager(
@@ -343,8 +337,6 @@ async def test_gst_webrtc_voice_only_chrome_offer_stats_and_ice_restart() -> Non
         backend="mock",
         enable_voice=True,
         enable_video=False,
-        av_sync_enabled=False,
-        webrtc_ice_gather_timeout_s=1.0,
     )
     loop = asyncio.get_running_loop()
 
@@ -493,12 +485,6 @@ async def test_gst_webrtc_chrome_rtx_offer_announces_nonzero_primary_ssrc(
         backend="mock",
         enable_voice=True,
         enable_video=True,
-        video_width=160,
-        video_height=120,
-        video_fps=15,
-        video_use_nvenc=False,
-        av_sync_enabled=False,
-        webrtc_ice_gather_timeout_s=1.0,
     )
     loop = asyncio.get_running_loop()
 

@@ -40,7 +40,7 @@ async def test_voice_asset_loader_decodes_and_resamples() -> None:
 def test_voice_pod_streams_and_emits_speech_active_over_datachannel(
     jwks_signer: Ed25519PrivateKey,
 ) -> None:
-    settings = build_voice_test_settings(av_sync_enabled=False)
+    settings = build_voice_test_settings()
     app = create_mock_voice_app(settings)
     token = mint_jwt(jwks_signer, modalities=["voice"])
     headers = {"Authorization": f"Bearer {token}"}
@@ -104,7 +104,7 @@ def test_voice_pod_streams_and_emits_speech_active_over_datachannel(
             headers=headers,
             json={
                 "ref_audio_base64": base64.b64encode(new_wav).decode("ascii"),
-                "audio": {"passthrough": False},
+                "audio": {"enabled": True},
             },
         )
         assert swap_resp.status_code == 200
@@ -120,7 +120,7 @@ def test_voice_pod_streams_and_emits_speech_active_over_datachannel(
         assert any(m.get("type") == "stopped" for m in peer.control_out)
 
 
-def test_partial_voice_config_patches_preserve_earlier_overrides(
+def test_voice_session_uses_locked_seedvc_defaults(
     jwks_signer: Ed25519PrivateKey,
 ) -> None:
     observed_configs: list[AudioSessionConfig] = []
@@ -141,23 +141,6 @@ def test_partial_voice_config_patches_preserve_earlier_overrides(
     headers = {"Authorization": f"Bearer {token}"}
 
     with TestClient(app) as client:
-        assert (
-            client.post(
-                "/session/config",
-                headers=headers,
-                json={"audio": {"diffusion_steps": 16, "vad_threshold": 0.6}},
-            ).status_code
-            == 200
-        )
-        assert (
-            client.post(
-                "/session/config",
-                headers=headers,
-                json={"audio": {"passthrough": True}},
-            ).status_code
-            == 200
-        )
-
         ans = client.post(
             "/webrtc/offer",
             headers=headers,
@@ -167,15 +150,18 @@ def test_partial_voice_config_patches_preserve_earlier_overrides(
         assert ans.json()["voice_active"] is True
 
     assert len(observed_configs) == 1
-    assert observed_configs[0].diffusion_steps == 16
-    assert observed_configs[0].vad_threshold == 0.6
-    assert observed_configs[0].passthrough is True
+    assert observed_configs[0].diffusion_steps == 15
+    assert observed_configs[0].cfg_rate == pytest.approx(0.7)
+    assert observed_configs[0].block_time_s == pytest.approx(0.2)
+    assert observed_configs[0].vad_threshold == pytest.approx(0.5)
 
 
 def test_oversized_base64_audio_upload_returns_422(
     jwks_signer: Ed25519PrivateKey,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    settings = build_voice_test_settings(max_ref_audio_bytes=1024)
+    monkeypatch.setattr("metamorph_engine.session.assets.MAX_REF_AUDIO_BYTES", 1024)
+    settings = build_voice_test_settings()
     app = create_mock_voice_app(settings)
     token = mint_jwt(jwks_signer, modalities=["voice"])
 
@@ -207,7 +193,7 @@ def test_voice_worker_survives_transient_error_and_degrades_after_repeated_failu
         def create_session(self, config):
             return _FlakyVoiceSession(self, config)
 
-    settings = build_voice_test_settings(av_sync_enabled=False)
+    settings = build_voice_test_settings()
     hub = FakeWebRtcHub()
     app = create_app(
         settings,

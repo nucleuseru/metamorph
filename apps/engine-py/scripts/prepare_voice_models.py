@@ -118,14 +118,13 @@ def prepare_voice_models(
         prune_xlsr(xlsr_src, xlsr_pruned, layers=xlsr_layers)
 
     lavasr_dir = dest / "lavasr"
-    if force or not ((lavasr_dir / "enhancer_v2").is_dir() and (lavasr_dir / "denoiser").is_dir()):
+    if force or not (lavasr_dir / "enhancer_v2").is_dir():
         hf_hub.snapshot_download(
             repo_id="YatharthS/LavaSR",
             local_dir=str(lavasr_dir),
             force_download=force,
             allow_patterns=[
                 "config.json",
-                "denoiser/*",
                 "enhancer_v2/*",
             ],
         )

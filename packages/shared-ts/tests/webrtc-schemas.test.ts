@@ -31,8 +31,8 @@ describe("@metamorph/shared WebRTC schemas", () => {
       ],
       config: {
         prompt: "cyberpunk neon portrait",
-        video: { enabled: true, width: 840, height: 480, fps: 24 },
-        audio: { enabled: true, block_time_s: 0.32, vad_threshold: 0.5 },
+        video: { enabled: true },
+        audio: { enabled: true },
       },
     });
 
@@ -50,15 +50,15 @@ describe("@metamorph/shared WebRTC schemas", () => {
       voice_active: true,
       video_active: true,
       video_config: {
-        width: 840,
-        height: 480,
-        output_width: 1280,
+        width: 1248,
+        height: 720,
+        output_width: 1248,
         output_height: 720,
-        fps: 24,
+        fps: 16,
       },
       audio_config: {
         sample_rate: 48000,
-        block_time_s: 0.32,
+        block_time_s: 0.2,
       },
       assets: {
         has_prompt: true,
@@ -70,7 +70,7 @@ describe("@metamorph/shared WebRTC schemas", () => {
       },
     });
     assert.equal(answer.peer_id, "peer-123");
-    assert.equal(answer.video_config?.output_width, 1280);
+    assert.equal(answer.video_config?.output_width, 1248);
 
     const decodeIce = Schema.decodeUnknownSync(WebRtcIceCandidateRequest);
     const ice = decodeIce({

@@ -48,9 +48,8 @@ class SimulatedVoiceSession(VoiceSession):
             out_samples = samples
 
         flags = FrameFlags.NONE
-        if self._config.passthrough or not self._pipeline.has_reference_audio:
-            if self._config.passthrough:
-                flags |= FrameFlags.PASSTHROUGH
+        if not self._pipeline.has_reference_audio:
+            pass
         elif self._config.vad_threshold > 0.0 and float(np.max(np.abs(samples))) <= 1e-4:
             out_samples = np.zeros_like(out_samples)
             flags |= FrameFlags.SILENCE

@@ -27,6 +27,8 @@ from metamorph_engine.video.accel import (
     install_joyai_runtime_hooks,
 )
 from metamorph_engine.video.base import (
+    VIDEO_SCHEDULER_SHIFT,
+    VIDEO_SEED,
     VideoFrameIn,
     VideoFrameOut,
     VideoGateEvent,
@@ -410,7 +412,6 @@ class JoyAIVideoSession(VideoSession):
         height = snap(config.height, align)
         width = snap(config.width, align)
 
-        runtime.output_quality = config.output_quality
         runtime.lossless_output = False
 
         settings = streaming_mod.StreamingSettings(
@@ -585,8 +586,6 @@ class JoyAIVideoSession(VideoSession):
                 and norm_ref is self._ref_image
             )
             if structural_unchanged and self._session is not None:
-                mods = self._pipeline.require_modules()
-                mods.runtime.output_quality = config.output_quality
                 sess_settings = getattr(self._session, "settings", None)
                 if sess_settings is not None:
                     if dataclasses.is_dataclass(sess_settings):
@@ -637,22 +636,15 @@ class _JoyAIModules:
 
 
 def _configure_gpu_joyomni_env() -> None:
-    """Auto-select per-GPU JoyOmni defaults without overriding explicit env vars."""
-    is_geforce = False
-    total_vram_gib = 0.0
-    with contextlib.suppress(Exception):
-        torch_mod = importlib.import_module("torch")
-        if torch_mod.cuda.is_available():
-            device_name = str(torch_mod.cuda.get_device_name(0)).lower()
-            is_geforce = "geforce" in device_name
-            total_vram_gib = float(torch_mod.cuda.get_device_properties(0).total_memory) / (
-                1024.0**3
-            )
-
+    """Apply locked RTX PRO 6000 Blackwell (96 GB) optimal JoyOmni runtime flags."""
+    os.environ.setdefault("JOYOMNI_PE_BACKEND", "none")
+    os.environ.setdefault("JOYOMNI_FP8_IMG", "1")
+    os.environ.setdefault("JOYOMNI_FP8_TXT", "1")
+    os.environ.setdefault("JOYOMNI_CUDA_GRAPH", "1")
     os.environ.setdefault("JOYOMNI_FA4_ATTN", "0")
-    os.environ.setdefault("JOYOMNI_SAGE_ATTN", "1" if is_geforce else "0")
-    os.environ.setdefault("JOYOMNI_FP8_FAST_ACCUM", "1" if is_geforce else "0")
-    os.environ.setdefault("JOYOMNI_LOW_VRAM", "0" if total_vram_gib >= 64.0 else "1")
+    os.environ.setdefault("JOYOMNI_SAGE_ATTN", "0")
+    os.environ.setdefault("JOYOMNI_FP8_FAST_ACCUM", "0")
+    os.environ.setdefault("JOYOMNI_LOW_VRAM", "0")
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -776,21 +768,21 @@ class JoyAIVideoPipeline(VideoPipeline):
         upload_url = self.settings.video_compile_cache_upload_url
         build_for_upload = bool(upload_url and not prepared.cache_seeded)
         effective_compile_mode = video_cache._resolve_video_compile_mode(
-            self.settings.video_compile_mode,
             cache_dir=cache_dir,
             build_for_upload=build_for_upload,
         )
 
+        device = "cuda"
         extra_load_kwargs: dict[str, Any] = {}
         if VIDEO_SPLIT_VAE_INSTANCES:
-            extra_load_kwargs["vae_decode_device"] = self.settings.device
-            extra_load_kwargs["vae_pseudo_device"] = self.settings.device
+            extra_load_kwargs["vae_decode_device"] = device
+            extra_load_kwargs["vae_pseudo_device"] = device
 
         t0 = time.monotonic()
         logger.info(
             "Loading JoyAI runtime (dit=%s, warmup=%sx%s, compile_mode=%s, "
             "both_orientations=%s, skip_ref_compile=%s, fp8_img=%s, fp8_txt=%s, "
-            "sage_attn=%s, fp8_fast_accum=%s, low_vram=%s)",
+            "low_vram=%s)",
             dit_ckpt,
             warmup_w,
             warmup_h,
@@ -799,8 +791,6 @@ class JoyAIVideoPipeline(VideoPipeline):
             VIDEO_SKIP_REF_IMAGE_COMPILE,
             os.environ.get("JOYOMNI_FP8_IMG", ""),
             os.environ.get("JOYOMNI_FP8_TXT", ""),
-            os.environ.get("JOYOMNI_SAGE_ATTN", ""),
-            os.environ.get("JOYOMNI_FP8_FAST_ACCUM", ""),
             os.environ.get("JOYOMNI_LOW_VRAM", ""),
         )
         with _patch_joyai_compile_and_warmup(
@@ -810,7 +800,7 @@ class JoyAIVideoPipeline(VideoPipeline):
             warmup_width=warmup_w,
             warmup_both_orientations=VIDEO_WARMUP_BOTH_ORIENTATIONS,
             skip_ref_image_compile=VIDEO_SKIP_REF_IMAGE_COMPILE,
-            scheduler_shift=self.settings.video_scheduler_shift,
+            scheduler_shift=VIDEO_SCHEDULER_SHIFT,
             initial_prompt=initial_prompt,
             initial_ref_image=initial_ref_image,
         ):
@@ -818,14 +808,14 @@ class JoyAIVideoPipeline(VideoPipeline):
                 dit_ckpt,
                 vae_ckpt=vae_ckpt,
                 text_encoder_ckpt=text_encoder_ckpt,
-                device=self.settings.device,
-                seed=self.settings.video_seed,
+                device=device,
+                seed=VIDEO_SEED,
                 warmup_height=warmup_h,
                 warmup_width=warmup_w,
                 **extra_load_kwargs,
             )
 
-        _apply_scheduler_shift(runtime, self.settings.video_scheduler_shift)
+        _apply_scheduler_shift(runtime, VIDEO_SCHEDULER_SHIFT)
         logger.info("JoyAI runtime loaded and warmed up in %.1fs", time.monotonic() - t0)
 
         if upload_url and not prepared.cache_seeded and effective_compile_mode != "none":

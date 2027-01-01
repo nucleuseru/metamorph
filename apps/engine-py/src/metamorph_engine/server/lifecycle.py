@@ -19,6 +19,9 @@ from metamorph_engine.config import EngineSettings
 
 logger = logging.getLogger("metamorph_engine.lifecycle")
 
+SHUTDOWN_GRACE_S = 5.0
+LIFECYCLE_WEBHOOK_TIMEOUT_S = 5.0
+
 
 class LifecycleState(StrEnum):
     """Dedicated instance lifecycle states."""
@@ -278,7 +281,7 @@ class InstanceLifecycleManager:
             try:
                 await asyncio.wait_for(
                     self._on_teardown(),
-                    timeout=self._settings.shutdown_grace_s,
+                    timeout=SHUTDOWN_GRACE_S,
                 )
             except Exception:
                 logger.exception("Error during lifecycle teardown hook.")
@@ -322,7 +325,7 @@ class InstanceLifecycleManager:
             digest = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
             headers["X-Metamorph-Signature"] = f"sha256={digest}"
 
-        client_kwargs: dict[str, Any] = {"timeout": self._settings.lifecycle_webhook_timeout_s}
+        client_kwargs: dict[str, Any] = {"timeout": LIFECYCLE_WEBHOOK_TIMEOUT_S}
         if self._webhook_transport is not None:
             client_kwargs["transport"] = self._webhook_transport
 

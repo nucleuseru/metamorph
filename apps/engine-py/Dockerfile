@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # Unified GPU Dockerfile for metamorph-engine (CUDA 12.8):
 #   Supports voice-only (Seed-VC, >=4 GB VRAM sm_80+) and full video+voice
-#   (JoyAI-Video-Edit + Seed-VC, native 720p on RTX PRO 6000 Blackwell 96 GB / >=48 GB sm_89+)
+#   (JoyAI-Video-Edit + Seed-VC, native 720p @ 16 FPS on RTX PRO 6000 Blackwell 96 GB)
 #   in a single container image controlled at runtime via ENGINE_ENABLE_VOICE / ENGINE_ENABLE_VIDEO.
 #
 # Always build with the repository root as build context:
@@ -82,9 +82,9 @@ COPY apps/engine-py/scripts/prepare_voice_models.py ./scripts/prepare_voice_mode
 RUN --mount=type=cache,id=hf-cache,target=/root/.cache/huggingface \
     python /app/scripts/prepare_voice_models.py --dest /models
 
-# 3) Build joyomni_ops (FP8 GEMM via pinned CUTLASS commit dcf215af) for Ada/Hopper/Blackwell (sm_89+)
+# 3) Build joyomni_ops (FP8 GEMM via pinned CUTLASS commit dcf215af) for RTX PRO 6000 Blackwell (sm_120)
 ARG MAX_JOBS=8
-ARG JOYOMNI_OPS_CUDA_ARCHS="89;90a;100a;120a"
+ARG JOYOMNI_OPS_CUDA_ARCHS="120a"
 COPY vendor/JoyAI-Video-Edit/deploy/joyomni_ops /tmp/joyomni_ops
 COPY apps/engine-py/patches/joyomni_ops-broadcast-norm.patch /tmp/joyomni_ops-broadcast-norm.patch
 
@@ -100,26 +100,7 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
        uv pip install --python /app/.venv/bin/python --no-build-isolation --no-deps /tmp/joyomni_ops \
     && rm -rf /tmp/cutlass /tmp/joyomni_ops /tmp/joyomni_ops-broadcast-norm.patch
 
-# 4) SageAttention 2.2.0 for GeForce GPUs (sm_89 RTX 4090 / sm_120 RTX 5090; datacenter uses SDPA)
-ARG SAGE_EXT_PARALLEL=1
-ARG SAGE_NVCC_THREADS=1
-ARG SAGE_CUDA_ARCH_LIST="8.9;12.0"
-COPY vendor/JoyAI-Video-Edit/deploy/sageattention-cudagraph-stream.patch /tmp/sageattention-cudagraph-stream.patch
-
-RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
-    git clone https://github.com/thu-ml/SageAttention.git /tmp/SageAttention \
-    && cd /tmp/SageAttention \
-    && git checkout d1a57a546c3d395b1ffcbeecc66d81db76f3b4b5 \
-    && git apply /tmp/sageattention-cudagraph-stream.patch \
-    && MAX_JOBS="${MAX_JOBS}" \
-       TORCH_CUDA_ARCH_LIST="${SAGE_CUDA_ARCH_LIST}" \
-       EXT_PARALLEL="${SAGE_EXT_PARALLEL}" \
-       NVCC_APPEND_FLAGS="--threads ${SAGE_NVCC_THREADS}" \
-       uv pip install --python /app/.venv/bin/python --no-build-isolation --no-deps . \
-    && cd /app \
-    && rm -rf /tmp/SageAttention /tmp/sageattention-cudagraph-stream.patch
-
-# 5) Sync remaining locked runtime deps from uv.lock without clobbering pinned numpy/pillow/CUDA wheels, then prune
+# 4) Sync remaining locked runtime deps from uv.lock without clobbering pinned numpy/pillow/CUDA wheels, then prune
 RUN --mount=type=bind,source=pyproject.toml,target=/app/pyproject.toml \
     --mount=type=bind,source=uv.lock,target=/app/uv.lock \
     --mount=type=bind,source=.python-version,target=/app/.python-version \
@@ -193,6 +174,10 @@ ENV DEBIAN_FRONTEND=noninteractive \
     JOYOMNI_FP8_IMG=1 \
     JOYOMNI_FP8_TXT=1 \
     JOYOMNI_CUDA_GRAPH=1 \
+    JOYOMNI_FA4_ATTN=0 \
+    JOYOMNI_SAGE_ATTN=0 \
+    JOYOMNI_FP8_FAST_ACCUM=0 \
+    JOYOMNI_LOW_VRAM=0 \
     JOYOMNI_CACHE_ROOT=/tmp/metamorph-cache \
     TORCHINDUCTOR_CACHE_DIR=/tmp/metamorph-cache/torchinductor \
     TRITON_CACHE_DIR=/tmp/metamorph-cache/triton \
@@ -245,7 +230,7 @@ RUN --mount=from=uv-bin,source=/uv,target=/usr/local/bin/uv \
     --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
     UV_LINK_MODE=copy uv pip install --python /app/.venv/bin/python --no-deps \
         --editable ./apps/engine-py \
-    && python -B -c "from pathlib import Path; import gc, torch, torchvision, torchaudio, transformers, diffusers, cv2, numpy, numpy.testing, PIL, scipy, scipy.io.wavfile, scipy.signal, scipy.sparse, munch, metamorph_engine, metamorph_engine.main, joyomni_ops, sageattention; from transformers import Wav2Vec2FeatureExtractor, Wav2Vec2Model; from metamorph_engine.voice.enhancer import LavaSREnhancer, ensure_lavasr_importable; ensure_lavasr_importable(); from LavaSR.model import LavaEnhance2; enh = LavaSREnhancer.from_pretrained(model_dir=Path('/models'), device=torch.device('cpu'), torch_mod=torch, torchaudio_mod=torchaudio, torch_f=torch.nn.functional, enable_cuda_graph=False); assert enh.uses_direct_bwe and enh.cutoff_hz == 8000 and enh._model.bwe_model.lr_refiner.cutoff == 8000; del enh; from metamorph_engine.webrtc.codecs import extract_i420_from_sample, make_i420_gst_buffer; from metamorph_engine.webrtc.runtime import GstRuntime, is_gstreamer_available; assert is_gstreamer_available(); rt = GstRuntime.get(); assert all(rt.Gst.ElementFactory.find(x) is not None for x in ('webrtcbin', 'dtlssrtpenc', 'dtlssrtpdec', 'sctpenc', 'sctpdec', 'nicesrc', 'nicesink', 'x264enc', 'avdec_h264', 'rtph264pay', 'rtph264depay', 'aspectratiocrop', 'opusenc', 'opusdec', 'rtpopuspay', 'rtpopusdepay')); crop = rt.Gst.ElementFactory.make('aspectratiocrop', None); rt.Gst.util_set_object_arg(crop, 'aspect-ratio', '16/9'); frame = numpy.zeros((180, 160), dtype=numpy.uint8); buf = make_i420_gst_buffer(rt.Gst, rt.GstVideo, frame, 160, 120, 0, 66000000); caps = rt.Gst.Caps.from_string('video/x-raw,format=I420,width=160,height=120,framerate=15/1'); out = extract_i420_from_sample(rt.Gst.Sample.new(buf, caps, None, None), rt.Gst, rt.GstVideo); assert out is not None and out[1:] == (160, 120); del out, buf, crop; gc.collect(); version = rt.Gst.version_string(); GstRuntime.stop_if_running(); assert Path('/usr/lib/x86_64-linux-gnu/gstreamer-1.0/libgstnvcodec.so').is_file(); assert Path('/app/vendor/seed-vc/configs/hifigan.yml').is_file(); assert Path('/models/DiT_uvit_tat_xlsr_ema.pth').is_file(); assert Path('/models/hift.pt').is_file(); assert Path('/models/lavasr/enhancer_v2').is_dir(); assert Path('/models/lavasr/denoiser').is_dir(); assert numpy.__version__ == '2.2.6' and PIL.__version__ == '12.2.0'; print('engine runtime ok:', torch.__version__, version, numpy.__version__, PIL.__version__)"
+    && python -B -c "from pathlib import Path; import gc, torch, torchvision, torchaudio, transformers, diffusers, cv2, numpy, numpy.testing, PIL, scipy, scipy.io.wavfile, scipy.signal, scipy.sparse, munch, metamorph_engine, metamorph_engine.main, joyomni_ops; from transformers import Wav2Vec2FeatureExtractor, Wav2Vec2Model; from metamorph_engine.voice.enhancer import LavaSREnhancer, ensure_lavasr_importable; ensure_lavasr_importable(); from LavaSR.enhancer.enhancer import LavaBWE; enh = LavaSREnhancer.from_pretrained(model_dir=Path('/models'), device=torch.device('cpu'), torch_mod=torch, torchaudio_mod=torchaudio, torch_f=torch.nn.functional); assert enh.cutoff_hz == 8000 and enh._bwe_model.lr_refiner.cutoff == 8000; del enh; from metamorph_engine.webrtc.codecs import extract_i420_from_sample, make_i420_gst_buffer; from metamorph_engine.webrtc.runtime import GstRuntime, is_gstreamer_available; assert is_gstreamer_available(); rt = GstRuntime.get(); assert all(rt.Gst.ElementFactory.find(x) is not None for x in ('webrtcbin', 'dtlssrtpenc', 'dtlssrtpdec', 'sctpenc', 'sctpdec', 'nicesrc', 'nicesink', 'x264enc', 'avdec_h264', 'rtph264pay', 'rtph264depay', 'aspectratiocrop', 'opusenc', 'opusdec', 'rtpopuspay', 'rtpopusdepay')); crop = rt.Gst.ElementFactory.make('aspectratiocrop', None); rt.Gst.util_set_object_arg(crop, 'aspect-ratio', '16/9'); frame = numpy.zeros((180, 160), dtype=numpy.uint8); buf = make_i420_gst_buffer(rt.Gst, rt.GstVideo, frame, 160, 120, 0, 66000000); caps = rt.Gst.Caps.from_string('video/x-raw,format=I420,width=160,height=120,framerate=15/1'); out = extract_i420_from_sample(rt.Gst.Sample.new(buf, caps, None, None), rt.Gst, rt.GstVideo); assert out is not None and out[1:] == (160, 120); del out, buf, crop; gc.collect(); version = rt.Gst.version_string(); GstRuntime.stop_if_running(); assert Path('/usr/lib/x86_64-linux-gnu/gstreamer-1.0/libgstnvcodec.so').is_file(); assert Path('/app/vendor/seed-vc/configs/hifigan.yml').is_file(); assert Path('/models/DiT_uvit_tat_xlsr_ema.pth').is_file(); assert Path('/models/hift.pt').is_file(); assert Path('/models/lavasr/enhancer_v2').is_dir(); assert numpy.__version__ == '2.2.6' and PIL.__version__ == '12.2.0'; print('engine runtime ok:', torch.__version__, version, numpy.__version__, PIL.__version__)"
 
 EXPOSE 8000
 

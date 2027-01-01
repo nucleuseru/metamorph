@@ -376,20 +376,45 @@ def test_apply_video_bitrate_to_sdp_and_nvenc_settings() -> None:
 
 def test_low_latency_engine_settings_defaults() -> None:
     from metamorph_engine.config import EngineSettings
+    from metamorph_engine.video.base import (
+        VIDEO_OUTPUT_BITRATE,
+        VIDEO_SCHEDULER_SHIFT,
+        VIDEO_SETTLE_FRAMES,
+    )
+    from metamorph_engine.voice.base import (
+        VOICE_BLOCK_TIME_S,
+        VOICE_DIFFUSION_STEPS,
+        VOICE_EXTRA_CONTEXT_LEFT_S,
+        VOICE_MAX_PROMPT_LENGTH_S,
+    )
+    from metamorph_engine.webrtc.av_sync import AV_SYNC_SAFETY_MARGIN_MS
+    from metamorph_engine.webrtc.gst_peer import (
+        WEBRTC_ICE_GATHER_TIMEOUT_S,
+        WEBRTC_JITTER_BUFFER_MS,
+        WEBRTC_MIN_VIDEO_BITRATE,
+        WEBRTC_OPUS_FRAME_SIZE_MS,
+    )
 
     settings = EngineSettings(_env_file=None)  # type: ignore[call-arg]
+    assert settings.video_orientation == "landscape"
     assert settings.video_width == 1248
     assert settings.video_height == 720
     assert settings.video_fps == 16
-    assert settings.video_scheduler_shift == pytest.approx(5.159)
-    assert settings.video_settle_frames == 12
-    assert settings.video_output_bitrate == 6_000_000
-    assert settings.webrtc_min_video_bitrate == 1_500_000
-    assert settings.voice_diffusion_steps == 15
-    assert settings.voice_block_time_s == pytest.approx(0.2)
-    assert settings.voice_max_prompt_length_s == pytest.approx(5.0)
-    assert settings.voice_extra_context_left_s == pytest.approx(3.0)
-    assert settings.webrtc_jitter_buffer_ms == 40
-    assert settings.webrtc_opus_frame_size_ms == 10
-    assert settings.webrtc_ice_gather_timeout_s == pytest.approx(1.5)
-    assert settings.av_sync_safety_margin_ms == pytest.approx(20.0)
+
+    portrait = EngineSettings(_env_file=None, video_orientation="portrait")  # type: ignore[call-arg]
+    assert portrait.video_width == 720
+    assert portrait.video_height == 1248
+    assert portrait.video_fps == 16
+
+    assert pytest.approx(5.159) == VIDEO_SCHEDULER_SHIFT
+    assert VIDEO_SETTLE_FRAMES == 12
+    assert VIDEO_OUTPUT_BITRATE == 6_000_000
+    assert WEBRTC_MIN_VIDEO_BITRATE == 1_500_000
+    assert VOICE_DIFFUSION_STEPS == 15
+    assert pytest.approx(0.2) == VOICE_BLOCK_TIME_S
+    assert pytest.approx(5.0) == VOICE_MAX_PROMPT_LENGTH_S
+    assert pytest.approx(3.0) == VOICE_EXTRA_CONTEXT_LEFT_S
+    assert WEBRTC_JITTER_BUFFER_MS == 40
+    assert WEBRTC_OPUS_FRAME_SIZE_MS == 10
+    assert pytest.approx(1.5) == WEBRTC_ICE_GATHER_TIMEOUT_S
+    assert pytest.approx(20.0) == AV_SYNC_SAFETY_MARGIN_MS

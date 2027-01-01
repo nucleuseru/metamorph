@@ -41,20 +41,16 @@ def _read_compile_mode_marker(path: Path) -> str | None:
 
 
 def _resolve_video_compile_mode(
-    setting: str,
     *,
     cache_dir: Path | None = None,
     build_for_upload: bool = False,
 ) -> str:
     """Resolve effective `torch.compile` mode for xVAE.
 
-    In `auto` mode, reuse `max-autotune-no-cudagraphs` or `reduce-overhead` when a
-    pre-warmed Inductor cache exists on disk, or use `max-autotune-no-cudagraphs`
-    when `build_for_upload=True` on a cache miss; otherwise use fast `default`.
+    Reuses `max-autotune-no-cudagraphs` (or the marker mode) when a pre-warmed Inductor
+    cache exists on disk, or uses `max-autotune-no-cudagraphs` when `build_for_upload=True`
+    on a cache miss; otherwise uses fast `default`.
     """
-    if setting != "auto":
-        return setting
-
     root = cache_dir or Path(os.environ.get("JOYOMNI_CACHE_ROOT", "/tmp/metamorph-cache"))
     inductor_dir = root / "torchinductor"
     if _dir_has_files(inductor_dir):

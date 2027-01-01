@@ -730,7 +730,6 @@ export const makeVastAiProvider = Effect.fn("makeVastAiProvider")(function* (con
 
     return yield* new NoCapacityError({
       modality: request.hardware.enableVideo ? "video" : "voice",
-      quality: request.quality,
       attemptedProviders: ["vastai"],
       message: anyOffersSeen
         ? lastMsg

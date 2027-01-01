@@ -925,24 +925,13 @@ export class RealtimeSessionClient {
   }
 
   private getTargetVideoCaptureOptions(): { width: number; height: number; fps: number } {
-    const videoCfg = {
-      ...this.session.initialConfig.video,
-      ...this.initialOverrides.video,
+    // Request standard 720p @ 16 FPS so UVC cameras never fall back to 4:3 640x480
+    // and double-crop/upscale into JoyAI's 720p xVAE.
+    return {
+      width: DEFAULT_CAPTURE_WIDTH,
+      height: DEFAULT_CAPTURE_HEIGHT,
+      fps: DEFAULT_CAPTURE_FPS,
     };
-    const cfgW =
-      typeof videoCfg.width === "number" && videoCfg.width > 0 ? videoCfg.width : undefined;
-    const cfgH =
-      typeof videoCfg.height === "number" && videoCfg.height > 0 ? videoCfg.height : undefined;
-    const isPortrait = cfgW !== undefined && cfgH !== undefined && cfgH > cfgW;
-    // Request at least standard 720p (1280x720 or 720x1280) so UVC cameras never fall back to
-    // 4:3 640x480 and double-crop/upscale into JoyAI's 720p xVAE.
-    const floorW = isPortrait ? DEFAULT_CAPTURE_HEIGHT : DEFAULT_CAPTURE_WIDTH;
-    const floorH = isPortrait ? DEFAULT_CAPTURE_WIDTH : DEFAULT_CAPTURE_HEIGHT;
-    const width = cfgW !== undefined ? Math.max(cfgW, floorW) : floorW;
-    const height = cfgH !== undefined ? Math.max(cfgH, floorH) : floorH;
-    const fps =
-      typeof videoCfg.fps === "number" && videoCfg.fps > 0 ? videoCfg.fps : DEFAULT_CAPTURE_FPS;
-    return { width, height, fps };
   }
 
   private handleRemoteTrack(track: MediaStreamTrack, receiver?: RTCRtpReceiver | null): void {

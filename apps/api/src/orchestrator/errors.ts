@@ -15,7 +15,6 @@ export class NoCapacityError extends Schema.TaggedError<
   { readonly brand: unique symbol }
 >()("NoCapacityError", {
   modality: Schema.Literals(["voice", "video"]),
-  quality: Schema.Literals(["standard", "high"]),
   attemptedProviders: Schema.Array(Schema.String),
   message: Schema.String,
 }) {}

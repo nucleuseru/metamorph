@@ -3,7 +3,6 @@ import {
   type Modality,
   type OrchestratedSessionStatus,
   type ProviderName,
-  type QualityTier,
 } from "@metamorph/shared";
 import { Context, Effect, Layer, Ref } from "effect";
 
@@ -15,7 +14,6 @@ export interface EngineInstanceRecord {
   readonly personaId: string | null;
   readonly status: OrchestratedSessionStatus;
   readonly modalities: ReadonlyArray<Modality>;
-  readonly quality: QualityTier;
   readonly provider: ProviderName;
   readonly providerInstanceId: string;
   readonly providerMachineId: string | null;
@@ -52,7 +50,6 @@ export interface CreateInstanceRecord {
   readonly personaId: string | null;
   readonly status: OrchestratedSessionStatus;
   readonly modalities: ReadonlyArray<Modality>;
-  readonly quality: QualityTier;
   readonly provider: ProviderName;
   readonly providerInstanceId: string;
   readonly providerMachineId?: string | null | undefined;

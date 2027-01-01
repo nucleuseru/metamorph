@@ -100,7 +100,6 @@ describe("GPU providers & failover", () => {
         const registry = makeProviderRegistry([vastai]);
         const hw = resolveHardwareProfile({
           modalities: ["video"],
-          quality: "standard",
           config: defaultOrchestratorConfig,
         });
 
@@ -108,7 +107,6 @@ describe("GPU providers & failover", () => {
           instanceId: "inst-2",
           userId: "user-2",
           modalities: ["video"],
-          quality: "standard",
           hardware: hw,
           env: {},
         });
@@ -183,7 +181,6 @@ describe("GPU providers & failover", () => {
         const registry = makeProviderRegistry([vastai]);
         const voiceHw = resolveHardwareProfile({
           modalities: ["voice"],
-          quality: "standard",
           config: defaultOrchestratorConfig,
         });
 
@@ -191,7 +188,6 @@ describe("GPU providers & failover", () => {
           instanceId: "inst-voice",
           userId: "user-voice",
           modalities: ["voice"],
-          quality: "standard",
           hardware: voiceHw,
           env: {},
         });
@@ -285,7 +281,6 @@ describe("GPU providers & failover", () => {
         const registry = makeProviderRegistry([vastai]);
         const videoHw = resolveHardwareProfile({
           modalities: ["video"],
-          quality: "standard",
           config: defaultOrchestratorConfig,
         });
 
@@ -293,7 +288,6 @@ describe("GPU providers & failover", () => {
           instanceId: "inst-video-409",
           userId: "user-video",
           modalities: ["video"],
-          quality: "standard",
           hardware: videoHw,
           env: {},
         });
@@ -359,7 +353,6 @@ describe("GPU providers & failover", () => {
         const registry = makeProviderRegistry([vastai]);
         const voiceHw = resolveHardwareProfile({
           modalities: ["voice"],
-          quality: "standard",
           config: defaultOrchestratorConfig,
         });
 
@@ -367,7 +360,6 @@ describe("GPU providers & failover", () => {
           instanceId: "inst-voice-custom-cc",
           userId: "user-voice",
           modalities: ["voice"],
-          quality: "standard",
           hardware: voiceHw,
           env: {},
         });
@@ -439,14 +431,12 @@ describe("GPU providers & failover", () => {
         const vastai = yield* makeVastAiProvider({ apiKey: "vast_test" });
         const hw = resolveHardwareProfile({
           modalities: ["video"],
-          quality: "standard",
           config: defaultOrchestratorConfig,
         });
         const provisioned = yield* vastai.provision({
           instanceId: "inst-rank-vid",
           userId: "user-1",
           modalities: ["video"],
-          quality: "standard",
           hardware: hw,
           env: {},
         });
@@ -510,14 +500,12 @@ describe("GPU providers & failover", () => {
         const vastai = yield* makeVastAiProvider({ apiKey: "vast_test" });
         const hw = resolveHardwareProfile({
           modalities: ["voice"],
-          quality: "standard",
           config: defaultOrchestratorConfig,
         });
         const provisioned = yield* vastai.provision({
           instanceId: "inst-rank-voice",
           userId: "user-1",
           modalities: ["voice"],
-          quality: "standard",
           hardware: hw,
           env: {},
         });
@@ -596,7 +584,6 @@ describe("GPU providers & failover", () => {
         const registry = makeProviderRegistry([vastai]);
         const highVideoHw = resolveHardwareProfile({
           modalities: ["voice", "video"],
-          quality: "high",
           config: defaultOrchestratorConfig,
         });
 
@@ -604,7 +591,6 @@ describe("GPU providers & failover", () => {
           instanceId: "inst-high-vid",
           userId: "user-1",
           modalities: ["voice", "video"],
-          quality: "high",
           hardware: highVideoHw,
           env: {},
         });
@@ -639,7 +625,6 @@ describe("GPU providers & failover", () => {
         const vastai = yield* makeVastAiProvider({ apiKey: "vast_test" });
         const videoHw = resolveHardwareProfile({
           modalities: ["video"],
-          quality: "standard",
           config: defaultOrchestratorConfig,
         });
 
@@ -648,7 +633,6 @@ describe("GPU providers & failover", () => {
             instanceId: "inst-no-pro6000",
             userId: "user-1",
             modalities: ["video"],
-            quality: "standard",
             hardware: videoHw,
             env: {},
           }),
@@ -779,7 +763,6 @@ describe("GPU providers & failover", () => {
         const vastai = yield* makeVastAiProvider({ apiKey: "vast_test" });
         const videoHw = resolveHardwareProfile({
           modalities: ["video"],
-          quality: "standard",
           config: defaultOrchestratorConfig,
         });
 
@@ -788,7 +771,6 @@ describe("GPU providers & failover", () => {
           instanceId: "inst-cache-1",
           userId: "user-1",
           modalities: ["video"],
-          quality: "standard",
           hardware: videoHw,
           env: {},
         });
@@ -798,7 +780,6 @@ describe("GPU providers & failover", () => {
           instanceId: "inst-cache-2",
           userId: "user-1",
           modalities: ["video"],
-          quality: "standard",
           hardware: videoHw,
           env: {},
         });
@@ -816,14 +797,12 @@ describe("GPU providers & failover", () => {
   test("scoreVastOffer boosts cached machines without allowing overpriced degraded hosts to beat better ones", () => {
     const videoHw = resolveHardwareProfile({
       modalities: ["video"],
-      quality: "standard",
       config: defaultOrchestratorConfig,
     });
     const req = {
       instanceId: "inst-score",
       userId: "user-1",
       modalities: ["video"] as const,
-      quality: "standard" as const,
       hardware: videoHw,
       env: {},
     };
@@ -904,14 +883,12 @@ describe("GPU providers & failover", () => {
   test("scoreVastOffer is globally neutral by default while preferring fast NVMe voice hosts over slow SATA hosts", () => {
     const voiceHw = resolveHardwareProfile({
       modalities: ["voice"],
-      quality: "standard",
       config: defaultOrchestratorConfig,
     });
     const req = {
       instanceId: "inst-voice-score",
       userId: "user-1",
       modalities: ["voice"] as const,
-      quality: "standard" as const,
       hardware: voiceHw,
       env: {},
     };
@@ -985,14 +962,12 @@ describe("GPU providers & failover", () => {
   test("scoreVastOffer penalizes 49GB ingress-cost traps and disk bottlenecks on RTX 5090 full offers", () => {
     const videoHw = resolveHardwareProfile({
       modalities: ["voice", "video"],
-      quality: "standard",
       config: defaultOrchestratorConfig,
     });
     const req = {
       instanceId: "inst-full-score",
       userId: "user-1",
       modalities: ["voice", "video"] as const,
-      quality: "standard" as const,
       hardware: videoHw,
       env: {},
     };
@@ -1072,14 +1047,12 @@ describe("GPU providers & failover", () => {
   test("scoreVastOffer blends measured pull/warmup speeds and enforces host/machine failure cooldown", () => {
     const voiceHw = resolveHardwareProfile({
       modalities: ["voice"],
-      quality: "standard",
       config: defaultOrchestratorConfig,
     });
     const req = {
       instanceId: "inst-telemetry-score",
       userId: "user-1",
       modalities: ["voice"] as const,
-      quality: "standard" as const,
       hardware: voiceHw,
       env: {},
     };
@@ -1145,14 +1118,12 @@ describe("GPU providers & failover", () => {
     // while imageCached=true IS shared across modalities.
     const videoHw = resolveHardwareProfile({
       modalities: ["video"],
-      quality: "standard",
       config: defaultOrchestratorConfig,
     });
     const videoReq = {
       instanceId: "inst-video-shared-img",
       userId: "user-1",
       modalities: ["video"] as const,
-      quality: "standard" as const,
       hardware: videoHw,
       env: {},
     };
@@ -1328,7 +1299,6 @@ describe("GPU providers & failover", () => {
         const telemetry = yield* MachineTelemetryStore;
         const voiceHw = resolveHardwareProfile({
           modalities: ["voice"],
-          quality: "standard",
           config: defaultOrchestratorConfig,
         });
 
@@ -1338,7 +1308,6 @@ describe("GPU providers & failover", () => {
           instanceId: "inst-t1",
           userId: "user-1",
           modalities: ["voice"],
-          quality: "standard",
           hardware: voiceHw,
           env: {},
         });
@@ -1351,7 +1320,6 @@ describe("GPU providers & failover", () => {
           instanceId: "inst-t2",
           userId: "user-1",
           modalities: ["voice"],
-          quality: "standard",
           hardware: voiceHw,
           env: {},
         });
@@ -1383,7 +1351,6 @@ describe("GPU providers & failover", () => {
           instanceId: "inst-t3",
           userId: "user-1",
           modalities: ["voice"],
-          quality: "standard",
           hardware: voiceHw,
           env: {},
         });
@@ -1417,7 +1384,6 @@ describe("GPU providers & failover", () => {
           instanceId: "inst-t4",
           userId: "user-1",
           modalities: ["voice"],
-          quality: "standard",
           hardware: voiceHw,
           env: {},
         });
@@ -1554,7 +1520,6 @@ describe("GPU providers & failover", () => {
         });
         const voiceHw = resolveHardwareProfile({
           modalities: ["voice"],
-          quality: "standard",
           config: defaultOrchestratorConfig,
         });
 
@@ -1564,7 +1529,6 @@ describe("GPU providers & failover", () => {
           instanceId: "inst-geo-1",
           userId: "user-1",
           modalities: ["voice"],
-          quality: "standard",
           hardware: voiceHw,
           env: {},
           preferredRegions: ["de", "NL", "XX"],
@@ -1580,7 +1544,6 @@ describe("GPU providers & failover", () => {
           instanceId: "inst-geo-2",
           userId: "user-1",
           modalities: ["voice"],
-          quality: "standard",
           hardware: voiceHw,
           env: {},
           preferredRegions: ["SG"],

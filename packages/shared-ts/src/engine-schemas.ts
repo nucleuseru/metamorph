@@ -14,26 +14,11 @@ export type EngineLifecycleState = typeof EngineLifecycleState.Type;
 
 export const VideoStartConfig = Schema.Struct({
   enabled: Schema.optionalKey(Schema.Boolean),
-  width: Schema.optionalKey(Schema.NullOr(Schema.Int)),
-  height: Schema.optionalKey(Schema.NullOr(Schema.Int)),
-  fps: Schema.optionalKey(Schema.NullOr(Schema.Int)),
-  num_inference_steps: Schema.optionalKey(Schema.NullOr(Schema.Int)),
-  seed: Schema.optionalKey(Schema.NullOr(Schema.Int)),
-  output_quality: Schema.optionalKey(Schema.NullOr(Schema.Int)),
-  freeze_kv_on_static: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
-  static_diff_thresh: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
 });
 export type VideoStartConfig = typeof VideoStartConfig.Type;
 
 export const AudioStartConfig = Schema.Struct({
   enabled: Schema.optionalKey(Schema.Boolean),
-  input_sample_rate: Schema.optionalKey(Schema.Int),
-  output_sample_rate: Schema.optionalKey(Schema.Int),
-  diffusion_steps: Schema.optionalKey(Schema.NullOr(Schema.Int)),
-  cfg_rate: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
-  block_time_s: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
-  vad_threshold: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
-  passthrough: Schema.optionalKey(Schema.Boolean),
 });
 export type AudioStartConfig = typeof AudioStartConfig.Type;
 

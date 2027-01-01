@@ -28,20 +28,11 @@ def test_simulated_voice_backend_auto_wires_and_reports_mock_health() -> None:
         assert body["enabled_modalities"] == ["voice"]
 
 
-def test_simulated_voice_converts_speech_and_passthrough() -> None:
-    settings = EngineSettings(
-        backend="mock",
-        voice_sample_rate=22050,
-        voice_vad_threshold=0.5,
-        warmup_on_startup=True,
-    )
+def test_simulated_voice_converts_speech_and_passes_through_without_reference() -> None:
+    settings = EngineSettings(backend="mock", warmup_on_startup=True)
     pipe = SimulatedVoicePipeline(settings, simulate_latency=False)
     pipe.warmup()
     assert pipe.has_reference_audio is False
-
-    ref = _sine(320.0, 1.0, sr=22050, amp=0.5)
-    pipe.set_reference_audio(ref, 22050)
-    assert pipe.has_reference_audio is True
 
     cfg = AudioSessionConfig(
         input_sample_rate=22050,
@@ -50,12 +41,28 @@ def test_simulated_voice_converts_speech_and_passthrough() -> None:
     )
     sess = pipe.create_session(cfg)
 
+    # Without reference audio, speech passes through untouched without SPEECH_ACTIVE
+    no_ref_outs = sess.push_audio(
+        AudioChunkIn(
+            samples=_sine(180.0, 0.20, sr=22050, amp=0.4),
+            sample_rate=22050,
+            seq=1,
+            pts_us=500_000,
+        )
+    )
+    assert len(no_ref_outs) == 1
+    assert not (no_ref_outs[0].flags & FrameFlags.SPEECH_ACTIVE)
+
+    ref = _sine(320.0, 1.0, sr=22050, amp=0.5)
+    pipe.set_reference_audio(ref, 22050)
+    assert pipe.has_reference_audio is True
+
     speech = _sine(180.0, 0.32, sr=22050, amp=0.4)
     outs = sess.push_audio(
         AudioChunkIn(
             samples=speech,
             sample_rate=22050,
-            seq=1,
+            seq=2,
             pts_us=1_000_000,
         )
     )
@@ -67,30 +74,12 @@ def test_simulated_voice_converts_speech_and_passthrough() -> None:
     assert out.samples.size == speech.size
     assert float(np.max(np.abs(out.samples))) > 0.05
 
-    sess.update_config(
-        AudioSessionConfig(
-            input_sample_rate=22050,
-            output_sample_rate=22050,
-            passthrough=True,
-        )
-    )
-    pt_outs = sess.push_audio(
-        AudioChunkIn(
-            samples=_sine(180.0, 0.20, sr=22050, amp=0.4),
-            sample_rate=22050,
-            seq=2,
-            pts_us=2_000_000,
-        )
-    )
-    assert len(pt_outs) == 1
-    assert pt_outs[0].flags & FrameFlags.PASSTHROUGH
-
     sess.close()
     pipe.close()
 
 
 def test_simulated_voice_vad_silence_and_resampling() -> None:
-    settings = EngineSettings(backend="mock", voice_sample_rate=22050, warmup_on_startup=False)
+    settings = EngineSettings(backend="mock", warmup_on_startup=False)
     pipe = SimulatedVoicePipeline(settings, simulate_latency=False)
     pipe.warmup()
     pipe.set_reference_audio(_sine(300.0, 1.0, sr=16000, amp=0.5), 16000)

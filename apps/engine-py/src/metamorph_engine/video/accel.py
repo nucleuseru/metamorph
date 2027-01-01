@@ -7,11 +7,9 @@ import functools
 import gc
 import importlib
 import importlib.util
-import json
 import logging
 import os
 import queue
-import struct
 import threading
 import time
 from dataclasses import dataclass
@@ -175,7 +173,7 @@ def _patch_sgl_fused_ops(torch_mod: Any) -> None:
 
 
 def _patch_fp8_gelu_fusion(torch_mod: Any) -> None:
-    """Attach fused Triton GELU-tanh + FP8 per-token quantization onto `Fp8Linear`."""
+    """Attach `forward_gelu` helper onto `Fp8Linear` for standard FP8 GEMMs."""
     try:
         fp8_mod: Any = importlib.import_module("xvideo.models.dit.fp8_linear")
     except Exception:
@@ -184,110 +182,6 @@ def _patch_fp8_gelu_fusion(torch_mod: Any) -> None:
     fp8_cls = getattr(fp8_mod, "Fp8Linear", None)
     if fp8_cls is None or hasattr(fp8_cls, "forward_gelu"):
         return
-
-    if getattr(fp8_mod, "_FAST_ACCUM", False):
-        try:
-            triton = importlib.import_module("triton")
-            tl = importlib.import_module("triton.language")
-
-            @triton.jit
-            def _fa_gelu_quant_kernel(
-                x_ptr,
-                xq_ptr,
-                xs_ptr,
-                m_dim,
-                k_dim,
-                sxm,
-                sxk,
-                BLOCK: tl.constexpr,
-                QMAX: tl.constexpr,
-            ):
-                row = tl.program_id(0)
-                offs = tl.arange(0, BLOCK)
-                amax_acc = tl.zeros((BLOCK,), dtype=tl.float32)
-                for k0 in range(0, tl.cdiv(k_dim, BLOCK)):
-                    idx = k0 * BLOCK + offs
-                    x = tl.load(x_ptr + row * sxm + idx * sxk, mask=idx < k_dim, other=0.0).to(
-                        tl.float32
-                    )
-                    u = 0.7978845608028654 * (x + 0.044715 * x * x * x)
-                    tanh_u = 2.0 * tl.sigmoid(2.0 * u) - 1.0
-                    g = 0.5 * x * (1.0 + tanh_u)
-                    amax_acc = tl.maximum(amax_acc, tl.abs(g))
-                amax = tl.max(amax_acc, axis=0)
-                scale = tl.maximum(amax, 1e-8) / QMAX
-                tl.store(xs_ptr + row, scale)
-                inv = 1.0 / scale
-                for k0 in range(0, tl.cdiv(k_dim, BLOCK)):
-                    idx = k0 * BLOCK + offs
-                    x = tl.load(x_ptr + row * sxm + idx * sxk, mask=idx < k_dim, other=0.0).to(
-                        tl.float32
-                    )
-                    u = 0.7978845608028654 * (x + 0.044715 * x * x * x)
-                    tanh_u = 2.0 * tl.sigmoid(2.0 * u) - 1.0
-                    g = 0.5 * x * (1.0 + tanh_u)
-                    q = (g * inv).to(tl.float8e4nv)
-                    tl.store(xq_ptr + row * k_dim + idx, q, mask=idx < k_dim)
-
-            fp8_mod._fa_gelu_quant_kernel = _fa_gelu_quant_kernel
-
-            def _forward_gelu(self: Any, x: Any) -> Any:
-                orig_shape = x.shape
-                x_2d = x.reshape(-1, orig_shape[-1]).contiguous()
-                m_dim, k_dim = x_2d.shape
-                assert k_dim == self.in_features, (
-                    f"in features mismatch {k_dim} vs {self.in_features}"
-                )
-                x_q = torch_mod.empty((m_dim, k_dim), device=x_2d.device, dtype=fp8_mod.FP8_DTYPE)
-                x_scale = torch_mod.empty((m_dim, 1), device=x_2d.device, dtype=torch_mod.float32)
-                _fa_gelu_quant_kernel[(m_dim,)](
-                    x_2d,
-                    x_q,
-                    x_scale,
-                    m_dim,
-                    k_dim,
-                    x_2d.stride(0),
-                    x_2d.stride(1),
-                    BLOCK=1024,
-                    QMAX=fp8_mod._FA_QMAX_A,
-                    num_warps=4,
-                )
-                n_dim = self.out_features
-                y = torch_mod.empty((m_dim, n_dim), device=x_2d.device, dtype=self.out_dtype)
-                xs_eff = x_scale.view(-1)
-                bm, bn, warps, stages = fp8_mod._fa_pick_config(m_dim, n_dim, k_dim)
-                grid = (triton.cdiv(m_dim, bm) * triton.cdiv(n_dim, bn),)
-                fp8_mod._fa_mm_kernel[grid](
-                    x_q,
-                    self.weight_fp8,
-                    y,
-                    xs_eff,
-                    self.weight_scale,
-                    self.bias if self.bias is not None else y,
-                    m_dim,
-                    n_dim,
-                    k_dim,
-                    x_q.stride(0),
-                    x_q.stride(1),
-                    self.weight_fp8.stride(0),
-                    self.weight_fp8.stride(1),
-                    y.stride(0),
-                    y.stride(1),
-                    HAS_BIAS=self.bias is not None,
-                    BM=bm,
-                    BN=bn,
-                    BK=128,
-                    GROUP=8,
-                    PROMOTE=fp8_mod._FA_PROMOTE,
-                    num_warps=warps,
-                    num_stages=stages,
-                )
-                return y.reshape(*orig_shape[:-1], n_dim)
-
-            fp8_cls.forward_gelu = _forward_gelu
-            return
-        except Exception as exc:
-            logger.debug("Fused Triton GELU+FP8 quant unavailable, falling back: %s", exc)
 
     def _fallback_gelu(self: Any, x: Any) -> Any:
         return self.forward(torch_mod.nn.functional.gelu(x, approximate="tanh"))
@@ -1942,146 +1836,6 @@ def _patch_streaming_session(
     stream_mod._metamorph_patched = True
 
 
-def _read_safetensors_metadata(path: Path) -> dict[str, str]:
-    with open(path, "rb") as fh:
-        header_len_bytes = fh.read(8)
-        if len(header_len_bytes) != 8:
-            return {}
-        header_len = struct.unpack("<Q", header_len_bytes)[0]
-        header = json.loads(fh.read(header_len).decode("utf-8"))
-    meta = header.get("__metadata__", {})
-    return dict(meta) if isinstance(meta, dict) else {}
-
-
-def _find_mlp_up_down_and_act(ff: Any, torch_mod: Any) -> tuple[Any, Any, Any]:
-    up_lin = down_lin = gelu_mod = None
-    for m in ff.net:
-        if isinstance(m, torch_mod.nn.Linear) and down_lin is None and up_lin is not None:
-            down_lin = m
-            continue
-        if isinstance(m, torch_mod.nn.Linear) and up_lin is None:
-            up_lin = m
-            continue
-        if hasattr(m, "proj") and isinstance(m.proj, torch_mod.nn.Linear) and up_lin is None:
-            up_lin = m.proj
-            gelu_mod = m
-    approx = getattr(gelu_mod, "approximate", "tanh") if gelu_mod is not None else "tanh"
-    return up_lin, down_lin, approx
-
-
-def load_prequantized_fp8_dit(
-    cfg: Any,
-    device_obj: Any,
-    *,
-    models_mod: Any,
-    torch_mod: Any,
-) -> Any:
-    """Load a pre-quantized FP8 `.safetensors` DiT directly to GPU without 31 GiB bf16 RAM."""
-    dit_path = Path(cfg.dit_ckpt)
-    meta = _read_safetensors_metadata(dit_path)
-    if "metamorph_fp8_format" not in meta:
-        raise ValueError(f"{dit_path} does not have metamorph_fp8_format metadata")
-
-    load_file = importlib.import_module("safetensors.torch").load_file
-
-    fp8_mod: Any = importlib.import_module("xvideo.models.dit.fp8_linear")
-    dit_mod: Any = importlib.import_module("xvideo.models.dit.dit")
-    pipe_mod: Any = importlib.import_module("xvideo.models.pipeline")
-    dtype = pipe_mod.PRECISION_TO_TYPE[cfg.dit_precision]
-
-    ckpt_fa = meta.get("metamorph_fp8_fast_accum", "1") == "1"
-    runtime_fa = bool(getattr(fp8_mod, "_FAST_ACCUM", False))
-
-    tensors = load_file(str(dit_path), device=str(device_obj))
-
-    with torch_mod.device("meta"):
-        model = models_mod.Transformer3DModel(
-            dtype=dtype, device="meta", **models_mod._arch_params(cfg.dit_arch_config)
-        )
-
-    stream_specs = {
-        "img": (
-            ("attn_qkv", "_fp8_img_attn_qkv"),
-            ("attn_proj", "_fp8_img_attn_proj"),
-            ("mlp.net.0.proj", "_fp8_img_mlp_up"),
-            ("mlp.net.2", "_fp8_img_mlp_down"),
-        ),
-        "txt": (
-            ("attn_qkv", "_fp8_txt_attn_qkv"),
-            ("attn_proj", "_fp8_txt_attn_proj"),
-            ("mlp.net.0.proj", "_fp8_txt_mlp_up"),
-            ("mlp.net.2", "_fp8_txt_mlp_down"),
-        ),
-    }
-
-    for idx, block in enumerate(model.double_blocks):
-        for stream, entries in stream_specs.items():
-            all_present = all(
-                f"double_blocks.{idx}.{stream}_{suffix}.weight_fp8" in tensors
-                and f"double_blocks.{idx}.{stream}_{suffix}.weight_scale" in tensors
-                for suffix, _ in entries
-            )
-            if not all_present:
-                continue
-
-            for suffix, attr_name in entries:
-                key_base = f"double_blocks.{idx}.{stream}_{suffix}"
-                w_nk = tensors.pop(f"{key_base}.weight_fp8")
-                w_s = tensors.pop(f"{key_base}.weight_scale")
-                bias = tensors.pop(f"{key_base}.bias", None)
-
-                w_cm = w_nk.t()
-                if ckpt_fa != runtime_fa:
-                    # Rescale cleanly if runtime JOYOMNI_FP8_FAST_ACCUM differs from file.
-                    w_bf16 = (w_cm.t().float() * w_s.unsqueeze(1)).to(torch_mod.bfloat16)
-                    w_cm, w_s = fp8_mod._quantize_weight_per_channel(w_bf16)
-
-                if bias is not None:
-                    bias = bias.to(device=device_obj, dtype=dtype)
-                fp8_lin = fp8_mod.Fp8Linear(w_cm, w_s, bias, out_dtype=dtype)
-                setattr(block, attr_name, fp8_lin)
-
-            ff = getattr(block, f"{stream}_mlp")
-            up_lin, down_lin, approx = _find_mlp_up_down_and_act(ff, torch_mod)
-            setattr(
-                block,
-                f"_{stream}_mlp_act",
-                lambda x, _a=approx: torch_mod.nn.functional.gelu(x, approximate=_a),
-            )
-            for lin in (
-                getattr(block, f"{stream}_attn_qkv"),
-                getattr(block, f"{stream}_attn_proj"),
-                up_lin,
-                down_lin,
-            ):
-                if lin is not None:
-                    lin.weight = torch_mod.nn.Parameter(
-                        torch_mod.empty(0, device=device_obj, dtype=dtype),
-                        requires_grad=False,
-                    )
-                    if lin.bias is not None:
-                        lin.bias = None
-            setattr(block, f"_fp8_{stream}_installed", True)
-
-    remaining = {k: (v.to(dtype=dtype) if v.is_floating_point() else v) for k, v in tensors.items()}
-    if (
-        "img_in.weight" in remaining
-        and hasattr(model, "img_in")
-        and model.img_in.weight.shape != remaining["img_in.weight"].shape
-    ):
-        w_img = remaining["img_in.weight"]
-        logger.info("Inflate img_in.weight from %s to %s", w_img.shape, model.img_in.weight.shape)
-        remaining["img_in.weight"] = w_img.reshape_as(w_img.new_zeros(model.img_in.weight.shape))
-    model.load_state_dict(remaining, assign=True, strict=False)
-    model = model.to(device=device_obj)
-    if getattr(model.config, "causal", False):
-        model.config.use_inference_kv_cache = True
-    model.requires_grad_(False)
-    dit_mod._metamorph_fp8_direct_loaded = True
-    logger.info("Loaded pre-quantized FP8 DiT directly onto %s from %s", device_obj, dit_path)
-    return model.eval()
-
-
 def _load_pth_dit_low_ram(
     cfg: Any,
     device_obj: Any,
@@ -2090,9 +1844,7 @@ def _load_pth_dit_low_ram(
     torch_mod: Any,
 ) -> Any:
     """Load a `.pth` DiT via `meta` + `assign=True` so mmap pages are never duplicated in RAM."""
-    lowvram_mod: Any = importlib.import_module("xvideo.lowvram")
     pipe_mod: Any = importlib.import_module("xvideo.models.pipeline")
-    low_vram = bool(lowvram_mod.low_vram_enabled()) and device_obj.type == "cuda"
 
     logger.info("Loading DiT checkpoint (zero-copy meta+assign): %s", cfg.dit_ckpt)
     mmap_ok = "SPACE_ID" not in os.environ
@@ -2135,24 +1887,8 @@ def _load_pth_dit_low_ram(
     if unexpected_keys:
         logger.warning("Unexpected keys when loading DiT: %s", list(unexpected_keys)[:20])
 
-    if low_vram:
-        dit_mod: Any = importlib.import_module("xvideo.models.dit.dit")
-        fp8_streams = [s for s in ("img", "txt") if dit_mod._fp8_stream_wanted(s)]
-        for name, child in model.named_children():
-            if name != "double_blocks":
-                child.to(device=device_obj, dtype=dtype)
-        for i, block in enumerate(model.double_blocks):
-            block.to(device=device_obj, dtype=dtype)
-            for stream in fp8_streams:
-                dit_mod._maybe_install_fp8_stream(block, stream)
-            if (i + 1) % 8 == 0:
-                gc.collect()
-        gc.collect()
-        if hasattr(torch_mod, "cuda") and hasattr(torch_mod.cuda, "empty_cache"):
-            torch_mod.cuda.empty_cache()
-    else:
-        model = model.to(device=device_obj, dtype=dtype)
-        gc.collect()
+    model = model.to(device=device_obj, dtype=dtype)
+    gc.collect()
 
     if hasattr(model, "requires_grad_"):
         model.requires_grad_(False)
@@ -2160,7 +1896,7 @@ def _load_pth_dit_low_ram(
 
 
 def _patch_load_dit(torch_mod: Any) -> None:
-    """Hook `xvideo.models.models.load_dit` for low-RAM `.pth` and direct FP8 `.safetensors`."""
+    """Hook `xvideo.models.models.load_dit` for low-RAM `.pth` loading."""
     try:
         models_mod: Any = importlib.import_module("xvideo.models.models")
     except Exception:
@@ -2174,12 +1910,6 @@ def _patch_load_dit(torch_mod: Any) -> None:
     def _fast_load_dit(cfg: Any, device: Any) -> Any:
         ckpt = getattr(cfg, "dit_ckpt", None)
         if isinstance(ckpt, str) and Path(ckpt).is_file():
-            if ckpt.endswith(".safetensors"):
-                meta = _read_safetensors_metadata(Path(ckpt))
-                if "metamorph_fp8_format" in meta:
-                    return load_prequantized_fp8_dit(
-                        cfg, torch_mod.device(device), models_mod=models_mod, torch_mod=torch_mod
-                    )
             return _load_pth_dit_low_ram(
                 cfg, torch_mod.device(device), models_mod=models_mod, torch_mod=torch_mod
             )

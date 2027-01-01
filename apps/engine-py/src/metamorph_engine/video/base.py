@@ -12,6 +12,12 @@ from PIL import Image
 
 from metamorph_engine.server.protocol import FrameFlags
 
+VIDEO_NUM_INFERENCE_STEPS = 2
+VIDEO_SCHEDULER_SHIFT = 5.159
+VIDEO_SETTLE_FRAMES = 12
+VIDEO_SEED = 42
+VIDEO_OUTPUT_BITRATE = 6_000_000
+
 
 @dataclass(frozen=True, slots=True)
 class VideoFrameIn:
@@ -47,10 +53,9 @@ class VideoSessionConfig:
     width: int = 1248
     height: int = 720
     fps: int = 16
-    num_inference_steps: int = 2
-    seed: int = 42
-    output_quality: int = 75
-    output_bitrate: int = 6_000_000
+    num_inference_steps: int = VIDEO_NUM_INFERENCE_STEPS
+    seed: int = VIDEO_SEED
+    output_bitrate: int = VIDEO_OUTPUT_BITRATE
     settle_frames: int = 0
     freeze_kv_on_static: bool = True
     static_diff_thresh: float = 0.5

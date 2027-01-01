@@ -43,7 +43,7 @@ def test_simulated_video_chunk_buffering_and_i420_flags() -> None:
     pipe = SimulatedVideoPipeline(settings, chunk_frames=3, simulate_latency=False)
     pipe.warmup()
 
-    cfg = VideoSessionConfig(prompt="cyberpunk neon", width=64, height=48, output_quality=70)
+    cfg = VideoSessionConfig(prompt="cyberpunk neon", width=64, height=48)
     ref_img = Image.new("RGB", (64, 64), color=(220, 80, 40))
     sess = pipe.create_session(cfg, ref_img)
     assert isinstance(sess, SimulatedVideoSession)

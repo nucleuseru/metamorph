@@ -612,8 +612,8 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WebRTC Signaling", (
         modalities: ["voice", "video"],
         prompt: "Updated cyberpunk suit",
         refImageAssetId: imgAsset.id,
-        videoConfig: { num_inference_steps: 4, seed: 77 },
-        audioConfig: { diffusion_steps: 24, cfg_rate: 0.65 },
+        videoConfig: { enabled: true },
+        audioConfig: { enabled: true },
       }),
     });
     assert.equal(personaRes.status, 201);
@@ -644,7 +644,6 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WebRTC Signaling", (
       headers: { "content-type": "application/json", "x-test-user": "user-3" },
       body: JSON.stringify({
         personaId: persona.id,
-        quality: "high",
       }),
     });
     assert.equal(createRes.status, 201);
@@ -662,8 +661,8 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WebRTC Signaling", (
       initialConfig: {
         prompt: string | null;
         refImageUrl: string | null;
-        video: { num_inference_steps?: number; seed?: number } | null;
-        audio: { diffusion_steps?: number; cfg_rate?: number } | null;
+        video: { enabled?: boolean } | null;
+        audio: { enabled?: boolean } | null;
       };
     };
     assert.deepEqual(session.modalities, ["voice", "video"]);
@@ -675,8 +674,8 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WebRTC Signaling", (
     assert.ok(session.connection.iceServersExpiresAt);
     assert.equal(session.initialConfig.prompt, "Updated cyberpunk suit");
     assert.ok(session.initialConfig.refImageUrl?.includes(imgAsset.id));
-    assert.deepEqual(session.initialConfig.video, { num_inference_steps: 4, seed: 77 });
-    assert.deepEqual(session.initialConfig.audio, { diffusion_steps: 24, cfg_rate: 0.65 });
+    assert.deepEqual(session.initialConfig.video, { enabled: true });
+    assert.deepEqual(session.initialConfig.audio, { enabled: true });
 
     // Verify unified EdDSA JWT claims
     const claims = await Effect.runPromise(
@@ -703,16 +702,16 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WebRTC Signaling", (
     assert.equal(activeRes.status, 200);
     const activeJson = (await activeRes.json()) as typeof session;
     assert.equal(activeJson.status, "ready");
-    assert.deepEqual(activeJson.initialConfig.video, { num_inference_steps: 4, seed: 77 });
-    assert.deepEqual(activeJson.initialConfig.audio, { diffusion_steps: 24, cfg_rate: 0.65 });
+    assert.deepEqual(activeJson.initialConfig.video, { enabled: true });
+    assert.deepEqual(activeJson.initialConfig.audio, { enabled: true });
 
     const getRes = await fetch(apiUrl(`/sessions/${session.id}`), {
       headers: { "x-test-user": "user-3" },
     });
     assert.equal(getRes.status, 200);
     const getJson = (await getRes.json()) as typeof session;
-    assert.deepEqual(getJson.initialConfig.video, { num_inference_steps: 4, seed: 77 });
-    assert.deepEqual(getJson.initialConfig.audio, { diffusion_steps: 24, cfg_rate: 0.65 });
+    assert.deepEqual(getJson.initialConfig.video, { enabled: true });
+    assert.deepEqual(getJson.initialConfig.audio, { enabled: true });
 
     await fetch(apiUrl(`/sessions/${session.id}`), {
       method: "DELETE",
@@ -963,10 +962,9 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WebRTC Signaling", (
         personaId: null,
         status: "ready",
         modalities: ["voice"],
-        quality: "standard",
         provider: "local",
         providerInstanceId: "mock-unreachable",
-        gpuType: "NVIDIA RTX 5090",
+        gpuType: "RTX PRO 6000 WS",
         image: "metamorph-engine:latest",
         hourlyRateUsd: 1,
         httpUrl: "http://127.0.0.1:1",

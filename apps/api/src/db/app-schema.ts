@@ -3,7 +3,6 @@ import type {
   Modality,
   OrchestratedSessionStatus,
   ProviderName,
-  QualityTier,
   VideoStartConfig,
 } from "@metamorph/shared";
 import { sql } from "drizzle-orm";
@@ -96,7 +95,6 @@ export const engineSession = pgTable(
     }),
     status: text("status").$type<OrchestratedSessionStatus>().notNull(),
     modalities: jsonb("modalities").$type<ReadonlyArray<Modality>>().notNull(),
-    quality: text("quality").$type<QualityTier>().notNull(),
     provider: text("provider").$type<ProviderName>().notNull(),
     providerInstanceId: text("provider_instance_id").notNull(),
     providerMachineId: text("provider_machine_id"),

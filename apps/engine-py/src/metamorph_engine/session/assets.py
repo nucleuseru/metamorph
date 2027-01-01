@@ -18,6 +18,10 @@ from PIL import Image, UnidentifiedImageError
 from metamorph_engine.config import EngineSettings
 from metamorph_engine.voice.dsp import resample_audio_hq
 
+ASSET_DOWNLOAD_TIMEOUT_S = 15.0
+MAX_REF_IMAGE_BYTES = 15 * 1024 * 1024
+MAX_REF_AUDIO_BYTES = 25 * 1024 * 1024
+
 
 class AssetError(ValueError):
     """Raised when a reference image or audio asset is invalid or fails to load."""
@@ -135,7 +139,7 @@ class AssetLoader:
         """Download an HTTP/HTTPS asset enforcing timeout, redirect SSRF checks, and max size."""
         current_url = self.validate_url(url)
         client_kwargs: dict[str, Any] = {
-            "timeout": self._settings.asset_download_timeout_s,
+            "timeout": ASSET_DOWNLOAD_TIMEOUT_S,
             "follow_redirects": False,
         }
         if self._http_transport is not None:
@@ -234,7 +238,7 @@ class AssetLoader:
             url=url,
             b64=b64,
             raw_bytes=raw_bytes,
-            max_bytes=self._settings.max_ref_image_bytes,
+            max_bytes=MAX_REF_IMAGE_BYTES,
             label="Reference image",
         )
         return await asyncio.to_thread(_decode_image_sync, data)
@@ -252,7 +256,7 @@ class AssetLoader:
             url=url,
             b64=b64,
             raw_bytes=raw_bytes,
-            max_bytes=self._settings.max_ref_audio_bytes,
+            max_bytes=MAX_REF_AUDIO_BYTES,
             label="Reference audio",
         )
         return await asyncio.to_thread(_decode_audio_sync, data, target_sr)

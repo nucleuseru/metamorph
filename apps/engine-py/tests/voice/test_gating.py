@@ -257,7 +257,7 @@ def test_seedvc_push_audio_feeds_vad_incrementally_and_resets_on_pts_jump() -> N
     sess._block_frame = 4410  # 200ms @ 22050Hz
     sess._pending_in = np.zeros(0, dtype=np.float32)
     sess._pending_start_pts_us = None
-    sess._config = AudioSessionConfig(vad_threshold=0.5, passthrough=False)
+    sess._config = AudioSessionConfig(vad_threshold=0.5)
     sess._vad = vad
     sess._pipeline = SimpleNamespace(has_reference_audio=True)
     sess._vad_fed_samples = 0

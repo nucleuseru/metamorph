@@ -5,7 +5,6 @@ import {
   Modality,
   OrchestratedSessionStatus,
   ProviderName,
-  QualityTier,
   SessionConnectionMode,
   SessionEngineStatusResponse,
   SessionEvent,
@@ -32,7 +31,6 @@ import {
 
 const CreateSessionRequest = Schema.Struct({
   modalities: Schema.optionalKey(Schema.NonEmptyArray(Modality)),
-  quality: Schema.optionalKey(QualityTier),
   orientation: Schema.optionalKey(VideoOrientation),
   personaId: Schema.optionalKey(Schema.String),
   prompt: Schema.optionalKey(Schema.String),
@@ -43,7 +41,6 @@ const CreateSessionRequest = Schema.Struct({
   video: Schema.optionalKey(VideoStartConfig),
   audio: Schema.optionalKey(AudioStartConfig),
   providerOverride: Schema.optionalKey(ProviderName),
-  gpuTypeOverride: Schema.optionalKey(Schema.String),
   preferredRegions: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 
@@ -71,7 +68,6 @@ export const SessionDetailResponse = Schema.Struct({
   personaId: Schema.NullOr(Schema.String),
   status: OrchestratedSessionStatus,
   modalities: Schema.Array(Modality),
-  quality: QualityTier,
   provider: ProviderName,
   gpuType: Schema.String,
   image: Schema.String,

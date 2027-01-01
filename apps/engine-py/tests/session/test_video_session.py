@@ -51,7 +51,6 @@ def test_video_pod_rv2v_and_hot_swap(
         initial_prompt="turn into a cyberpunk robot",
         initial_ref_image_url="https://cdn.example.com/avatar.jpg",
         allowed_asset_hosts="cdn.example.com",
-        av_sync_enabled=False,
     )
     app = create_mock_video_app(settings, chunk_frames=2, asset_transport=transport)
     token = mint_jwt(jwks_signer, modalities=["video"])
@@ -68,7 +67,7 @@ def test_video_pod_rv2v_and_hot_swap(
         bad_cfg = client.post(
             "/session/config",
             headers=headers,
-            json={"audio": {"passthrough": True}},
+            json={"audio": {"enabled": True}},
         )
         assert bad_cfg.status_code == 403
 
@@ -77,7 +76,7 @@ def test_video_pod_rv2v_and_hot_swap(
             headers=headers,
             json={
                 "sdp": SAMPLE_OFFER_SDP,
-                "config": {"video": {"enabled": True, "width": 64, "height": 48, "fps": 24}},
+                "config": {"video": {"enabled": True}},
             },
         )
         assert offer.status_code == 201
@@ -111,7 +110,6 @@ def test_video_pod_rv2v_and_hot_swap(
                 "type": "update_config",
                 "prompt": "oil painting style",
                 "clear_ref_image": True,
-                "video": {"output_quality": 90},
             }
         )
         upd = next((m for m in peer.control_out if m.get("type") == "config_updated"), None)
@@ -119,7 +117,7 @@ def test_video_pod_rv2v_and_hot_swap(
         assert upd["hot_swapped"] is True
         assert upd["assets"]["has_ref_image"] is False
         assert upd["assets"]["prompt_preview"] == "oil painting style"
-        assert len(peer.bitrates) >= 2
+        assert peer.keyframe_requests >= 1
 
         status_resp = client.get("/session/status", headers=headers)
         assert status_resp.status_code == 200
@@ -128,7 +126,7 @@ def test_video_pod_rv2v_and_hot_swap(
         assert sync_data["video_latency_ms"] >= 0.0
 
 
-def test_partial_video_config_patches_preserve_earlier_overrides(
+def test_video_orientation_locks_720p_16fps_dimensions(
     jwks_signer: Ed25519PrivateKey,
 ) -> None:
     observed_configs: list[VideoSessionConfig] = []
@@ -138,7 +136,7 @@ def test_partial_video_config_patches_preserve_earlier_overrides(
             observed_configs.append(config)
             return super().create_session(config, ref_image)
 
-    settings = build_video_test_settings()
+    settings = build_video_test_settings(video_orientation="portrait")
     hub = FakeWebRtcHub()
     app = create_app(
         settings,
@@ -155,15 +153,7 @@ def test_partial_video_config_patches_preserve_earlier_overrides(
             client.post(
                 "/session/config",
                 headers=headers,
-                json={"video": {"width": 1280, "height": 720, "output_quality": 85}},
-            ).status_code
-            == 200
-        )
-        assert (
-            client.post(
-                "/session/config",
-                headers=headers,
-                json={"video": {"fps": 30}},
+                json={"prompt": "studio portrait"},
             ).status_code
             == 200
         )
@@ -175,21 +165,23 @@ def test_partial_video_config_patches_preserve_earlier_overrides(
         )
         assert ans.status_code == 201
         body = ans.json()
-        assert body["video_config"]["width"] == 1280
-        assert body["video_config"]["height"] == 720
-        assert body["video_config"]["fps"] == 30
+        assert body["video_config"]["width"] == 720
+        assert body["video_config"]["height"] == 1248
+        assert body["video_config"]["fps"] == 16
 
     assert len(observed_configs) == 1
-    assert observed_configs[0].width == 1280
-    assert observed_configs[0].height == 720
-    assert observed_configs[0].output_quality == 85
-    assert observed_configs[0].fps == 30
+    assert observed_configs[0].width == 720
+    assert observed_configs[0].height == 1248
+    assert observed_configs[0].fps == 16
+    assert observed_configs[0].prompt == "studio portrait"
 
 
 def test_oversized_and_conflicting_image_uploads_return_422(
     jwks_signer: Ed25519PrivateKey,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    settings = build_video_test_settings(max_ref_image_bytes=1024)
+    monkeypatch.setattr("metamorph_engine.session.assets.MAX_REF_IMAGE_BYTES", 1024)
+    settings = build_video_test_settings()
     app = create_mock_video_app(settings)
     token = mint_jwt(jwks_signer, modalities=["video"])
     headers = {"Authorization": f"Bearer {token}"}

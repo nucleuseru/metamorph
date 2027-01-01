@@ -192,7 +192,7 @@ def run() -> None:
         workers=1,
         loop="uvloop",
         http="httptools",
-        access_log=cfg.access_log,
+        access_log=False,
         log_level=cfg.log_level,
     )
     server = uvicorn.Server(uv_config)

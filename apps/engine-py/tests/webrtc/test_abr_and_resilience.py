@@ -82,7 +82,6 @@ def test_datachannel_network_stats_drives_encoder_abr_and_opus_fec(
     settings = build_engine_test_settings(
         enable_voice=True,
         enable_video=True,
-        video_output_bitrate=8_000_000,
     )
     app = create_mock_engine_app(settings)
     token = mint_jwt(jwks_signer, modalities=["voice", "video"])
@@ -95,7 +94,7 @@ def test_datachannel_network_stats_drives_encoder_abr_and_opus_fec(
         )
         assert resp.status_code == 201
         peer = app.state.test_webrtc_hub.latest
-        assert peer.bitrates == [8_000_000]
+        assert peer.bitrates == [6_000_000]
 
         peer.inject_control(
             {
@@ -106,7 +105,7 @@ def test_datachannel_network_stats_drives_encoder_abr_and_opus_fec(
             }
         )
         assert len(peer.bitrates) == 2
-        assert peer.bitrates[-1] < 8_000_000
+        assert peer.bitrates[-1] < 6_000_000
         assert peer.opus_fec_pcts[-1] == 30
 
 

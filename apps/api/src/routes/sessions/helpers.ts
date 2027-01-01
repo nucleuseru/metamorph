@@ -188,7 +188,6 @@ export const makeSessionHelpers = Effect.gen(function* () {
       personaId: record.personaId,
       status: record.status,
       modalities: [...record.modalities],
-      quality: record.quality,
       provider: record.provider,
       gpuType: record.gpuType,
       image: record.image,

@@ -6,6 +6,7 @@ import time
 from typing import Any
 
 import jwt
+import pytest
 from _testing import SAMPLE_OFFER_SDP, generate_ed25519_keypair, mint_jwt
 from conftest import build_engine_test_settings, create_mock_engine_app
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -148,9 +149,14 @@ def test_no_verification_key_configured_rejects_tokens() -> None:
         assert resp.status_code == 401
 
 
-def test_webrtc_token_expiry_watchdog_closes_peer(jwks_signer: Ed25519PrivateKey) -> None:
+def test_webrtc_token_expiry_watchdog_closes_peer(
+    jwks_signer: Ed25519PrivateKey,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Mid-session JWT expiry must emit token_expired over DataChannel and tear down peer."""
-    settings = build_engine_test_settings(jwt_leeway_s=0)
+    monkeypatch.setattr("metamorph_engine.server.auth.JWT_LEEWAY_S", 0)
+    monkeypatch.setattr("metamorph_engine.webrtc.manager.JWT_LEEWAY_S", 0)
+    settings = build_engine_test_settings()
     app = create_mock_engine_app(settings)
     short_lived = mint_jwt(jwks_signer, modalities=["voice"], exp_offset_s=1)
 
@@ -191,8 +197,11 @@ def test_http_auth_binds_first_user_when_user_id_unset(
 
 def test_datachannel_auth_refresh_extends_expiry_past_initial_ttl(
     jwks_signer: Ed25519PrivateKey,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    settings = build_engine_test_settings(jwt_leeway_s=0)
+    monkeypatch.setattr("metamorph_engine.server.auth.JWT_LEEWAY_S", 0)
+    monkeypatch.setattr("metamorph_engine.webrtc.manager.JWT_LEEWAY_S", 0)
+    settings = build_engine_test_settings()
     app = create_mock_engine_app(settings)
     short_lived = mint_jwt(jwks_signer, modalities=["voice"], exp_offset_s=1)
     longer_lived = mint_jwt(jwks_signer, modalities=["voice"], exp_offset_s=300)
