@@ -63,6 +63,16 @@
 - `GET /usage/summary` — Aggregate active/completed session counts, active seconds, and estimated GPU cost broken down by provider and modality.
 - `POST /internal/webhooks/engine/:instanceId` — Internal endpoint verifying `X-Metamorph-Signature: sha256=<hex>` HMAC signatures on raw JSON events (`ready`, `connected`, `disconnected`, `shutting_down`) emitted by `apps/engine-py`.
 
+### Offline Video & Voice Jobs (`/offline-jobs`, Scale-to-Zero Colab T4 Orchestration)
+
+- `POST /offline-jobs` — Create an offline video editing job (`mode`: `"video_and_voice"` | `"video_only"` | `"voice_only"`, optional `personaId`, `prompt`, `sourceFilename`, `sourceMimeType`, `sourceByteSize`) and return a presigned S3 PUT URL for direct browser video upload.
+- `POST /offline-jobs/:id/enqueue` — Confirm S3 upload completion, transition the job from `uploading` to `queued`, and immediately wake [`OfflineColabManager`](../apps/api/src/offline/colab-manager.ts) to spin up a Colab T4 runtime via Google's Colab REST + Jupyter Kernel WebSocket API if none is active.
+- `GET /offline-jobs` / `GET /offline-jobs/:id` — List or fetch user jobs with live stage/chunk progress, presigned output MP4 URLs, and current auto-scaling Colab T4 runtime status.
+- `DELETE /offline-jobs/:id` — Delete the job row and permanently delete both source and rendered S3 objects.
+- `POST /internal/offline-worker/claim` (per-runtime bearer secret issued by `OfflineColabManager`, or optional `OFFLINE_WORKER_SECRET`) — Atomically claim the oldest `queued` (or stale-heartbeat) job via Postgres `FOR UPDATE SKIP LOCKED`, returning presigned download/upload URLs and `target_fps: 24` (or `410 Gone` when the runtime is shutting down).
+- `POST /internal/offline-worker/jobs/:id/{progress,complete,fail}` & `POST /internal/offline-worker/runtime-error` — Worker progress, completion (verifying S3 output), job failure, and bootstrap error callbacks.
+- **Scale-to-zero lifecycle**: [`OfflineColabReconcilerLayer`](../apps/api/src/offline/colab-manager.ts) runs under a Postgres advisory lock, keeps active runtimes alive during long renders, recovers externally reclaimed VMs while jobs are queued, and automatically unassigns the Colab T4 VM after `COLAB_OFFLINE_IDLE_TIMEOUT_S` (default `300s`) with zero queued/processing jobs.
+
 ## Authentication, Orchestration & Database
 
 - **Database**: Drizzle ORM (`drizzle-orm/effect-postgres` + `@effect/sql-pg`) via [`apps/api/src/services/db.ts`](../apps/api/src/services/db.ts). Schema lives in [`apps/api/src/db/schema.ts`](../apps/api/src/db/schema.ts), [`apps/api/src/db/auth-schema.ts`](../apps/api/src/db/auth-schema.ts), and [`apps/api/src/db/app-schema.ts`](../apps/api/src/db/app-schema.ts).
@@ -78,23 +88,29 @@
 
 Copy [`apps/api/.env.example`](../apps/api/.env.example) to `apps/api/.env` (loaded by `dev`/`start` via `NODE_OPTIONS='-r dotenv/config'`).
 
-| Variable                                                                 | Default                     | Description                                                             |
-| :----------------------------------------------------------------------- | :-------------------------- | :---------------------------------------------------------------------- |
-| `PORT` / `API_PUBLIC_URL`                                                | `3001` / `BETTER_AUTH_URL`  | Listen port and public API base URL for webhooks/JWKS/signed assets     |
-| `DATABASE_URL`                                                           | required                    | PostgreSQL connection string                                            |
-| `BETTER_AUTH_SECRET` / `BETTER_AUTH_URL` / `BETTER_AUTH_TRUSTED_ORIGINS` | required / localhost        | Auth secret, base URL, and CORS/CSRF origins                            |
-| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`                              | unset                       | Enables Google sign-in when both are set                                |
-| `JWT_ISSUER` / `JWT_AUDIENCE` / `JWT_EXPIRATION_TIME`                    | base URL / base URL / `15m` | Claims and TTL of minted JWTs                                           |
-| `ENGINE_JWT_PRIVATE_KEY` / `ENGINE_JWT_JWKS_URL`                         | unset                       | Optional static Ed25519 PKCS#8 key and JWKS URL for engine-py           |
-| `S3_BUCKET` / `S3_REGION` / `S3_ENDPOINT` / `S3_FORCE_PATH_STYLE`        | required / `us-east-1`      | S3-compatible object storage (assets + auto-cached engine artifacts)    |
-| `FFMPEG_PATH`                                                            | `ffmpeg`                    | Path to FFmpeg binary used for `ref_audio` WAV conversion               |
-| `ORCHESTRATOR_PROVIDERS` / `ORCHESTRATOR_ALLOW_OVERRIDES`                | `vastai` / `false`          | Ordered GPU provider list (`vastai`, `local`) and override toggle       |
-| `LOCAL_ENGINE_BACKEND` / `LOCAL_ENGINE_HOST`                             | `mock` / `127.0.0.1`        | Local provider engine backend (`mock` or `gpu`) and bind host           |
-| `LOCAL_ENGINE_UV_BIN` / `LOCAL_ENGINE_CWD`                               | `uv` / unset                | `uv` binary path and workspace root for local spawn-on-demand           |
-| `VASTAI_API_KEY` / `VASTAI_API_URL` / `VASTAI_MAX_PRICE_PER_HR`          | unset / v0 / unset          | Vast.ai REST v0 credentials and price/proxy options                     |
-| `ORCHESTRATOR_STARTUP_TIMEOUT_S` / `ORCHESTRATOR_MAX_SESSION_DURATION_S` | `600` / `7200`              | Provisioning timeout and hard max session duration guardrail            |
-| `COTURN_HOST` / `COTURN_PORT` / `COTURN_TLS_PORT`                        | unset / `3478` / unset      | `coturn` TURN/STUN server host and UDP/TCP/TLS ports                    |
-| `COTURN_SECRET` / `COTURN_TTL_SECONDS` / `WEBRTC_STUN_URLS`              | unset / `3600` / unset      | Shared `coturn` static-auth-secret, credential TTL, and extra STUN URLs |
+| Variable                                                                 | Default                     | Description                                                                    |
+| :----------------------------------------------------------------------- | :-------------------------- | :----------------------------------------------------------------------------- |
+| `PORT` / `API_PUBLIC_URL`                                                | `3001` / `BETTER_AUTH_URL`  | Listen port and public API base URL for webhooks/JWKS/signed assets            |
+| `DATABASE_URL`                                                           | required                    | PostgreSQL connection string                                                   |
+| `BETTER_AUTH_SECRET` / `BETTER_AUTH_URL` / `BETTER_AUTH_TRUSTED_ORIGINS` | required / localhost        | Auth secret, base URL, and CORS/CSRF origins                                   |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`                              | unset                       | Enables Google sign-in when both are set                                       |
+| `JWT_ISSUER` / `JWT_AUDIENCE` / `JWT_EXPIRATION_TIME`                    | base URL / base URL / `15m` | Claims and TTL of minted JWTs                                                  |
+| `ENGINE_JWT_PRIVATE_KEY` / `ENGINE_JWT_JWKS_URL`                         | unset                       | Optional static Ed25519 PKCS#8 key and JWKS URL for engine-py                  |
+| `S3_BUCKET` / `S3_REGION` / `S3_ENDPOINT` / `S3_FORCE_PATH_STYLE`        | required / `us-east-1`      | S3-compatible object storage (assets + auto-cached engine artifacts)           |
+| `FFMPEG_PATH`                                                            | `ffmpeg`                    | Path to FFmpeg binary used for `ref_audio` WAV conversion                      |
+| `ORCHESTRATOR_PROVIDERS` / `ORCHESTRATOR_ALLOW_OVERRIDES`                | `vastai` / `false`          | Ordered GPU provider list (`vastai`, `local`) and override toggle              |
+| `LOCAL_ENGINE_BACKEND` / `LOCAL_ENGINE_HOST`                             | `mock` / `127.0.0.1`        | Local provider engine backend (`mock` or `gpu`) and bind host                  |
+| `LOCAL_ENGINE_UV_BIN` / `LOCAL_ENGINE_CWD`                               | `uv` / unset                | `uv` binary path and workspace root for local spawn-on-demand                  |
+| `VASTAI_API_KEY` / `VASTAI_API_URL` / `VASTAI_MAX_PRICE_PER_HR`          | unset / v0 / unset          | Vast.ai REST v0 credentials and price/proxy options                            |
+| `ORCHESTRATOR_STARTUP_TIMEOUT_S` / `ORCHESTRATOR_MAX_SESSION_DURATION_S` | `600` / `7200`              | Provisioning timeout and hard max session duration guardrail                   |
+| `COTURN_HOST` / `COTURN_PORT` / `COTURN_TLS_PORT`                        | unset / `3478` / unset      | `coturn` TURN/STUN server host and UDP/TCP/TLS ports                           |
+| `COTURN_SECRET` / `COTURN_TTL_SECONDS` / `WEBRTC_STUN_URLS`              | unset / `3600` / unset      | Shared `coturn` static-auth-secret, credential TTL, and extra STUN URLs        |
+| `COLAB_OAUTH_REFRESH_TOKEN`                                              | unset                       | Enables automatic in-code Google Colab T4 spin-up & idle scale-down via OAuth2 |
+| `COLAB_OAUTH_CLIENT_ID` / `COLAB_OAUTH_CLIENT_SECRET`                    | Cloud SDK public client     | Optional custom Google OAuth2 client credentials for refresh-token exchange    |
+| `COLAB_OFFLINE_ACCELERATOR` / `COLAB_OFFLINE_IDLE_TIMEOUT_S`             | `T4` / `300`                | Colab GPU accelerator and idle seconds before automatic `/tun/m/unassign`      |
+| `COLAB_OFFLINE_API_URL` / `COLAB_OFFLINE_REPO_URL` / `_GIT_REF`          | `API_PUBLIC_URL` / repo     | Public API callback URL and git repo/ref cloned on fresh Colab T4 runtimes     |
+| `COLAB_OFFLINE_GIT_TOKEN` / `COLAB_OFFLINE_HF_TOKEN`                     | unset / `HF_TOKEN`          | Optional private-repo git PAT and Hugging Face token forwarded to Colab T4     |
+| `OFFLINE_WORKER_SECRET`                                                  | unset                       | Optional static bearer secret fallback for custom/local offline GPU workers    |
 
 ## Commands
 

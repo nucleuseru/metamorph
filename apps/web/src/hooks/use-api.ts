@@ -3,16 +3,21 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import {
+  createOfflineJob,
   createPersona,
   createSession,
+  deleteOfflineJob,
   deletePersona,
+  enqueueOfflineJob,
   getActiveSession,
   getSessionEngineStatus,
+  listOfflineJobs,
   listPersonas,
   stopSession,
   updatePersona,
   updateSessionConfig,
   uploadAsset,
+  type CreateOfflineJobInput,
   type CreatePersonaInput,
   type CreateSessionInput,
   type HotSwapConfigInput,
@@ -21,6 +26,7 @@ import {
 
 export const queryKeys = {
   personas: ["personas"] as const,
+  offlineJobs: ["offline-jobs"] as const,
   activeSession: ["sessions", "active"] as const,
   activeSessionStatus: ["sessions", "active", "status"] as const,
   sessionEngineStatus: (id: string) => ["sessions", "engine-status", id] as const,
@@ -73,6 +79,55 @@ export function useDeletePersona() {
     mutationFn: deletePersona,
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: queryKeys.personas });
+    },
+  });
+}
+
+// --- Offline Jobs ---
+
+export function useOfflineJobs(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.offlineJobs,
+    queryFn: listOfflineJobs,
+    enabled,
+    refetchInterval: (query) => {
+      const jobs = query.state.data?.jobs ?? [];
+      const workerStatus = query.state.data?.worker?.status;
+      const hasActive = jobs.some(
+        (j) => j.status === "uploading" || j.status === "queued" || j.status === "processing",
+      );
+      const isTransitioning = workerStatus === "starting" || workerStatus === "stopping";
+      return hasActive || isTransitioning ? 3_000 : 15_000;
+    },
+  });
+}
+
+export function useCreateOfflineJob() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateOfflineJobInput) => createOfflineJob(body),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.offlineJobs });
+    },
+  });
+}
+
+export function useEnqueueOfflineJob() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => enqueueOfflineJob(id),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.offlineJobs });
+    },
+  });
+}
+
+export function useDeleteOfflineJob() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => deleteOfflineJob(id),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.offlineJobs });
     },
   });
 }

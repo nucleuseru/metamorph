@@ -2,6 +2,9 @@ import { Schema } from "effect";
 
 import {
   AssetKind,
+  OfflineJobMode,
+  OfflineJobStage,
+  OfflineJobStatus,
   OrchestratedSessionStatus,
   ProviderName,
   SessionConnectionMode,
@@ -216,3 +219,68 @@ export const UsageSummaryResponse = Schema.Struct({
   byModality: Schema.Record(Schema.String, UsageBucket),
 });
 export type UsageSummaryResponse = typeof UsageSummaryResponse.Type;
+
+// ---------------------------------------------------------------------------
+// Offline Video/Voice Inference Jobs
+// ---------------------------------------------------------------------------
+
+export const CreateOfflineJobRequest = Schema.Struct({
+  mode: OfflineJobMode,
+  personaId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  prompt: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  sourceFilename: Schema.NonEmptyString,
+  sourceMimeType: Schema.NonEmptyString,
+  sourceByteSize: Schema.optionalKey(Schema.NullOr(Schema.Int)),
+});
+export type CreateOfflineJobRequest = typeof CreateOfflineJobRequest.Type;
+
+export const OfflineJobResponse = Schema.Struct({
+  id: Schema.String,
+  userId: Schema.String,
+  personaId: Schema.NullOr(Schema.String),
+  personaName: Schema.NullOr(Schema.String),
+  mode: OfflineJobMode,
+  status: OfflineJobStatus,
+  stage: OfflineJobStage,
+  prompt: Schema.NullOr(Schema.String),
+  orientation: Schema.NullOr(VideoOrientation),
+  sourceFilename: Schema.String,
+  sourceMimeType: Schema.String,
+  sourceByteSize: Schema.NullOr(Schema.Int),
+  sourceUrl: Schema.NullOr(Schema.String),
+  outputUrl: Schema.NullOr(Schema.String),
+  outputByteSize: Schema.NullOr(Schema.Int),
+  durationS: Schema.NullOr(Schema.Finite),
+  progressPct: Schema.Int,
+  completedChunks: Schema.Int,
+  totalChunks: Schema.Int,
+  errorMessage: Schema.NullOr(Schema.String),
+  workerId: Schema.NullOr(Schema.String),
+  startedAt: Schema.NullOr(Schema.String),
+  completedAt: Schema.NullOr(Schema.String),
+  createdAt: Schema.String,
+  updatedAt: Schema.String,
+});
+export type OfflineJobResponse = typeof OfflineJobResponse.Type;
+
+export const CreateOfflineJobResponse = Schema.Struct({
+  job: OfflineJobResponse,
+  uploadUrl: Schema.String,
+  uploadHeaders: Schema.Record(Schema.String, Schema.String),
+});
+export type CreateOfflineJobResponse = typeof CreateOfflineJobResponse.Type;
+
+export const OfflineWorkerSummary = Schema.Struct({
+  enabled: Schema.Boolean,
+  status: Schema.Literals(["idle", "starting", "running", "stopping"]),
+  accelerator: Schema.String,
+  idleTimeoutS: Schema.Int,
+  lastError: Schema.NullOr(Schema.String),
+});
+export type OfflineWorkerSummary = typeof OfflineWorkerSummary.Type;
+
+export const OfflineJobListResponse = Schema.Struct({
+  jobs: Schema.Array(OfflineJobResponse),
+  worker: Schema.optionalKey(OfflineWorkerSummary),
+});
+export type OfflineJobListResponse = typeof OfflineJobListResponse.Type;

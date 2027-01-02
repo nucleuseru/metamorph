@@ -16,7 +16,12 @@ import {
   ProviderRegistry,
   defaultOrchestratorConfig,
 } from "../src/orchestrator/index.ts";
-import { AssetRepository, PersonaRepository, UsageRepository } from "../src/repositories/index.ts";
+import {
+  AssetRepository,
+  OfflineJobRepository,
+  PersonaRepository,
+  UsageRepository,
+} from "../src/repositories/index.ts";
 import { AppRoutes } from "../src/server.ts";
 import { AudioProcessor } from "../src/services/audio-processor.ts";
 import { Auth, makeAuthShape } from "../src/services/auth.ts";
@@ -45,6 +50,7 @@ describe("HTTP routes", () => {
     EngineTokenService.layerEphemeral(),
     TurnService.layerFrom({}),
     AssetRepository.layerMemory,
+    OfflineJobRepository.layerMemory,
     PersonaRepository.layerMemory,
     InstanceStore.layerMemory,
   ).pipe(Layer.provideMerge(infraLayer));

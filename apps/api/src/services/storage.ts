@@ -41,6 +41,11 @@ interface SignedUploadUrlInput {
   readonly expiresInSeconds?: number | undefined;
 }
 
+interface SignedKeyUrlInput {
+  readonly storageKey: string;
+  readonly expiresInSeconds?: number | undefined;
+}
+
 interface VerifyLocalSignedUrlInput {
   readonly assetId: string;
   readonly expires: number;
@@ -54,6 +59,9 @@ interface ObjectStorageShape {
   readonly exists: (key: string) => Effect.Effect<boolean, StorageError>;
   readonly delete: (key: string) => Effect.Effect<void, StorageError>;
   readonly getSignedDownloadUrl: (input: SignedUrlInput) => Effect.Effect<string, StorageError>;
+  readonly getSignedObjectDownloadUrl: (
+    input: SignedKeyUrlInput,
+  ) => Effect.Effect<string, StorageError>;
   readonly getSignedUploadUrl: (input: SignedUploadUrlInput) => Effect.Effect<string, StorageError>;
   readonly verifyLocalSignedUrl: (
     input: VerifyLocalSignedUrlInput,
@@ -159,6 +167,13 @@ export class ObjectStorage extends Context.Service<ObjectStorage, ObjectStorageS
               const expires = Math.floor(nowMs / 1000) + (expiresInSeconds ?? 900);
               const sig = yield* signLocalDownload(mac, secret, assetId, expires);
               return `${baseUrl}/assets/${encodeURIComponent(assetId)}/content?expires=${expires}&sig=${sig}`;
+            }),
+          getSignedObjectDownloadUrl: ({ storageKey, expiresInSeconds }) =>
+            Effect.gen(function* () {
+              const nowMs = yield* Clock.currentTimeMillis;
+              const expires = Math.floor(nowMs / 1000) + (expiresInSeconds ?? 3600);
+              const sig = yield* signLocalDownload(mac, secret, storageKey, expires);
+              return `${baseUrl}/internal/storage/object?key=${encodeURIComponent(storageKey)}&expires=${expires}&sig=${sig}`;
             }),
           getSignedUploadUrl: ({ storageKey, expiresInSeconds }) =>
             Effect.gen(function* () {
@@ -281,6 +296,15 @@ export class ObjectStorage extends Context.Service<ObjectStorage, ObjectStorageS
             try: () =>
               getSignedUrl(client, new GetObjectCommand({ Bucket: bucket, Key: storageKey }), {
                 expiresIn: expiresInSeconds ?? 900,
+              }),
+            catch: (cause) =>
+              new StorageError({ message: `S3 presign failed for ${storageKey}`, cause }),
+          }),
+        getSignedObjectDownloadUrl: ({ storageKey, expiresInSeconds }) =>
+          Effect.tryPromise({
+            try: () =>
+              getSignedUrl(client, new GetObjectCommand({ Bucket: bucket, Key: storageKey }), {
+                expiresIn: expiresInSeconds ?? 3600,
               }),
             catch: (cause) =>
               new StorageError({ message: `S3 presign failed for ${storageKey}`, cause }),

@@ -7,16 +7,24 @@ import { HttpApiBuilder, HttpApiScalar } from "effect/http-api";
 
 import { Api } from "./api/index.ts";
 import { AuthMiddlewareLayer } from "./middleware/auth.ts";
+import { OfflineColabManager, OfflineColabReconcilerLayer } from "./offline/index.ts";
 import { ReconcilerLayer } from "./orchestrator/index.ts";
 import {
   AssetRepository,
   DrizzleInstanceStoreLayer,
   DrizzleMachineTelemetryStoreLayer,
   DrizzleWarmPoolStoreLayer,
+  OfflineColabRuntimeRepository,
+  OfflineJobRepository,
   PersonaRepository,
   UsageRepository,
 } from "./repositories/index.ts";
 import { AssetContentRoute, AssetsHandlers } from "./routes/assets.ts";
+import {
+  LocalStorageObjectRoutes,
+  OfflineJobsHandlers,
+  OfflineWorkerRoutes,
+} from "./routes/offline-jobs.ts";
 import { PersonasHandlers } from "./routes/personas.ts";
 import { SessionsHandlers } from "./routes/sessions/index.ts";
 import { AccountHandlers, BetterAuthRoutes, SystemHandlers } from "./routes/system.ts";
@@ -40,6 +48,7 @@ const ApiRoutes = HttpApiBuilder.layer(
   Layer.provide(SystemHandlers),
   Layer.provide(AccountHandlers),
   Layer.provide(AssetsHandlers),
+  Layer.provide(OfflineJobsHandlers),
   Layer.provide(PersonasHandlers),
   Layer.provide(SessionsHandlers),
   Layer.provide(UsageHandlers),
@@ -62,6 +71,8 @@ export const AppRoutes = Layer.mergeAll(
   DocsRoute,
   BetterAuthRoutes,
   AssetContentRoute,
+  LocalStorageObjectRoutes,
+  OfflineWorkerRoutes,
   EngineWebhookRoute,
 );
 
@@ -86,6 +97,8 @@ const DomainServicesLayer = Layer.mergeAll(
   EngineTokenService.layer,
   TurnService.layer,
   AssetRepository.layer,
+  OfflineColabRuntimeRepository.layer,
+  OfflineJobRepository.layer,
   PersonaRepository.layer,
   UsageRepository.layer,
   DrizzleInstanceStoreLayer,
@@ -93,10 +106,13 @@ const DomainServicesLayer = Layer.mergeAll(
   DrizzleWarmPoolStoreLayer,
 ).pipe(Layer.provideMerge(CoreInfraLayer));
 
-const FullAppServicesLayer = AppOrchestratorLayer.pipe(Layer.provideMerge(DomainServicesLayer));
+const FullAppServicesLayer = Layer.mergeAll(AppOrchestratorLayer, OfflineColabManager.layer).pipe(
+  Layer.provideMerge(DomainServicesLayer),
+);
 
 export const HttpServerLayer = HttpRouter.serve(Layer.merge(AppRoutes, CorsLayer)).pipe(
   Layer.provideMerge(ReconcilerLayer),
+  Layer.provideMerge(OfflineColabReconcilerLayer),
   Layer.provide(FullAppServicesLayer),
   Layer.provide(
     Layer.unwrap(

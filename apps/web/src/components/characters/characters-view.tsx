@@ -2,6 +2,7 @@
 
 import {
   BroadcastIcon,
+  FilmStripIcon,
   PauseIcon,
   PencilSimpleIcon,
   PlayIcon,
@@ -107,7 +108,7 @@ export function CharactersView() {
             Characters
           </h1>
           <p className="max-w-2xl text-base leading-[22.4px] font-medium text-muted-foreground">
-            Save your favorite looks and voices to switch in one click while live.
+            Save your favorite looks and voices for live desktop sessions and offline video edits.
           </p>
         </div>
 
@@ -223,17 +224,29 @@ export function CharactersView() {
                     </div>
                   ) : null}
 
-                  <div className="flex items-center justify-between gap-2 pt-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                     <Button
                       size="sm"
-                      className="flex-1"
+                      className="hidden flex-1 md:inline-flex"
                       render={
                         <Link href={`/studio?characterId=${encodeURIComponent(character.id)}`} />
                       }
                       nativeButton={false}
                     >
                       <BroadcastIcon data-icon="inline-start" />
-                      Open in Studio
+                      Studio
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      className="flex-1"
+                      render={
+                        <Link href={`/offline?characterId=${encodeURIComponent(character.id)}`} />
+                      }
+                      nativeButton={false}
+                    >
+                      <FilmStripIcon data-icon="inline-start" />
+                      Edit Video
                     </Button>
                     <Button
                       type="button"

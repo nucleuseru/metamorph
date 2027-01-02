@@ -86,3 +86,41 @@ export const TERMINAL_SESSION_STATUSES: ReadonlySet<OrchestratedSessionStatus> =
   "stopped",
   "failed",
 ]);
+
+export const OfflineJobMode = Schema.Literals(["video_and_voice", "video_only", "voice_only"]);
+export type OfflineJobMode = typeof OfflineJobMode.Type;
+
+export const OfflineJobStatus = Schema.Literals([
+  "uploading",
+  "queued",
+  "processing",
+  "completed",
+  "failed",
+]);
+export type OfflineJobStatus = typeof OfflineJobStatus.Type;
+
+export const OfflineJobStage = Schema.Literals([
+  "uploading",
+  "queued",
+  "downloading",
+  "cloning_voice",
+  "swapping_video",
+  "muxing",
+  "uploading_output",
+  "completed",
+  "failed",
+]);
+export type OfflineJobStage = typeof OfflineJobStage.Type;
+
+export const TERMINAL_OFFLINE_JOB_STATUSES: ReadonlySet<OfflineJobStatus> = new Set([
+  "completed",
+  "failed",
+]);
+
+export const OfflineColabRuntimeStatus = Schema.Literals([
+  "starting",
+  "running",
+  "stopping",
+  "stopped",
+]);
+export type OfflineColabRuntimeStatus = typeof OfflineColabRuntimeStatus.Type;

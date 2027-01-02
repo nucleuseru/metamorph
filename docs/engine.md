@@ -131,10 +131,15 @@ Only deployment, auth, lifecycle, model-path, and bootstrap settings are configu
 
 Run from the repository root:
 
-| Command                                              | Action                                            |
-| :--------------------------------------------------- | :------------------------------------------------ |
-| `uv sync --all-packages`                             | Sync workspace runtime and dev/test dependencies  |
-| `uv sync --all-packages --extra gpu`                 | Install optional CUDA/ML packages on GPU hosts    |
-| `uv run pytest -v`                                   | Run full CPU test suite (`ENGINE_BACKEND=mock`)   |
-| `uv run --package metamorph-engine metamorph-engine` | Start the unified inference server                |
-| `pnpm format:check && pnpm lint && pnpm typecheck`   | Full repo formatting, lint, and type verification |
+| Command                                                      | Action                                                                                         |
+| :----------------------------------------------------------- | :--------------------------------------------------------------------------------------------- |
+| `uv sync --all-packages`                                     | Sync workspace runtime and dev/test dependencies                                               |
+| `uv sync --all-packages --extra gpu`                         | Install optional CUDA/ML packages on GPU hosts                                                 |
+| `uv run pytest -v`                                           | Run full CPU test suite (`ENGINE_BACKEND=mock`)                                                |
+| `uv run --package metamorph-engine metamorph-engine`         | Start the unified inference server                                                             |
+| `uv run --package metamorph-engine metamorph-offline-worker` | Start the pull-queue offline video + voice worker (Colab T4 3-tier INT8 disk offload @ 24 FPS) |
+| `pnpm format:check && pnpm lint && pnpm typecheck`           | Full repo formatting, lint, and type verification                                              |
+
+### Offline Video + Voice Runtime (`offline/`)
+
+`metamorph-offline-worker` is launched automatically on freshly assigned Google Colab T4 VMs by [`OfflineColabManager`](../apps/api/src/offline/colab-manager.ts) in `apps/api` (no `colab` CLI required). When a user enqueues an offline job, `apps/api` exchanges `COLAB_OAUTH_REFRESH_TOKEN`, assigns a T4 via Google Colab's REST API, starts a Jupyter kernel, and bootstraps `metamorph_engine.offline.worker` with a per-runtime secret. It auto-detects portrait (`720x1248`) vs landscape (`1248x720`) at `24 FPS`, executes all three offline modes (`video_and_voice`, `video_only`, `voice_only`), and automatically activates 3-tier per-channel INT8 DiT + CPU-RAM INT8 KV cache + SSD disk offloading (`OFFLINE_OFFLOAD_DIR`, default `/content/offload`) with pure-PyTorch `sgl_fused_ops` and Turing `fp16` Tensor Core / `EFFICIENT_ATTENTION` dispatch on Tesla T4. Once no jobs remain for `COLAB_OFFLINE_IDLE_TIMEOUT_S`, `apps/api` signals `410 Gone` and unassigns the Colab T4 VM automatically.

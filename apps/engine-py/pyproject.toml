@@ -37,6 +37,7 @@ gpu = [
 
 [project.scripts]
 metamorph-engine = "metamorph_engine.main:run"
+metamorph-offline-worker = "metamorph_engine.offline.worker:main"
 
 [build-system]
 requires = ["hatchling"]

@@ -9,6 +9,12 @@
 - **Styling**: Tailwind CSS `4.3.3` configured with `@tailwindcss/turbopack` in `next.config.ts` and `src/app/globals.css`
 - **TypeScript**: `apps/web/tsconfig.json` extends `../../tsconfig.base.json` with `@/*` mapped to `./src/*`
 
+## Routes & Device Experience
+
+- `/studio` — Desktop-only real-time WebRTC live studio (on mobile `< 768px`, `StudioDesktopGuard` directs users to `/offline` and `/characters`).
+- `/offline` — Responsive offline video + voice editor (mobile & desktop): upload any video directly to presigned S3 storage, pick/create/edit a character inline, select `Video + Voice`, `Video only`, or `Voice only`, monitor auto-scaling Colab T4 state and live chunk progress, play/download rendered 720p · 24 FPS MP4s, and permanently delete renders from S3.
+- `/characters` — Character library (mobile & desktop) with image/voice uploads, voice preview, and direct links to `/offline` and desktop `/studio`.
+
 ## Tooling & Monorepo Integration
 
 - **Linting & Formatting**: Handled at the monorepo root by `oxlint` and `oxfmt` (see [docs/tooling.md](tooling.md)). Do not add ESLint or Prettier configs inside `apps/web`.

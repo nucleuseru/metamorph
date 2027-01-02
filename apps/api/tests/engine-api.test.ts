@@ -19,7 +19,12 @@ import {
   signWebhookPayload,
   type GpuProvider,
 } from "../src/orchestrator/index.ts";
-import { AssetRepository, PersonaRepository, UsageRepository } from "../src/repositories/index.ts";
+import {
+  AssetRepository,
+  OfflineJobRepository,
+  PersonaRepository,
+  UsageRepository,
+} from "../src/repositories/index.ts";
 import { AppRoutes } from "../src/server.ts";
 import { AudioProcessor } from "../src/services/audio-processor.ts";
 import { Auth, type AuthShape } from "../src/services/auth.ts";
@@ -338,6 +343,7 @@ describe("Engine API, Orchestrator, Assets, Personas, SSE & WebRTC Signaling", (
         ttlSeconds: 1800,
       }),
       AssetRepository.layerMemory,
+      OfflineJobRepository.layerMemory,
       PersonaRepository.layerMemory,
       InstanceStore.layerMemory,
     ).pipe(Layer.provideMerge(infraLayer));

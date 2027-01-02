@@ -1,6 +1,16 @@
-import type { Modality, OrchestratedSessionStatus, ProviderName } from "@metamorph/shared";
+import type {
+  Modality,
+  OfflineColabRuntimeStatus,
+  OfflineJobMode,
+  OfflineJobStage,
+  OfflineJobStatus,
+  OrchestratedSessionStatus,
+  ProviderName,
+  VideoOrientation,
+} from "@metamorph/shared";
 import { sql } from "drizzle-orm";
 import {
+  bigint,
   boolean,
   doublePrecision,
   index,
@@ -197,4 +207,78 @@ export const warmPoolInstance = pgTable(
     ),
     index("warm_pool_instance_expires_idx").on(table.status, table.expiresAt),
   ],
+);
+
+/** Queued offline video/voice inference jobs processed asynchronously by GPU pull-workers (e.g. Colab T4). */
+export const offlineJob = pgTable(
+  "offline_job",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    personaId: text("persona_id").references(() => persona.id, {
+      onDelete: "set null",
+    }),
+    personaName: text("persona_name"),
+    mode: text("mode").$type<OfflineJobMode>().notNull(),
+    status: text("status").$type<OfflineJobStatus>().notNull(),
+    stage: text("stage").$type<OfflineJobStage>().notNull(),
+    prompt: text("prompt"),
+    refImageAssetId: text("ref_image_asset_id").references(() => mediaAsset.id, {
+      onDelete: "set null",
+    }),
+    refAudioAssetId: text("ref_audio_asset_id").references(() => mediaAsset.id, {
+      onDelete: "set null",
+    }),
+    sourceStorageKey: text("source_storage_key").notNull(),
+    sourceFilename: text("source_filename").notNull(),
+    sourceMimeType: text("source_mime_type").notNull(),
+    sourceByteSize: bigint("source_byte_size", { mode: "number" }),
+    outputStorageKey: text("output_storage_key"),
+    outputByteSize: bigint("output_byte_size", { mode: "number" }),
+    orientation: text("orientation").$type<VideoOrientation>(),
+    durationS: doublePrecision("duration_s"),
+    progressPct: integer("progress_pct").default(0).notNull(),
+    completedChunks: integer("completed_chunks").default(0).notNull(),
+    totalChunks: integer("total_chunks").default(0).notNull(),
+    errorMessage: text("error_message"),
+    workerId: text("worker_id"),
+    heartbeatAt: timestamp("heartbeat_at"),
+    startedAt: timestamp("started_at"),
+    completedAt: timestamp("completed_at"),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at")
+      .defaultNow()
+      .$onUpdate(() => new Date())
+      .notNull(),
+  },
+  (table) => [
+    index("offline_job_user_created_idx").on(table.userId, table.createdAt),
+    index("offline_job_status_created_idx").on(table.status, table.createdAt),
+  ],
+);
+
+/** API-managed Google Colab T4 runtime for scale-to-zero offline inference. */
+export const offlineColabRuntime = pgTable(
+  "offline_colab_runtime",
+  {
+    id: text("id").primaryKey(),
+    endpoint: text("endpoint").notNull().unique(),
+    notebookHash: text("notebook_hash").notNull(),
+    proxyUrl: text("proxy_url").notNull(),
+    kernelId: text("kernel_id"),
+    workerSecret: text("worker_secret").notNull(),
+    accelerator: text("accelerator").default("T4").notNull(),
+    status: text("status").$type<OfflineColabRuntimeStatus>().notNull(),
+    lastError: text("last_error"),
+    lastActivityAt: timestamp("last_activity_at").notNull(),
+    startedAt: timestamp("started_at").defaultNow().notNull(),
+    stoppedAt: timestamp("stopped_at"),
+    updatedAt: timestamp("updated_at")
+      .defaultNow()
+      .$onUpdate(() => new Date())
+      .notNull(),
+  },
+  (table) => [index("offline_colab_runtime_status_idx").on(table.status)],
 );

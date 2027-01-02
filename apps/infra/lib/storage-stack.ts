@@ -2,7 +2,7 @@ import * as cdk from "aws-cdk-lib";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import { Construct } from "constructs";
 
-import type { StageName } from "./config";
+import { config, type StageName } from "./config";
 
 interface StorageStackProps extends cdk.StackProps {
   stage: StageName;
@@ -22,6 +22,17 @@ export class StorageStack extends cdk.Stack {
       removalPolicy: isProd ? cdk.RemovalPolicy.RETAIN : cdk.RemovalPolicy.DESTROY,
       autoDeleteObjects: !isProd,
       enforceSSL: true,
+      cors: [
+        {
+          allowedMethods: [s3.HttpMethods.GET, s3.HttpMethods.PUT, s3.HttpMethods.HEAD],
+          allowedOrigins: isProd
+            ? [config.clientOrigin.production]
+            : [config.clientOrigin.development, "http://localhost:3000"],
+          allowedHeaders: ["*"],
+          exposedHeaders: ["ETag"],
+          maxAge: 3600,
+        },
+      ],
       lifecycleRules: [
         {
           id: "AbortIncompleteMultipartUploads",

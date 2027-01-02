@@ -1,11 +1,17 @@
 import type {
   AssetKind,
+  CreateOfflineJobRequest,
+  CreateOfflineJobResponse,
   CreatePersonaRequest,
   CreateSessionRequest,
   EngineConfigUpdateResponse,
   HotSwapConfigRequest,
   MediaAssetResponse,
   Modality,
+  OfflineJobMode,
+  OfflineJobResponse,
+  OfflineJobStage,
+  OfflineWorkerSummary,
   PersonaResponse,
   SessionConnectionInfo,
   SessionDetailResponse,
@@ -44,6 +50,9 @@ export class ApiError extends Error {
 }
 
 export type MediaAsset = MediaAssetResponse;
+export type OfflineJob = OfflineJobResponse;
+export type CreateOfflineJobInput = CreateOfflineJobRequest;
+type CreateOfflineJobResult = CreateOfflineJobResponse;
 export type Persona = PersonaResponse;
 export type CreatePersonaInput = CreatePersonaRequest;
 export type UpdatePersonaInput = UpdatePersonaRequest;
@@ -54,6 +63,9 @@ export type WebRtcOfferPayload = SessionWebRtcOfferRequest;
 export type WebRtcIceRestartPayload = SessionWebRtcIceRestartRequest;
 
 export type {
+  OfflineJobMode,
+  OfflineJobStage,
+  OfflineWorkerSummary,
   SessionConnectionInfo,
   SessionIceServersResponse,
   SessionInitialConfig,
@@ -145,6 +157,70 @@ export async function updatePersona(id: string, body: UpdatePersonaInput): Promi
 
 export async function deletePersona(id: string): Promise<void> {
   await apiFetch<void>(`/personas/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+// --- Offline Jobs ---
+
+export async function listOfflineJobs(): Promise<{
+  readonly jobs: OfflineJob[];
+  readonly worker?: OfflineWorkerSummary;
+}> {
+  return apiFetch<{ jobs: OfflineJob[]; worker?: OfflineWorkerSummary }>("/offline-jobs");
+}
+
+export async function createOfflineJob(
+  body: CreateOfflineJobInput,
+): Promise<CreateOfflineJobResult> {
+  return apiFetch<CreateOfflineJobResult>("/offline-jobs", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function enqueueOfflineJob(id: string): Promise<OfflineJob> {
+  return apiFetch<OfflineJob>(`/offline-jobs/${encodeURIComponent(id)}/enqueue`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
+export async function deleteOfflineJob(id: string): Promise<void> {
+  await apiFetch<void>(`/offline-jobs/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+export function uploadFileToSignedUrl(
+  url: string,
+  file: File,
+  headers: Record<string, string>,
+  onProgress?: (pct: number) => void,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", url);
+    for (const [key, value] of Object.entries(headers)) {
+      xhr.setRequestHeader(key, value);
+    }
+    xhr.upload.addEventListener("progress", (evt) => {
+      if (evt.lengthComputable && evt.total > 0 && onProgress) {
+        onProgress(Math.min(100, Math.round((evt.loaded / evt.total) * 100)));
+      }
+    });
+    xhr.addEventListener("load", () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress?.(100);
+        resolve();
+      } else {
+        reject(new ApiError(`Video upload failed with status ${xhr.status}.`, xhr.status));
+      }
+    });
+    xhr.addEventListener("error", () => {
+      reject(new ApiError("Network error while uploading video to storage.", 0));
+    });
+    xhr.addEventListener("abort", () => {
+      reject(new ApiError("Video upload was cancelled.", 0));
+    });
+    xhr.send(file);
+  });
 }
 
 // --- Sessions ---

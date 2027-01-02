@@ -24,7 +24,9 @@ export function HomeAuthView() {
 
   useEffect(() => {
     if (!isPending && session) {
-      router.replace("/studio");
+      const isMobile =
+        typeof window !== "undefined" && window.matchMedia("(max-width: 767px)").matches;
+      router.replace(isMobile ? "/offline" : "/studio");
     }
   }, [isPending, session, router]);
 
