@@ -76,14 +76,9 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
         "vocos @ git+https://github.com/langtech-bsc/vocos.git@matcha" \
         "LavaSR @ git+https://github.com/ysharma3501/LavaSR.git"
 
-# 2) Bake pruned XLSR-L12 + stripped FP16 Seed-VC DiT (FP32 HiFT) + LavaSR v2 into /models
-COPY apps/engine-py/scripts/prepare_voice_models.py ./scripts/prepare_voice_models.py
-
-RUN --mount=type=cache,id=hf-cache,target=/root/.cache/huggingface \
-    python /app/scripts/prepare_voice_models.py --dest /models
-
-# 3) Build joyomni_ops (FP8 GEMM via pinned CUTLASS commit dcf215af) for RTX PRO 6000 Blackwell (sm_120)
-ARG MAX_JOBS=8
+# 2) Build joyomni_ops (FP8 GEMM via pinned CUTLASS commit dcf215af) for RTX PRO 6000 Blackwell (sm_120).
+# Kept ahead of prepare_voice_models.py so voice-model script edits never invalidate this slow CUDA compile layer.
+# Serialized (MAX_JOBS=1, NVCC_THREADS=1) so SM120 CUTLASS FP8 GEMM templates never OOM-kill 16 GiB CI runners.
 ARG JOYOMNI_OPS_CUDA_ARCHS="120a"
 COPY vendor/JoyAI-Video-Edit/deploy/joyomni_ops /tmp/joyomni_ops
 COPY apps/engine-py/patches/joyomni_ops-broadcast-norm.patch /tmp/joyomni_ops-broadcast-norm.patch
@@ -92,13 +87,21 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
     cd /tmp/joyomni_ops \
     && git apply /tmp/joyomni_ops-broadcast-norm.patch \
     && cd /app \
-    && git clone --filter=blob:none https://github.com/NVIDIA/cutlass.git /tmp/cutlass \
-    && git -C /tmp/cutlass checkout dcf215af \
-    && MAX_JOBS="${MAX_JOBS}" \
+    && git init /tmp/cutlass \
+    && git -C /tmp/cutlass fetch --depth 1 https://github.com/NVIDIA/cutlass.git dcf215af68a2d08d305076c152a06f201728cd53 \
+    && git -C /tmp/cutlass checkout FETCH_HEAD \
+    && MAX_JOBS=1 \
+       NVCC_THREADS=1 \
        JOYOMNI_OPS_CUTLASS_DIR=/tmp/cutlass \
        JOYOMNI_OPS_CUDA_ARCHS="${JOYOMNI_OPS_CUDA_ARCHS}" \
        uv pip install --python /app/.venv/bin/python --no-build-isolation --no-deps /tmp/joyomni_ops \
     && rm -rf /tmp/cutlass /tmp/joyomni_ops /tmp/joyomni_ops-broadcast-norm.patch
+
+# 3) Bake pruned XLSR-L12 + stripped FP16 Seed-VC DiT (FP32 HiFT) + LavaSR v2 into /models
+COPY apps/engine-py/scripts/prepare_voice_models.py ./scripts/prepare_voice_models.py
+
+RUN --mount=type=cache,id=hf-cache,target=/root/.cache/huggingface \
+    python /app/scripts/prepare_voice_models.py --dest /models
 
 # 4) Sync remaining locked runtime deps from uv.lock without clobbering pinned numpy/pillow/CUDA wheels, then prune
 RUN --mount=type=bind,source=pyproject.toml,target=/app/pyproject.toml \
