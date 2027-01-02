@@ -27,7 +27,7 @@ on:
       max_jobs:
         description: "Parallel CUDA compiler jobs"
         type: string
-        default: "2"
+        default: "1"
 
 permissions:
   contents: read
@@ -109,12 +109,24 @@ jobs:
             /usr/local/share/powershell
           sudo apt-get clean
           sudo docker system prune -af || true
-          if [ ! -f /swapfile ] && [ "$(df -BG --output=avail / | tail -n1 | tr -dc '0-9')" -ge 20 ]; then
-            sudo fallocate -l 8G /swapfile
-            sudo chmod 600 /swapfile
-            sudo mkswap /swapfile
-            sudo swapon /swapfile
+          avail_gb="$(df -BG --output=avail / | tail -n1 | tr -dc '0-9')"
+          if [ ! -f /swapfile ]; then
+            swap_gb=0
+            if [ "$avail_gb" -ge 30 ]; then
+              swap_gb=12
+            elif [ "$avail_gb" -ge 20 ]; then
+              swap_gb=8
+            fi
+            if [ "$swap_gb" -gt 0 ]; then
+              sudo fallocate -l "${swap_gb}G" /swapfile
+              sudo chmod 600 /swapfile
+              sudo mkswap /swapfile
+              sudo swapon /swapfile
+            fi
           fi
+          free -h
+          swapon --show || true
+          df -h /
 
       - name: Checkout repository with submodules
         uses: actions/checkout@v6
@@ -158,4 +170,4 @@ jobs:
           cache-from: type=registry,ref=${{ env.IMAGE_REPO }}:buildcache
           cache-to: type=registry,ref=${{ env.IMAGE_REPO }}:buildcache,mode=max,compression=zstd,oci-mediatypes=true
           build-args: |
-            MAX_JOBS=${{ inputs.max_jobs || '2' }}
+            MAX_JOBS=${{ inputs.max_jobs || '1' }}
